@@ -478,6 +478,51 @@ int Run() {
 		box.shape = PrimitiveShape::Box;
 		box.size = {1.0, 2.0, 0.5};
 		CheckBody("box primitive", box.BuildMeshes(tol)[0].mesh, box.BuildSolid(), 1e-9);
+		// The body of revolution (2026-11-28): the default ogive at L = 3,
+		// mesh against OCCT's revolved solid, Volume() against the mesh,
+		// extents L by the profile's diameter, centred on the origin.
+		PrimitiveModel rev;
+		rev.shape = PrimitiveShape::Revolution;
+		rev.rev_length = 3.0;
+		TriMesh rm = rev.BuildMeshes(tol)[0].mesh;
+		CheckBody("revolution primitive", rm, rev.BuildSolid(), 5e-3);
+		Check(std::fabs(rm.SignedVolume() / rev.Volume() - 1.0) < 5e-3, "revolution primitive: Volume() (pi int r^2 dx) agrees with the mesh within 0.5%");
+		{
+			const std::array<double, 3> ext = rev.Extents();
+			Box3 b = rm.Bounds();
+			Check(std::fabs(ext[0] - 3.0) < 1e-12 && std::fabs(ext[1] - 2.0 * 0.125 * 3.0) < 2e-2 && std::fabs(ext[1] - ext[2]) < 1e-12,
+				"revolution primitive: extents L x 2 r_max x 2 r_max with r_max/L 0.125 (the default's fineness ratio 4)");
+			Check(std::fabs(b.min.x + 1.5) < 1e-9 && std::fabs(b.max.x - 1.5) < 1e-9 && std::fabs(b.max.y + b.min.y) < 1e-9, "revolution primitive: built centred on the origin, x from -L/2 to L/2");
+		}
+		// A degree-1 profile up, across and down is a cylinder: exact volume
+		// and area, within the polygon's faceting for the mesh.
+		constexpr double kPi = 3.14159265358979323846;
+		PrimitiveModel drum;
+		drum.shape = PrimitiveShape::Revolution;
+		drum.rev_length = 2.0;
+		NurbsSpec rect;
+		rect.degree = 1;
+		rect.poles = Mat::FromRows({{0.0, 0.0}, {0.0, 0.25}, {1.0, 0.25}, {1.0, 0.0}});
+		drum.SetRevolutionCurve(rect);
+		Check(std::fabs(drum.Volume() - kPi * 0.5 * 0.5 * 2.0) < 1e-9, "revolution primitive: a rectangular profile has the cylinder's volume pi r^2 L");
+		Check(std::fabs(drum.SurfaceArea() - 2.0 * kPi * 0.5 * (0.5 + 2.0)) < 1e-9, "revolution primitive: ... and the cylinder's area 2 pi r (r + L)");
+		Check(std::fabs(drum.BuildMeshes(tol)[0].mesh.SignedVolume() / drum.Volume() - 1.0) < 2e-2, "revolution primitive: the drum's mesh volume within the faceting");
+		// The copy keeps its own profile; the end poles are held on the axis.
+		PrimitiveModel copy = drum;
+		NurbsSpec loose = rect;
+		loose.poles(0, 1) = 0.3;
+		loose.poles(3, 0) = 0.7;
+		copy.SetRevolutionCurve(loose);
+		const Mat held = copy.rev_curve().poles();
+		Check(held(0, 0) == 0.0 && held(0, 1) == 0.0 && held(3, 0) == 1.0 && held(3, 1) == 0.0, "revolution primitive: the profile's end poles are put on the axis at x/L 0 and 1");
+		Check(drum.rev_curve().poles()(0, 1) == 0.0 && std::fabs(drum.Volume() - kPi * 0.5 * 0.5 * 2.0) < 1e-9, "revolution primitive: a copy's profile is its own (the original unchanged)");
+		bool threw = false;
+		PrimitiveModel bad = drum;
+		NurbsSpec dip = rect;
+		dip.poles = Mat::FromRows({{0.0, 0.0}, {0.3, 0.25}, {0.5, -0.1}, {0.7, 0.25}, {1.0, 0.0}});
+		bad.SetRevolutionCurve(dip);
+		try { bad.Validate(); } catch (const std::invalid_argument&) { threw = true; }
+		Check(threw, "revolution primitive: a profile crossing the axis is refused");
 	}
 
 	// ---- the entity's grid (MeshSpec, the Mesh tab) ----

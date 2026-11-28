@@ -2,13 +2,23 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
 #include <BRepBuilderAPI_GTransform.hxx>
+#include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakeWire.hxx>
 #include <BRepPrimAPI_MakeSphere.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRepPrimAPI_MakeRevol.hxx>
+#include <Geom_BSplineCurve.hxx>
+#include <TColStd_Array1OfInteger.hxx>
+#include <TColStd_Array1OfReal.hxx>
+#include <TColgp_Array1OfPnt.hxx>
+#include <gp_Ax1.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Dir.hxx>
 #include <gp_GTrsf.hxx>
@@ -73,7 +83,8 @@ PrimitiveShape ParseShape(const std::string& s) {
 	if (s == "sphere") return PrimitiveShape::Sphere;
 	if (s == "box") return PrimitiveShape::Box;
 	if (s == "cylinder") return PrimitiveShape::Cylinder;
-	throw std::invalid_argument("unknown primitive shape '" + s + "' (expected one of sphere, box, cylinder)");
+	if (s == "revolution" || s == "body of revolution") return PrimitiveShape::Revolution;
+	throw std::invalid_argument("unknown primitive shape '" + s + "' (expected one of sphere, box, cylinder, revolution)");
 }
 
 const char* ShapeName(PrimitiveShape s) {
@@ -81,8 +92,84 @@ const char* ShapeName(PrimitiveShape s) {
 		case PrimitiveShape::Sphere: return "sphere";
 		case PrimitiveShape::Box: return "box";
 		case PrimitiveShape::Cylinder: return "cylinder";
+		case PrimitiveShape::Revolution: return "revolution";
 	}
 	return "";
+}
+
+// ---- the body of revolution's profile ----
+
+NurbsSpec PrimitiveModel::DefaultRevolutionCurve() {
+	// The spinner's ogive (PropellerSpec's default poles, r/R against x/l),
+	// its radii scaled from 0.18 to 0.125 so the body's fineness ratio
+	// L / (2 r_max) is 4, a generic streamlined body rather than a blunt
+	// spinner.
+	constexpr double k = 0.125 / 0.18;
+	NurbsSpec spec;
+	spec.degree = 3;
+	spec.poles = Mat::FromRows({{0.00, 0.000}, {0.00, 0.015 * k}, {0.20, 0.100 * k}, {0.50, 0.180 * k}, {0.88, 0.180 * k}, {1.00, 0.165 * k}, {1.00, 0.000}});
+	return spec;
+}
+
+PrimitiveModel::PrimitiveModel() : rev_curve_(NurbsCurve::Create(DefaultRevolutionCurve())) {}
+
+PrimitiveModel::PrimitiveModel(const PrimitiveModel& other)
+	: ISolidModel(other), shape(other.shape), name(other.name), radius(other.radius), stretch(other.stretch), size(other.size),
+	  cyl_radius(other.cyl_radius), cyl_length(other.cyl_length), rev_length(other.rev_length),
+	  rev_curve_(NurbsCurve::Create(other.rev_curve_->Serialize())) {}
+
+PrimitiveModel& PrimitiveModel::operator=(const PrimitiveModel& other) {
+	if (this == &other) return *this;
+	ISolidModel::operator=(other);
+	shape = other.shape; name = other.name; radius = other.radius; stretch = other.stretch; size = other.size;
+	cyl_radius = other.cyl_radius; cyl_length = other.cyl_length; rev_length = other.rev_length;
+	rev_curve_ = NurbsCurve::Create(other.rev_curve_->Serialize());
+	return *this;
+}
+
+void PrimitiveModel::SetRevolutionCurve(const NurbsSpec& spec_in) {
+	// Held on the axis at both ends, and at the two ends of the length,
+	// as the spinner's profile is.
+	NurbsSpec spec = spec_in;
+	const int n = spec.poles.rows();
+	if (n < 2) throw std::invalid_argument("the revolution profile needs at least two poles");
+	spec.poles(0, 0) = 0.0;
+	spec.poles(0, 1) = 0.0;
+	spec.poles(n - 1, 0) = 1.0;
+	spec.poles(n - 1, 1) = 0.0;
+	std::unique_ptr<NurbsCurve> curve = NurbsCurve::Create(spec);
+	if (curve->periodic()) throw std::invalid_argument("the revolution profile must be an open (clamped) curve");
+	rev_curve_ = std::move(curve);
+}
+
+double PrimitiveModel::RevolutionMaxRadiusRatio() const {
+	Mat pts = rev_curve_->Sample(400);
+	double max_r = 0.0;
+	for (int i = 0; i < pts.rows(); ++i) max_r = std::max(max_r, pts(i, 1));
+	return max_r;
+}
+
+LoftSource PrimitiveModel::RevolutionLoft() const {
+	// The profile (x/L, r/L) revolved about x, centred on the origin; both
+	// ends are on the axis, so the chain starts and ends at an apex.
+	const double L = rev_length;
+	const NurbsCurve* curve = rev_curve_.get();
+	LoftSource src;
+	src.closed_curve = true;
+	src.v_seeds = {0.0, 0.25, 0.5, 0.75};
+	src.section = [curve, L](double s, const std::vector<double>& v) {
+		std::vector<double> p = curve->Evaluate(s);
+		const double x = (p[0] - 0.5) * L, r = std::max(p[1], 0.0) * L;
+		Mat m(static_cast<int>(v.size()), 3);
+		for (size_t j = 0; j < v.size(); ++j) {
+			const double phi = 2.0 * kPi * v[j];
+			m(static_cast<int>(j), 0) = x;
+			m(static_cast<int>(j), 1) = r * std::cos(phi);
+			m(static_cast<int>(j), 2) = r * std::sin(phi);
+		}
+		return m;
+	};
+	return src;
 }
 
 std::array<double, 3> PrimitiveModel::SemiAxes() const {
@@ -102,6 +189,10 @@ std::array<double, 3> PrimitiveModel::Extents() const {
 		double d = 2.0 * cyl_radius;
 		return {cyl_length, d, d};
 	}
+	if (shape == PrimitiveShape::Revolution) {
+		double d = 2.0 * RevolutionMaxRadiusRatio() * rev_length;
+		return {rev_length, d, d};
+	}
 	return size;
 }
 
@@ -112,6 +203,18 @@ double PrimitiveModel::Volume() const {
 	}
 	if (shape == PrimitiveShape::Cylinder) {
 		return kPi * cyl_radius * cyl_radius * cyl_length;
+	}
+	if (shape == PrimitiveShape::Revolution) {
+		// pi * integral of r^2 dx along the profile (signed dx: the profile
+		// runs from the axis back to the axis, so any vertical runs at the
+		// ends add nothing), on the curve sampled finely in its parameter.
+		Mat pts = rev_curve_->Sample(4000);
+		double sum = 0.0;
+		for (int i = 1; i < pts.rows(); ++i) {
+			const double r0 = pts(i - 1, 1), r1 = pts(i, 1);
+			sum += 0.5 * (r0 * r0 + r1 * r1) * (pts(i, 0) - pts(i - 1, 0));
+		}
+		return kPi * sum * rev_length * rev_length * rev_length;
 	}
 	return size[0] * size[1] * size[2];
 }
@@ -126,11 +229,29 @@ double PrimitiveModel::SurfaceArea() const {
 		double r = cyl_radius, l = cyl_length;
 		return 2.0 * kPi * r * (r + l);
 	}
+	if (shape == PrimitiveShape::Revolution) {
+		// Pappus: 2 pi * integral of r ds along the profile.
+		Mat pts = rev_curve_->Sample(4000);
+		double sum = 0.0;
+		for (int i = 1; i < pts.rows(); ++i) {
+			const double dx = pts(i, 0) - pts(i - 1, 0), dr = pts(i, 1) - pts(i - 1, 1);
+			sum += 0.5 * (pts(i - 1, 1) + pts(i, 1)) * std::sqrt(dx * dx + dr * dr);
+		}
+		return 2.0 * kPi * sum * rev_length * rev_length;
+	}
 	double lx = size[0], ly = size[1], lz = size[2];
 	return 2.0 * (lx * ly + ly * lz + lz * lx);
 }
 
 void PrimitiveModel::Validate() const {
+	if (shape == PrimitiveShape::Revolution) {
+		if (!(rev_length > 0.0)) throw std::invalid_argument("the body of revolution's length must be greater than zero");
+		Mat pts = rev_curve_->Sample(400);
+		double min_r = std::numeric_limits<double>::infinity();
+		for (int i = 1; i < pts.rows() - 1; ++i) min_r = std::min(min_r, pts(i, 1));
+		if (!(min_r > 0.0)) throw std::invalid_argument("the revolution profile touches or crosses the axis between its ends");
+		return;
+	}
 	if (shape == PrimitiveShape::Sphere) {
 		if (!(radius > 0.0)) throw std::invalid_argument("the sphere's radius must be greater than zero");
 		const char* axes = "XYZ";
@@ -172,6 +293,14 @@ std::vector<NamedMesh> PrimitiveModel::BuildMeshes(double tolerance) const {
 		if (mesh.cap_rings > 0) cap_rings = mesh.cap_rings;
 		return {{"Main", CylinderMesh(cyl_radius, cyl_length, around, along, cap_rings)}};
 	}
+	if (shape == PrimitiveShape::Revolution) {
+		// The spinner's loft defaults (propeller_model.cpp).
+		LoftOptions base;
+		base.min_v = 16;
+		base.min_u = 6;
+		base.apex_tolerance = 1e-5;
+		return {{"Main", TriangulateLoft(RevolutionLoft(), mesh.Apply(base, tolerance))}};
+	}
 	// The box: the entity's cells, or cells about as long as the shortest
 	// side (one cell per side was 12 triangles, which no analysis can use).
 	const double shortest = std::max(std::min({size[0], size[1], size[2]}), 1e-300);
@@ -192,6 +321,8 @@ std::vector<NamedLoft> PrimitiveModel::BuildLofts() const {
 	} else if (shape == PrimitiveShape::Cylinder) {
 		loft.source = CylinderLoft(cyl_radius, cyl_length);
 		loft.flat = true; // the end caps meet the side at an edge
+	} else if (shape == PrimitiveShape::Revolution) {
+		loft.source = RevolutionLoft();
 	} else {
 		loft.source = BoxLoft(size[0], size[1], size[2]);
 		loft.flat = true;
@@ -225,6 +356,39 @@ TopoDS_Shape PrimitiveModel::BuildSolid() const {
 		maker.Build();
 		if (!maker.IsDone()) throw std::runtime_error("could not build the cylinder");
 		return maker.Solid();
+	}
+	if (shape == PrimitiveShape::Revolution) {
+		// The spinner's construction (PropellerModel::SpinnerSolid): the
+		// profile as a B-spline edge in the xy plane, closed along the axis,
+		// the face revolved about x; here in L units and centred on the origin.
+		const double L = rev_length;
+		const NurbsCurve& c = *rev_curve_;
+		Mat poles = c.poles();
+		std::vector<double> weights = c.weights();
+		const int n = poles.rows();
+		TColgp_Array1OfPnt arr(1, n);
+		TColStd_Array1OfReal w(1, n);
+		for (int i = 0; i < n; ++i) {
+			arr.SetValue(i + 1, gp_Pnt((poles(i, 0) - 0.5) * L, poles(i, 1) * L, 0.0));
+			w.SetValue(i + 1, weights[i]);
+		}
+		auto [vals, mults] = c.GetUniqueKnots();
+		const int m = static_cast<int>(vals.size());
+		TColStd_Array1OfReal ka(1, m);
+		TColStd_Array1OfInteger ma(1, m);
+		for (int j = 0; j < m; ++j) {
+			ka.SetValue(j + 1, vals[j]);
+			ma.SetValue(j + 1, mults[j]);
+		}
+		Handle(Geom_BSplineCurve) curve = new Geom_BSplineCurve(arr, w, ka, ma, c.degree());
+		BRepBuilderAPI_MakeWire wire(BRepBuilderAPI_MakeEdge(curve).Edge(), BRepBuilderAPI_MakeEdge(gp_Pnt(0.5 * L, 0.0, 0.0), gp_Pnt(-0.5 * L, 0.0, 0.0)).Edge());
+		if (!wire.IsDone()) throw std::runtime_error("could not close the revolution profile along the axis");
+		BRepBuilderAPI_MakeFace face(wire.Wire(), true);
+		if (!face.IsDone()) throw std::runtime_error("could not make a face from the revolution profile");
+		BRepPrimAPI_MakeRevol revol(face.Face(), gp_Ax1(gp_Pnt(0, 0, 0), gp_Dir(1, 0, 0)), 2.0 * kPi);
+		revol.Build();
+		if (!revol.IsDone()) throw std::runtime_error("revolving the profile failed");
+		return revol.Shape();
 	}
 	double lx = size[0], ly = size[1], lz = size[2];
 	BRepPrimAPI_MakeBox maker(gp_Pnt(-0.5 * lx, -0.5 * ly, -0.5 * lz), lx, ly, lz);

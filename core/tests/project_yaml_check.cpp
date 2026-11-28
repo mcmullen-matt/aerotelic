@@ -194,7 +194,33 @@ void CheckPropellerRoundTrip() {
 	Check(spin_threw, "propeller: an unknown spin direction in a file is refused");
 }
 
+void CheckRevolutionRoundTrip() {
+	PrimitiveSpec pspec;
+	pspec.shape = PrimitiveShape::Revolution;
+	pspec.rev_length = 1.75;
+	pspec.rev_curve.degree = 2;
+	pspec.rev_curve.poles = Mat::FromRows({{0.0, 0.0}, {0.1, 0.2}, {0.6, 0.22}, {1.0, 0.0}});
+	ProjectEntity e;
+	e.name = "Rev1";
+	e.type = EntityType::Primitive;
+	e.model = pspec;
+	ProjectEntity back = RoundTripThroughText(e);
+	auto& ps = std::get<PrimitiveSpec>(back.model);
+	Check(ps.shape == PrimitiveShape::Revolution, "revolution round trip: shape 'revolution'");
+	CheckClose(ps.rev_length, 1.75, 1e-12, "revolution round trip: rev_length");
+	Check(ps.rev_curve.degree == 2 && ps.rev_curve.poles.rows() == 4 && std::fabs(ps.rev_curve.poles(2, 1) - 0.22) < 1e-12, "revolution round trip: rev_curve poles and degree");
+	// A file without the new keys (every project before 2026-11-28) reads
+	// back the default profile and length.
+	YAML::Node old;
+	old["shape"] = "cylinder";
+	old["cyl_radius"] = 0.3;
+	PrimitiveSpec from_old = DecodePrimitiveSpec(old);
+	const NurbsSpec def = PrimitiveModel::DefaultRevolutionCurve();
+	Check(from_old.rev_length == 2.0 && from_old.rev_curve.poles.rows() == def.poles.rows() && from_old.rev_curve.degree == def.degree, "revolution: a file without rev_length / rev_curve gets the defaults");
+}
+
 void CheckPrimitiveRoundTrip() {
+	CheckRevolutionRoundTrip();
 	PrimitiveSpec pspec;
 	pspec.shape = PrimitiveShape::Cylinder;
 	pspec.cyl_radius = 0.5;

@@ -214,6 +214,32 @@ int32 UAerotelicDocumentTestCommandlet::Main(const FString& Params)
 	CheckBuildsSolid(LoftedNacelle, TEXT("LoftedNacelle"));
 	CheckBuildsSolid(Propeller, TEXT("Propeller"));
 
+	// The body of revolution primitive (2026-11-28): added by the Add
+	// menu's label, built as its default ogive at L = 2, meshed closed, the
+	// mesh volume the model's, both halves of its profile on the axis.
+	UE_LOG(LogAerotelicDocumentTest, Display, TEXT("step: AddPrimitive (Body of Revolution)"));
+	AAerotelicEntityActor* Rev = Doc->AddPrimitive(TEXT("Body of Revolution"));
+	Check(Rev != nullptr, "a body of revolution primitive was added by its menu label");
+	if (Rev != nullptr)
+	{
+		CheckBuildsSolid(Rev, TEXT("Body of Revolution"));
+		const aerotelic::PrimitiveModel* Pm = Rev->GetModelAs<aerotelic::PrimitiveModel>();
+		Check(Pm != nullptr && Pm->shape == aerotelic::PrimitiveShape::Revolution && Pm->rev_length == 2.0, "body of revolution: the shape and the default length 2");
+		std::vector<aerotelic::NamedMesh> Meshes = Rev->GetPlacedMeshes(false);
+		Check(Meshes.size() == 1 && Meshes[0].mesh.IsClosedManifold() && Meshes[0].mesh.SignedVolume() > 0.0, "body of revolution: one closed, outward body");
+		if (Pm != nullptr && Meshes.size() == 1)
+		{
+			const double V = Meshes[0].mesh.SignedVolume();
+			// The placed mesh is at the viewport's tolerance (0.15% of the
+			// diagonal), whose facets under-read the volume by about 1.2% on
+			// this body; mesh_check holds the finer mesh to 0.5% of OCCT.
+			Check(FMath::Abs(V / Pm->Volume() - 1.0) < 2e-2, FString::Printf(TEXT("body of revolution: the mesh volume %.5f is the profile's pi int r^2 dx %.5f within 2%% (the display tolerance's facets)"), V, Pm->Volume()));
+			const aerotelic::Box3 B = Meshes[0].mesh.Bounds();
+			Check(FMath::Abs(B.min.x + 1.0) < 1e-6 && FMath::Abs(B.max.x - 1.0) < 1e-6 && FMath::Abs(B.max.y - 0.25) < 1e-2, "body of revolution: x from -L/2 to L/2, radius L/8 (fineness ratio 4)");
+		}
+		Doc->RemoveEntity(Rev);
+	}
+
 	for (AAerotelicEntityActor* E : { Nacelle, LoftedNacelle, Propeller })
 	{
 		if (E != nullptr) Doc->RemoveEntity(E);

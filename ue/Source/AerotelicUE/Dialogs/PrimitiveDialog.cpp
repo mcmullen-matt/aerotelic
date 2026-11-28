@@ -8,6 +8,7 @@
 #include "Entity/AerotelicEntityActor.h"
 #include "Widgets/NumericEntry.h"
 #include "Widgets/TabStrip.h"
+#include "Widgets/CurveEditor.h"
 #include "Widgets/CurveTabControls.h"
 #include "EntityDesignContent.h"
 #include "MeshTab.h"
@@ -23,16 +24,21 @@ namespace
 {
 	const FText kHelp = LOCTEXT("Help",
 		"WHAT A PRIMITIVE IS FOR\n"
-		"A canonical solid — a sphere, a box or a cylinder — sized by a few numbers, for marking reserved interior regions (payload bays, equipment volumes, anywhere the lattice fill must leave alone). "
-		"It has no aerodynamic meaning and no curves to edit.\n\n"
+		"A canonical solid — a sphere, a box, a cylinder or a body of revolution — sized by a few numbers (the body of revolution by a profile curve as well), for marking reserved interior regions (payload bays, equipment volumes), simple fairings, tanks and pods. "
+		"It has no aerodynamic meaning of its own; the panel method panels it as a closed non-lifting body.\n\n"
 		"SHAPE\n"
 		"Sphere: a Radius about the centre plus a Stretch along each of X, Y and Z scaling the radius that way (all three at 1 is a true sphere, anything else an ellipsoid). "
 		"Box: Length along X (the fuselage axis), Width along Y (lateral), Height along Z (vertical); equal sides make the default cube. "
-		"Cylinder: Radius and Length, with its axis along X. Changing the shape keeps the other shapes' numbers.\n\n"
+		"Cylinder: Radius and Length, with its axis along X. "
+		"Body of revolution: a Length L along the axis of rotation (X) and the profile on the Profile tab. Changing the shape keeps the other shapes' numbers.\n\n"
+		"PROFILE (body of revolution)\n"
+		"The propeller spinner's editor, with L for R: one curve, radius against length, revolved about the X axis. Both ends are held on the axis so the body is closed, and they move along the axis only via Length. "
+		"The curve is kept as fractions of L (x/L across, r/L up), so Length scales the whole body uniformly; the picture is drawn in model units. Drag poles, add or remove them, set the degree, reset the knots, or reset to the default -- the spinner's ogive at a fineness ratio of 4 (largest radius L/8). "
+		"The profile must stay above the axis between its ends.\n\n"
 		"PUTTING IT IN PLACE\n"
-		"Every primitive is built centred on the origin. To move it, right-click its row in the Scene tree and choose Transform: the translation there is the centre's position and the rotation turns it about that centre.\n\n"
+		"Every primitive is built centred on the origin (the body of revolution from x = -L/2 to +L/2). To move it, right-click its row in the Scene tree and choose Transform: the translation there is the centre's position and the rotation turns it about that centre.\n\n"
 		"READOUTS\n"
-		"Volume is exact. Surface area is exact too except for an ellipsoid, which has no closed form and is integrated numerically well beyond the digits shown. Extents are the overall size along X, Y and Z before any rotation.");
+		"Volume is exact for the sphere, box and cylinder and integrated along the profile for the body of revolution (pi times the integral of r squared). Surface area is exact too except for an ellipsoid and a body of revolution, which are integrated numerically well beyond the digits shown. Extents are the overall size along X, Y and Z before any rotation.");
 }
 
 void SPrimitiveDialog::Construct(const FArguments& InArgs, PrimitiveModel* InModel)
@@ -44,6 +50,36 @@ void SPrimitiveDialog::Construct(const FArguments& InArgs, PrimitiveModel* InMod
 	ShapeOptions.Add(MakeShared<FString>(TEXT("Sphere")));
 	ShapeOptions.Add(MakeShared<FString>(TEXT("Box")));
 	ShapeOptions.Add(MakeShared<FString>(TEXT("Cylinder")));
+	ShapeOptions.Add(MakeShared<FString>(TEXT("Body of revolution")));
+	const int32 NShapes = ShapeOptions.Num();
+
+	// ---- the revolution profile's editor: the propeller's Spinner editor with L for R ----
+	// Built first: the Length rows rescale it. The curve is (x/L, r/L) and
+	// the picture is in model units, so both scales are L.
+	FCurveEditorSlot ProfileSlot;
+	ProfileSlot.Curve = &Model->rev_curve_mut();
+	ProfileSlot.Color = FLinearColor(0.75f, 0.78f, 0.85f);
+	ProfileSlot.Label = LOCTEXT("ProfileLabel", "profile");
+	ProfileSlot.YClampLo = 0.0;
+	ProfileSlot.FixedPoles.Add(0, FVector2D(0.0, 0.0));
+	ProfileSlot.FixedPoles.Add(-1, FVector2D(1.0, 0.0));
+	ProfileSlot.Basis = ECurveBasisPlacement::Below;
+	const double L0 = FMath::Max(Model->rev_length, 1e-9);
+	TSharedRef<SCurveEditor> ProfileEditor = SNew(SCurveEditor)
+		.XLabel(LOCTEXT("XAxial", "Axial (x)"))
+		.YLabel(LOCTEXT("YRadius", "Radius (r)"))
+		.Title(LOCTEXT("ProfileTitle", "Body of revolution  ·  revolved about the X axis  ·  both ends on the axis"))
+		.DefaultYMax(0.25)
+		.XScale(L0).YScale(L0).EqualAspect(true);
+	ProfileEditor->SetSlots({ ProfileSlot });
+	FSimpleDelegate OnProfileChanged = FSimpleDelegate::CreateLambda([this]() { Changed(); });
+	ProfileEditor->SetOnChanged(OnProfileChanged);
+	auto SetLength = [Model, ProfileEditor](double V)
+	{
+		Model->rev_length = V;
+		const double L = FMath::Max(V, 1e-9);
+		ProfileEditor->SetScales(L, L);
+	};
 
 	auto Row = [](const FText& Label, TSharedRef<SWidget> Field, TAttribute<EVisibility> Vis, const FText& Tip)
 	{
@@ -70,11 +106,11 @@ void SPrimitiveDialog::Construct(const FArguments& InArgs, PrimitiveModel* InMod
 		SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight()
 		[ Row(LOCTEXT("Shape", "Shape:"),
-			SNew(SBox).MinDesiredWidth(140)
+			SNew(SBox).MinDesiredWidth(160)
 			[
 				SNew(SComboBox<TSharedPtr<FString>>)
 				.OptionsSource(&ShapeOptions)
-				.InitiallySelectedItem(ShapeOptions[FMath::Clamp(static_cast<int32>(Model->shape), 0, 2)])
+				.InitiallySelectedItem(ShapeOptions[FMath::Clamp(static_cast<int32>(Model->shape), 0, NShapes - 1)])
 				.OnGenerateWidget_Lambda([](TSharedPtr<FString> S) { return SNew(STextBlock).Text(FText::FromString(*S)); })
 				.OnSelectionChanged_Lambda([this, Model](TSharedPtr<FString> S, ESelectInfo::Type)
 				{
@@ -86,7 +122,7 @@ void SPrimitiveDialog::Construct(const FArguments& InArgs, PrimitiveModel* InMod
 						Changed();
 					}
 				})
-				[ SNew(STextBlock).Text_Lambda([this, Model]() { return FText::FromString(*ShapeOptions[FMath::Clamp(static_cast<int32>(Model->shape), 0, 2)]); }) ]
+				[ SNew(STextBlock).Text_Lambda([this, Model, NShapes]() { return FText::FromString(*ShapeOptions[FMath::Clamp(static_cast<int32>(Model->shape), 0, NShapes - 1)]); }) ]
 			],
 			EVisibility::Visible, LOCTEXT("ShapeTip", "Which canonical solid this primitive is.")) ]
 
@@ -114,6 +150,15 @@ void SPrimitiveDialog::Construct(const FArguments& InArgs, PrimitiveModel* InMod
 		+ SVerticalBox::Slot().AutoHeight()
 		[ NumRow(LOCTEXT("LengthX", "Length (X):"), 2, [Model]() { return Model->cyl_length; }, [Model](double V) { Model->cyl_length = V; }, LOCTEXT("CylLengthTip", "Length of the cylinder along its axis, which lies along X.")) ]
 
+		// ---- Body of revolution rows ----
+		+ SVerticalBox::Slot().AutoHeight()
+		[ NumRow(LOCTEXT("RevLength", "Length L (X):"), 3, [Model]() { return Model->rev_length; }, SetLength, LOCTEXT("RevLengthTip", "Length of the body along its axis of rotation, which lies along X: the one scale of the profile on the Profile tab (x/L across, r/L up).")) ]
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			SNew(SBox).Visibility_Lambda([this]() { return ShapeRowVisibility(3); }).Padding(0, 2)
+			[ MakeInfoLabel(LOCTEXT("RevHint", "The radius along the length is the curve on the Profile tab, revolved about X and held on the axis at both ends; Length scales the whole body.")) ]
+		]
+
 		// ---- Read-outs ----
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 8, 0, 0)
 		[ MakeMetricRow(LOCTEXT("Volume", "Volume:"), TAttribute<FText>::CreateLambda([this]() { return VolumeLabel.IsValid() ? VolumeLabel->GetText() : DashText(); })) ]
@@ -134,8 +179,60 @@ void SPrimitiveDialog::Construct(const FArguments& InArgs, PrimitiveModel* InMod
 			// (Placement is described in the Help tab's PUTTING IT IN PLACE.)
 		];
 
+	// ---- Profile tab: the Spinner tab's layout (PropellerDialog), L for R, no reference image ----
+	TSharedRef<SWidget> ProfileTab = SNew(SVerticalBox)
+		+ SVerticalBox::Slot().FillHeight(1.0f).Padding(4, 2) [ ProfileEditor ]
+		+ SVerticalBox::Slot().AutoHeight().Padding(8, 2)
+		[
+			MakeControlsRow(
+				{
+					Row(LOCTEXT("ProfileLengthLabel", "Length L:"),
+						SNew(SAerotelicNumericEntry).Value_Lambda([Model]() { return Model->rev_length; })
+							.MinValue(1e-9).MaxValue(1e9).Delta(0.1).LiveUpdate(false)
+							.OnValueCommitted_Lambda([this, Model, SetLength](double V, ETextCommit::Type)
+							{
+								if (FMath::IsNearlyEqual(V, Model->rev_length)) return;
+								SetLength(V);
+								Changed();
+							}),
+						EVisibility::Visible, LOCTEXT("ProfileLengthTip", "The body's length along its axis of rotation; the profile is kept as fractions of it.")),
+					MakeDegreeSpin(LOCTEXT("Degree", "Degree:"), [Model]() { return &Model->rev_curve_mut(); }, ProfileEditor, OnProfileChanged,
+						LOCTEXT("PolyDegreeTip", "Curve degree  (1 = polygon, 2 = quadratic, 3 = cubic ...).")),
+				},
+				{
+					MakeControlButton(LOCTEXT("ResetKnots", "Reset Knots"), LOCTEXT("ResetKnotsTip", "Put the knots back at their default spacing (points unchanged)"),
+						FOnClicked::CreateLambda([Model, ProfileEditor, OnProfileChanged]()
+						{
+							Model->rev_curve_mut().ResetKnotsPublic();
+							ProfileEditor->RequestRedraw();
+							OnProfileChanged.ExecuteIfBound();
+							return FReply::Handled();
+						})),
+					MakeControlButton(LOCTEXT("ResetDefault", "Reset to Default"), LOCTEXT("ResetDefaultTip", "The default profile: the spinner's ogive at a fineness ratio of 4, at the current length"),
+						FOnClicked::CreateLambda([Model, ProfileEditor, OnProfileChanged]()
+						{
+							aerotelic::NurbsSpec Spec = PrimitiveModel::DefaultRevolutionCurve();
+							Spec.weights.reset();
+							ResetCurveFromSpec(Model->rev_curve_mut(), Spec);
+							ProfileEditor->RequestRedraw();
+							OnProfileChanged.ExecuteIfBound();
+							return FReply::Handled();
+						})),
+				})
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(8, 2)
+		[
+			MakeInfoLabel(TAttribute<FText>::CreateLambda([Model]()
+			{
+				return Model->shape == PrimitiveShape::Revolution
+					? LOCTEXT("ProfileInfo", "One curve, radius against length, revolved about the X axis. Both ends are held on the axis so the body is closed; they move along the axis only via Length. The curve must stay above the axis between its ends.")
+					: LOCTEXT("ProfileInfoOff", "This profile is used when the Shape tab's shape is Body of revolution; it is kept while another shape is chosen.");
+			}).Get())
+		];
+
 	TArray<FAerotelicTab> Tabs;
 	Tabs.Add({ LOCTEXT("ShapeTab", "Shape"), ShapeTab });
+	Tabs.Add({ LOCTEXT("ProfileTab", "Profile"), ProfileTab });
 	Tabs.Add({ LOCTEXT("MeshTab", "Mesh"), MakeMeshTab(Model, aerotelic::project_yaml::EntityType::Primitive, OnChangedDelegate) });
 	Tabs.Add({ LOCTEXT("HelpTab", "Help"), MakeHelpTab(FText::Join(FText::FromString(TEXT("\n\n")), kHelp, MeshTabHelpText(aerotelic::project_yaml::EntityType::Primitive))) });
 
@@ -156,6 +253,7 @@ void SPrimitiveDialog::RefreshReadouts()
 {
 	try
 	{
+		DraftModel->Validate();
 		const std::array<double, 3> Extents = DraftModel->Extents();
 		VolumeLabel->SetText(FormatG(DraftModel->Volume(), 4));
 		AreaLabel->SetText(FormatG(DraftModel->SurfaceArea(), 4));

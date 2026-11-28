@@ -4,22 +4,33 @@
 // (or ellipsoid), a box, a cylinder -- sized by a few numbers. See the
 // Python module's docstring for the full rationale (payload-bay /
 // fill-exclusion volumes, centred on the origin, axis conventions).
+//
+// Body of revolution (2026-11-28, Matt): a fourth shape, a NURBS profile of
+// radius against axial position revolved about the x axis -- the
+// propeller's spinner as a primitive of its own. ONE length scale, the
+// length L along the axis of rotation: the profile is kept as (x/L, r/L),
+// both end poles held on the axis, so changing L scales the whole body.
+// Built centred on the origin like the cylinder (x from -L/2 to L/2).
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <string>
 
 #include <TopoDS_Shape.hxx>
 
+#include "aerotelic/nurbs.hpp"
 #include "aerotelic/solid_model.hpp"
 
 namespace aerotelic {
 
-enum class PrimitiveShape { Sphere, Box, Cylinder };
+enum class PrimitiveShape { Sphere, Box, Cylinder, Revolution };
 
 class PrimitiveModel : public ISolidModel {
 public:
-	PrimitiveModel() = default;
+	PrimitiveModel();
+	PrimitiveModel(const PrimitiveModel& other);
+	PrimitiveModel& operator=(const PrimitiveModel& other);
 
 	PrimitiveShape shape = PrimitiveShape::Sphere;
 	std::string name = "Primitive";
@@ -28,8 +39,23 @@ public:
 	std::array<double, 3> size = {2.0, 2.0, 2.0};
 	double cyl_radius = 1.0;
 	double cyl_length = 2.0;
+	// The body of revolution's length along its axis (x), the one scale of
+	// its profile.
+	double rev_length = 2.0;
 
 	void SetShape(PrimitiveShape s) { shape = s; }
+
+	// The revolution profile, (x/L, r/L), an open curve from (0, 0) to
+	// (1, 0). Set from a spec (the end poles are put on the axis as the
+	// spinner's are); the default is the spinner's ogive at a fineness
+	// ratio of 4 (maximum radius L/8).
+	const NurbsCurve& rev_curve() const { return *rev_curve_; }
+	NurbsCurve& rev_curve_mut() { return *rev_curve_; }
+	void SetRevolutionCurve(const NurbsSpec& spec);
+	NurbsSpec RevolutionCurveSpec() const { return rev_curve_->Serialize(); }
+	static NurbsSpec DefaultRevolutionCurve();
+	// The profile's largest r/L.
+	double RevolutionMaxRadiusRatio() const;
 
 	std::array<double, 3> SemiAxes() const; // radius * stretch
 	bool IsTrueSphere() const;
@@ -46,8 +72,13 @@ public:
 	// The same solid as a closed triangle mesh, analytically (mesh.hpp).
 	std::vector<NamedMesh> BuildMeshes(double tolerance) const override;
 	// The same as a loft: the ellipsoid, cylinder and box section functions
-	// of mesh.hpp (the box flagged flat).
+	// of mesh.hpp (the box flagged flat), the revolved profile as rings.
 	std::vector<NamedLoft> BuildLofts() const override;
+
+private:
+	// The revolved profile as the chain of rings TriangulateLoft takes.
+	LoftSource RevolutionLoft() const;
+	std::unique_ptr<NurbsCurve> rev_curve_;
 };
 
 PrimitiveShape ParseShape(const std::string& s);

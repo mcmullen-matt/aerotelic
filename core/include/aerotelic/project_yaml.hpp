@@ -75,6 +75,7 @@ FuselageSpec DecodeFuselageSpec(const YAML::Node& node, bool* out_legacy = nullp
 // Mirrors PrimitiveModel's public fields directly (it has no separate
 // *Spec struct of its own).
 struct PrimitiveSpec {
+	PrimitiveSpec() : rev_curve(PrimitiveModel::DefaultRevolutionCurve()) {}
 	PrimitiveShape shape = PrimitiveShape::Sphere;
 	std::string name = "Primitive";
 	double radius = 1.0;
@@ -82,6 +83,11 @@ struct PrimitiveSpec {
 	std::array<double, 3> size = {2.0, 2.0, 2.0};
 	double cyl_radius = 1.0;
 	double cyl_length = 2.0;
+	// The body of revolution (2026-11-28): its length along the axis and
+	// its profile (x/L, r/L). Saved as rev_length / rev_curve; a file
+	// without them gets the defaults.
+	double rev_length = 2.0;
+	NurbsSpec rev_curve;
 };
 YAML::Node Encode(const PrimitiveSpec& spec);
 PrimitiveSpec DecodePrimitiveSpec(const YAML::Node& node);

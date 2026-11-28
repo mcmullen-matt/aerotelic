@@ -85,4 +85,5 @@ public:
 	TSharedPtr<FUICommandInfo> AddSphere;
 	TSharedPtr<FUICommandInfo> AddBox;
 	TSharedPtr<FUICommandInfo> AddCylinder;
+	TSharedPtr<FUICommandInfo> AddRevolution;
 };

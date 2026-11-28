@@ -86,6 +86,7 @@ std::unique_ptr<ISolidModel> ModelOf(const project_yaml::ProjectEntity& e) {
 			const project_yaml::PrimitiveSpec& ps = std::get<project_yaml::PrimitiveSpec>(e.model);
 			auto pm = std::make_unique<PrimitiveModel>();
 			pm->shape = ps.shape; pm->name = ps.name; pm->radius = ps.radius; pm->stretch = ps.stretch; pm->size = ps.size; pm->cyl_radius = ps.cyl_radius; pm->cyl_length = ps.cyl_length;
+			pm->rev_length = ps.rev_length; pm->SetRevolutionCurve(ps.rev_curve);
 			return pm;
 		}
 		default: return nullptr;

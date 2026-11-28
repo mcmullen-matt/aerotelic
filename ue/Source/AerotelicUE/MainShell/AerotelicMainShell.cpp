@@ -527,6 +527,7 @@ void SAerotelicMainShell::BindCommands()
 	Commands->MapAction(C.AddSphere, FExecuteAction::CreateSP(this, &SAerotelicMainShell::OnAddPrimitive, FString(TEXT("Sphere"))));
 	Commands->MapAction(C.AddBox, FExecuteAction::CreateSP(this, &SAerotelicMainShell::OnAddPrimitive, FString(TEXT("Box"))));
 	Commands->MapAction(C.AddCylinder, FExecuteAction::CreateSP(this, &SAerotelicMainShell::OnAddPrimitive, FString(TEXT("Cylinder"))));
+	Commands->MapAction(C.AddRevolution, FExecuteAction::CreateSP(this, &SAerotelicMainShell::OnAddPrimitive, FString(TEXT("Body of Revolution"))));
 }
 
 // ---------------------------------------------------------------- menu bar
@@ -933,7 +934,8 @@ TSharedRef<SWidget> SAerotelicMainShell::BuildEntityToolbar()
 		+ SHorizontalBox::Slot().AutoWidth() [ MakeGroupLabel(TEXT("PRIMITIVE"), TEXT("#c8b848")) ]
 		+ SHorizontalBox::Slot().AutoWidth() [ MakeIconButton(C.AddSphere, TEXT("SPH"), TEXT("#f0e088"), TEXT("#1a1806"), TEXT("#8a7c28")) ]
 		+ SHorizontalBox::Slot().AutoWidth() [ MakeIconButton(C.AddBox, TEXT("BOX"), TEXT("#f0e088"), TEXT("#1a1806"), TEXT("#8a7c28")) ]
-		+ SHorizontalBox::Slot().AutoWidth() [ MakeIconButton(C.AddCylinder, TEXT("CYL"), TEXT("#f0e088"), TEXT("#1a1806"), TEXT("#8a7c28")) ];
+		+ SHorizontalBox::Slot().AutoWidth() [ MakeIconButton(C.AddCylinder, TEXT("CYL"), TEXT("#f0e088"), TEXT("#1a1806"), TEXT("#8a7c28")) ]
+		+ SHorizontalBox::Slot().AutoWidth() [ MakeIconButton(C.AddRevolution, TEXT("REV"), TEXT("#f0e088"), TEXT("#1a1806"), TEXT("#8a7c28")) ];
 }
 
 TSharedRef<SWidget> SAerotelicMainShell::MakeDropdown(const TCHAR* Abbrev, const FText& ToolTip, TSharedRef<SWidget> (SAerotelicMainShell::*MakeMenu)())

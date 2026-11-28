@@ -77,6 +77,8 @@ namespace
 			Ps.size = Pm->size;
 			Ps.cyl_radius = Pm->cyl_radius;
 			Ps.cyl_length = Pm->cyl_length;
+			Ps.rev_length = Pm->rev_length;
+			Ps.rev_curve = Pm->RevolutionCurveSpec();
 			OutSpec = Ps;
 			return true;
 		}
@@ -116,6 +118,8 @@ namespace
 			Pm->size = Ps.size;
 			Pm->cyl_radius = Ps.cyl_radius;
 			Pm->cyl_length = Ps.cyl_length;
+			Pm->rev_length = Ps.rev_length;
+			Pm->SetRevolutionCurve(Ps.rev_curve);
 			return Pm;
 		}
 		case EntityType::Boolean:

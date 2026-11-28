@@ -621,6 +621,8 @@ YAML::Node Encode(const PrimitiveSpec& spec) {
 	n["size"] = size;
 	n["cyl_radius"] = spec.cyl_radius;
 	n["cyl_length"] = spec.cyl_length;
+	n["rev_length"] = spec.rev_length;
+	n["rev_curve"] = Encode(spec.rev_curve);
 	return n;
 }
 
@@ -639,6 +641,8 @@ PrimitiveSpec DecodePrimitiveSpec(const YAML::Node& node) {
 	}
 	spec.cyl_radius = node["cyl_radius"] ? node["cyl_radius"].as<double>() : 1.0;
 	spec.cyl_length = node["cyl_length"] ? node["cyl_length"].as<double>() : 2.0;
+	if (node["rev_length"]) spec.rev_length = node["rev_length"].as<double>();
+	if (node["rev_curve"]) spec.rev_curve = DecodeNurbsSpec(node["rev_curve"]);
 	return spec;
 }
 

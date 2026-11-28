@@ -44,7 +44,7 @@ namespace
 		{
 			return Type == EntityType::Primitive ? static_cast<const PrimitiveModel*>(Model)->shape : PrimitiveShape::Sphere;
 		}
-		bool IsLofted() const { return Type != EntityType::Primitive || Shape() == PrimitiveShape::Sphere; }
+		bool IsLofted() const { return Type != EntityType::Primitive || Shape() == PrimitiveShape::Sphere || Shape() == PrimitiveShape::Revolution; }
 		bool IsBox() const { return Type == EntityType::Primitive && Shape() == PrimitiveShape::Box; }
 		bool IsCylinder() const { return Type == EntityType::Primitive && Shape() == PrimitiveShape::Cylinder; }
 		bool IsWingLike() const { return Type == EntityType::Wing || Type == EntityType::Propeller; }
@@ -226,7 +226,7 @@ FText MeshTabHelpText(EntityType Type)
 	if (Type == EntityType::Primitive)
 	{
 		Text += TEXT("A box has cells along X, Y and Z (automatic: cells about as long as its shortest side -- a 1 x 10 x 1 bar is 1 x 10 x 1 cells; the single cell of old was 12 triangles, which no analysis could use). ")
-			TEXT("A cylinder has points round the axis, cells along it and rings on each cap. A sphere is a loft like the bodies below.\n");
+			TEXT("A cylinder has points round the axis, cells along it and rings on each cap. A sphere and a body of revolution are lofts like the bodies below.\n");
 	}
 	Text += TEXT("A lofted body: Panels along and Panels round are uniform intervals on top of the loft's own sections and corners -- the stations and ring points the triangulation starts from. ")
 		TEXT("Refine to tolerance adds points and stations wherever a straight chord misses the curve by more than the tolerance (automatic: 0.15% of the body's diagonal) and splits strips longer than the aspect limit times their rings' spacing; switched off, the grid stands as given: a clean structured grid of the size you choose, which is what the panel method likes (a dense solve is comfortable to a few thousand panels; the Panel Method dialog's mesh report says what you have).");

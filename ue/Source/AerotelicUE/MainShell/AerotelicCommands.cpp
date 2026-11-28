@@ -81,6 +81,7 @@ void FAerotelicCommands::RegisterCommands()
 	UI_COMMAND(AddSphere, "Sphere", "Add new Primitive entity -- a sphere, sized by its radius and stretched along any axis into an ellipsoid, centred on the origin until moved with Transform", EUserInterfaceActionType::Button, FInputChord());
 	UI_COMMAND(AddBox, "Box", "Add new Primitive entity -- a box, sized along X, Y and Z (a cube by default), centred on the origin until moved with Transform", EUserInterfaceActionType::Button, FInputChord());
 	UI_COMMAND(AddCylinder, "Cylinder", "Add new Primitive entity -- a cylinder, sized by its radius and length, with its axis along X and centred on the origin until moved with Transform", EUserInterfaceActionType::Button, FInputChord());
+	UI_COMMAND(AddRevolution, "Body of Revolution", "Add new Primitive entity -- a body of revolution: a profile of radius against length (the propeller spinner's editor) revolved about X, sized by its length along the axis, centred on the origin until moved with Transform", EUserInterfaceActionType::Button, FInputChord());
 }
 
 #undef LOCTEXT_NAMESPACE
