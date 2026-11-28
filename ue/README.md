@@ -929,8 +929,9 @@ unknowns, take a second or two per angle.
   dashed curve per body (its own networks' force and moment, a mirrored
   entity's reflected copy included; the image side is already in the
   network sums) and the total in white. With a single solution a table
-  replaces the charts -- a column per body and the total -- with the lift
-  from the wake doublet strength (the exact circulation).
+  replaces the charts -- the six coefficients across, a row per body and
+  a Total row down -- with the lift from the wake doublet strength (the
+  exact circulation).
 
 `core/tests/panel_loads_check.cpp` checks the strips against the network
 force, their order, the chords, the plane cuts (at a strip's centre within
@@ -3642,7 +3643,10 @@ back with every field.
   automated run is `run_aerotelic_dev.bat`'s switch
   `-AerotelicPanelSmoke` (with or without a project; an empty scene gets a
   default wing; no welcome screen): the High Order Panel dialog opens,
-  solves at 0 and 4 degrees, steps through its three result tabs saving
+  solves at 0 and 4 degrees (or the list given by
+  `-AerotelicPanelSmokeAlpha=<list>`; a single angle pictures the
+  forces-and-moments table instead of the charts), steps through its
+  three result tabs saving
   `Saved/Screenshots/panel_smoke_{surface,loads,polars}.png`, and quits.
   Look at the pictures. With `-AerotelicProject=<path>\p38.yaml` it
   solves the whole P-38 (seven bodies, ~2400 unknowns, a few seconds a

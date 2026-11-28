@@ -1043,33 +1043,49 @@ namespace
 				PolarTable->AddSlot().AutoHeight().Padding(0, 0, 0, 8)
 				[
 					SNew(STextBlock).Text(FText::FromString(FString::Printf(TEXT("One solution, α = %g°, β = %g°. Wind axes: lift normal to the stream in the plane of symmetry, drag along it, side force along the third axis; moments about the origin on the reference length %.4g %s, roll about the stream, pitch about the side axis, yaw about the lift axis.%s"), C.AlphaDeg, C.BetaDeg, ReferenceLength, UTF8_TO_TCHAR(Units.LengthName()),
-						bMany ? TEXT(" One column per body (its own triangles of a fused surface; a mirrored body with both halves) and the total of them all.") : TEXT("")))).AutoWrapText(true)
+						bMany ? TEXT(" One row per body (its own triangles of a fused surface; a mirrored body with both halves) and the total of them all.") : TEXT("")))).AutoWrapText(true)
 				];
-				const float LabelW = 220.0f, CellW = 110.0f;
+				// Coefficients across, bodies down (Matt, 2026-11-28).
+				const float LabelW = 178.0f, CellW = 102.0f; // 178 + 6 x 102 = 790 fits the 820-wide window; "Front Motor Cowling (mirror)" fits 178
 				auto Cell = [&](const FString& Text, bool bBold)
 				{
 					return SNew(SBox).WidthOverride(CellW).HAlign(HAlign_Right).Padding(FMargin(0, 0, 10, 0))
 						[ SNew(STextBlock).Text(FText::FromString(Text)).Font(FCoreStyle::GetDefaultFontStyle(bBold ? "Bold" : "Regular", 9)) ];
 				};
-				if (bMany)
+				// A column head: the symbol in bold over its description, "C_L  lift" split at the double space.
+				auto Head = [&](const TCHAR* Name)
 				{
-					TSharedRef<SHorizontalBox> Head = SNew(SHorizontalBox);
-					Head->AddSlot().AutoWidth() [ SNew(SBox).WidthOverride(LabelW) [ SNew(STextBlock).Text(LOCTEXT("CoefHead", "Coefficient")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ] ];
-					for (const FShare& Sh : C.Shares) Head->AddSlot().AutoWidth() [ Cell(Sh.Name, false) ];
-					Head->AddSlot().AutoWidth() [ Cell(TEXT("Total"), true) ];
-					PolarTable->AddSlot().AutoHeight().Padding(0, 2, 0, 4) [ Head ];
+					const FString Full(Name);
+					FString Symbol = Full, Description;
+					Full.Split(TEXT("  "), &Symbol, &Description);
+					return SNew(SBox).WidthOverride(CellW).HAlign(HAlign_Right).VAlign(VAlign_Bottom).Padding(FMargin(0, 0, 10, 0))
+						[
+							SNew(SVerticalBox)
+							+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Right)
+							[ SNew(STextBlock).Text(FText::FromString(Symbol)).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
+							+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Right)
+							[ SNew(STextBlock).Text(FText::FromString(Description)).Font(FCoreStyle::GetDefaultFontStyle("Regular", 8)).AutoWrapText(true).Justification(ETextJustify::Right) ]
+						];
+				};
+				{
+					TSharedRef<SHorizontalBox> HeadRow = SNew(SHorizontalBox);
+					HeadRow->AddSlot().AutoWidth().VAlign(VAlign_Bottom) [ SNew(SBox).WidthOverride(LabelW) [ SNew(STextBlock).Text(bMany ? LOCTEXT("BodyHead", "Body") : FText::GetEmpty()).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ] ];
+					for (int32 i = 0; i < 6; ++i) HeadRow->AddSlot().AutoWidth() [ Head(Coefs[i].Name) ];
+					PolarTable->AddSlot().AutoHeight().Padding(0, 2, 0, 4) [ HeadRow ];
 				}
-				for (int32 i = 0; i < 6; ++i)
+				auto AddRow = [&](const FString& Label, TFunction<double(int32)> Value, bool bBold)
 				{
 					TSharedRef<SHorizontalBox> Row = SNew(SHorizontalBox);
-					Row->AddSlot().AutoWidth().VAlign(VAlign_Center) [ SNew(SBox).WidthOverride(LabelW) [ SNew(STextBlock).Text(FText::FromString(Coefs[i].Name)) ] ];
-					if (bMany)
-					{
-						for (const FCoefs& K : C.ByBody) Row->AddSlot().AutoWidth() [ Cell(FString::Printf(TEXT("%.5f"), K.*(Coefs[i].Body)), false) ];
-					}
-					Row->AddSlot().AutoWidth() [ Cell(FString::Printf(TEXT("%.5f"), C.*(Coefs[i].Member)), bMany) ];
+					Row->AddSlot().AutoWidth().VAlign(VAlign_Center) [ SNew(SBox).WidthOverride(LabelW) [ SNew(STextBlock).Text(FText::FromString(Label)).Font(FCoreStyle::GetDefaultFontStyle(bBold ? "Bold" : "Regular", 9)) ] ];
+					for (int32 i = 0; i < 6; ++i) Row->AddSlot().AutoWidth() [ Cell(FString::Printf(TEXT("%.5f"), Value(i)), bBold) ];
 					PolarTable->AddSlot().AutoHeight().Padding(0, 2) [ Row ];
+				};
+				if (bMany)
+				{
+					for (int32 b = 0; b < C.Shares.Num() && b < C.ByBody.Num(); ++b)
+						AddRow(C.Shares[b].Name, [&C, b, &Coefs](int32 i) { return C.ByBody[b].*(Coefs[i].Body); }, false);
 				}
+				AddRow(TEXT("Total"), [&C, &Coefs](int32 i) { return C.*(Coefs[i].Member); }, bMany);
 				if (C.Sol.lift_from_wake)
 				{
 					PolarTable->AddSlot().AutoHeight().Padding(0, 8, 0, 0)
@@ -1445,7 +1461,11 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 	if (FParse::Param(FCommandLine::Get(), TEXT("AerotelicPanelSmoke")))
 	{
 		S->bSmoke = true;
-		S->AlphaBox->SetText(FText::FromString(TEXT("0, 4")));
+		// -AerotelicPanelSmokeAlpha=<list> overrides the swept angles, e.g. a
+		// single angle to picture the forces-and-moments TABLE instead of the charts.
+		FString Alphas(TEXT("0, 4"));
+		FParse::Value(FCommandLine::Get(), TEXT("AerotelicPanelSmokeAlpha="), Alphas);
+		S->AlphaBox->SetText(FText::FromString(Alphas));
 		S->PathBox->SetText(FText::GetEmpty());
 		S->Solve();
 	}
