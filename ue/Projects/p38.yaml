@@ -140,12 +140,45 @@ entities:
           []
       pole_links:
         {}
+      structure:
+        frames:
+          between: 8
+          height: 0.10000000000000001
+          thickness: 0.002
+        stringers:
+          - name: Longeron 1
+            around: 0.125
+            x_start: 0
+            x_end: 1
+            height: 0.10000000000000001
+            thickness: 0.001
+          - name: Longeron 2
+            around: 0.375
+            x_start: 0
+            x_end: 1
+            height: 0.10000000000000001
+            thickness: 0.001
+          - name: Longeron 3
+            around: 0.625
+            x_start: 0
+            x_end: 1
+            height: 0.10000000000000001
+            thickness: 0.001
+          - name: Longeron 4
+            around: 0.875
+            x_start: 0
+            x_end: 1
+            height: 0.10000000000000001
+            thickness: 0.001
     color: [0.33333298563957214, 0.33333298563957214, 0.33333298563957214]
     hidden: true
-    mass: {material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}, skin_thickness: 0.001}
+    bodies:
+      - name: Main
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+        skin_thickness: 0.001
   - name: Wing
     type: wing
-    mirror: true
+    mirror: false
     placement:
       translation:
         - 3.1000000000000001
@@ -1241,8 +1274,37 @@ entities:
           hinge_tip: 0.80000000000000004
           gap: 0.0040000000000000001
           side_gap: 0.0040000000000000001
+      structure:
+        ribs:
+          at_sections: true
+          at_flap_ends: true
+          between: 8
+          thickness: 0.0015
+        spars:
+          - name: Front spar
+            x_root: 0.25
+            x_tip: 0.25
+            eta_root: 0
+            eta_tip: 1
+            thickness: 0.002
+          - name: Rear spar
+            x_root: 0.65000000000000002
+            x_tip: 0.65000000000000002
+            eta_root: 0
+            eta_tip: 1
+            thickness: 0.002
+        stringers:
+          []
+      symmetric: true
     color: [0.33333298563957214, 0.33333298563957214, 0.33333298563957214]
-    mass: {material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}, skin_thickness: 0.001}
+    hidden: true
+    bodies:
+      - name: Main
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+        skin_thickness: 0.001
+      - name: Flap 1
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+        skin_thickness: 0.001
   - name: Boom
     type: fuselage
     mirror: true
@@ -1370,9 +1432,42 @@ entities:
           []
       pole_links:
         {}
+      structure:
+        frames:
+          between: 8
+          height: 0.10000000000000001
+          thickness: 0.002
+        stringers:
+          - name: Longeron 1
+            around: 0.125
+            x_start: 0
+            x_end: 1
+            height: 0.029999999999999999
+            thickness: 0.001
+          - name: Longeron 2
+            around: 0.375
+            x_start: 0
+            x_end: 1
+            height: 0.029999999999999999
+            thickness: 0.001
+          - name: Longeron 3
+            around: 0.625
+            x_start: 0
+            x_end: 1
+            height: 0.029999999999999999
+            thickness: 0.001
+          - name: Longeron 4
+            around: 0.875
+            x_start: 0
+            x_end: 1
+            height: 0.029999999999999999
+            thickness: 0.001
     color: [0.33333298563957214, 0.33333298563957214, 0.33333298563957214]
     hidden: true
-    mass: {material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}, skin_thickness: 0.001}
+    bodies:
+      - name: Main
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+        skin_thickness: 0.001
   - name: VT
     type: wing
     mirror: true
@@ -2481,12 +2576,39 @@ entities:
           hinge_tip: 0.80000000000000004
           gap: 0.0040000000000000001
           side_gap: 0.0040000000000000001
+      structure:
+        ribs:
+          at_sections: true
+          at_flap_ends: true
+          between: 8
+          thickness: 0.0015
+        spars:
+          - name: Front spar
+            x_root: 0.25
+            x_tip: 0.25
+            eta_root: 0
+            eta_tip: 1
+            thickness: 0.002
+          - name: Rear spar
+            x_root: 0.55000000000000004
+            x_tip: 0.55000000000000004
+            eta_root: 0
+            eta_tip: 1
+            thickness: 0.002
+        stringers:
+          []
     color: [0.33333298563957214, 0.33333298563957214, 0.33333298563957214]
     hidden: true
-    mass: {material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}, skin_thickness: 0.001}
+    bodies:
+      - name: Main
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+        skin_thickness: 0.001
+      - name: Flap 1
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+        skin_thickness: 0.001
   - name: HT
     type: wing
-    mirror: true
+    mirror: false
     placement:
       translation:
         - 10.6
@@ -3592,9 +3714,37 @@ entities:
           hinge_tip: 0.69999999999999996
           gap: 0.0040000000000000001
           side_gap: 0.0040000000000000001
+      structure:
+        ribs:
+          at_sections: true
+          at_flap_ends: true
+          between: 8
+          thickness: 0.0015
+        spars:
+          - name: Front spar
+            x_root: 0.25
+            x_tip: 0.25
+            eta_root: 0
+            eta_tip: 1
+            thickness: 0.002
+          - name: Rear spar
+            x_root: 0.59999999999999998
+            x_tip: 0.59999999999999998
+            eta_root: 0
+            eta_tip: 1
+            thickness: 0.002
+        stringers:
+          []
+      symmetric: true
     color: [0.33333298563957214, 0.33333298563957214, 0.33333298563957214]
     hidden: true
-    mass: {material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}, skin_thickness: 0.001}
+    bodies:
+      - name: Main
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+        skin_thickness: 0.001
+      - name: Flap 1
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+        skin_thickness: 0.001
   - name: Nacelle 6
     type: nacelle
     mirror: true
@@ -3711,9 +3861,42 @@ entities:
           - 0.875
       chevron_count: 0
       chevron_depth: 0.0625
+      structure:
+        frames:
+          between: 8
+          height: 0.10000000000000001
+          thickness: 0.002
+        stringers:
+          - name: Longeron 1
+            around: 0.125
+            x_start: 0
+            x_end: 1
+            height: 0.029999999999999999
+            thickness: 0.001
+          - name: Longeron 2
+            around: 0.375
+            x_start: 0
+            x_end: 1
+            height: 0.029999999999999999
+            thickness: 0.001
+          - name: Longeron 3
+            around: 0.625
+            x_start: 0
+            x_end: 1
+            height: 0.029999999999999999
+            thickness: 0.001
+          - name: Longeron 4
+            around: 0.875
+            x_start: 0
+            x_end: 1
+            height: 0.029999999999999999
+            thickness: 0.001
     color: [0.33333298563957214, 0.33333298563957214, 0.33333298563957214]
     hidden: true
-    mass: {material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}, skin_thickness: 0.001}
+    bodies:
+      - name: Main
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+        skin_thickness: 0.001
   - name: Propeller 7
     type: propeller
     mirror: true
@@ -5703,8 +5886,39 @@ entities:
                   - 0.99425250276046251
                   - 0.99666051580363746
                   - 0.99838573363481975
+        structure:
+          ribs:
+            at_sections: true
+            at_flap_ends: true
+            between: 8
+            thickness: 0.0015
+          spars:
+            - name: Front spar
+              x_root: 0.25
+              x_tip: 0.25
+              eta_root: 0
+              eta_tip: 1
+              thickness: 0.002
+            - name: Rear spar
+              x_root: 0.65000000000000002
+              x_tip: 0.65000000000000002
+              eta_root: 0
+              eta_tip: 1
+              thickness: 0.002
+          stringers:
+            []
     hidden: true
-    mass: {material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}}
+    bodies:
+      - name: Spinner
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+      - name: Blade 1
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+      - name: Blade 2
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+      - name: Blade 3
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
+      - name: Blade 4
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
   - name: Cylinder 8
     type: primitive
     mirror: true
@@ -5734,20 +5948,23 @@ entities:
       cyl_length: 4
     color: [0.33333298563957214, 0.33333298563957214, 0.33333298563957214]
     hidden: true
-    mass: {material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}}
+    bodies:
+      - name: Main
+        material: {name: Aluminium 2024-T3, density: 2780, youngs_modulus: 73100000000, poisson_ratio: 0.33000000000000002, allowable_stress: 345000000}
 booleans:
   - name: BoolOp 1
     operation: fuse
     operands:
       - Center
       - Wing
-      - {mirror: Wing}
       - Boom
       - {mirror: Boom}
       - VT
       - {mirror: VT}
       - HT
-      - {mirror: HT}
       - Nacelle 6
       - {mirror: Nacelle 6}
-    hidden: true
+    bodies:
+      - name: Body 1
+        material: {name: Aluminium 2024-T3 sheet, density: 2768, youngs_modulus: 72400000000, poisson_ratio: 0.33000000000000002, allowable_stress: 324000000}
+        skin_thickness: 0.001
