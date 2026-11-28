@@ -259,4 +259,41 @@ SectionCut CutSection(const BodyResult& body, const Vec3& axis, double s, bool m
 // `mirror_y` adds every body's image about y = 0 as well.
 std::vector<Vec3> BinnedLoads(const Solution& sol, const Vec3& axis, const std::vector<double>& edges, bool mirror_y);
 
+// ---- skin friction: the flat plate on every panel (2026-11-28) ----
+//
+// A viscous drag estimate over an inviscid solution, the three-dimensional
+// form of the Section Aerodynamics cue (section_aero.hpp): every panel is a
+// piece of flat plate a running length s from its component's leading
+// edge, at its own edge speed V_e. Re_s = (Re / L) (V_e / V_inf) s;
+// laminar below the transition Reynolds number, turbulent at or above it,
+//   cf = 0.664 Re_s^-1/2 (Blasius)   or   cf = 0.0592 Re_s^-1/5 (Prandtl-Schlichting),
+// and the shear acts along the surface velocity: the panel's force over
+// q_inf is cf (V_e / V_inf)^2 A t_hat. The running length is along x (+x
+// aft) from the leading edge of the component's OWN triangles (the mask):
+// with a span axis, the foremost vertex of each band along that axis
+// (bands about 1.5 panels wide), interpolated linearly between bands --
+// a wing's leading edge at the panel's span station, a fin's at its
+// height; without one, the component's foremost point (a fuselage's
+// nose), and the same for every panel of it. The length is floored at a
+// tenth of the panel's size so a panel lying in the leading-edge plane
+// stays finite; the stagnation point is not sought (at incidence the lower
+// surface's laminar run reads a little short and the upper's a little
+// long). Base faces and surfaces in another body's wake get the plate law
+// like everything else: no base drag, no interference.
+struct SkinFrictionOptions {
+	double reynolds_per_length = 0.0;   // Re per unit of the mesh's length (V_inf / nu); 0: nothing computed
+	double transition_re_x = 3.5e6;     // Re_s at which the plate is taken turbulent (the section cue's value)
+	std::optional<Vec3> span_axis;      // bands along it locate the leading edge per station (unset: the nose)
+	bool mirror_y = false;              // add every panel's image about y = 0 (the symmetric solve)
+	const std::vector<char>* mask = nullptr;   // this component's panels of the body (unset: all)
+};
+struct SkinFriction {
+	Vec3 force;                 // sum cf (V_e/V_inf)^2 A t_hat, the image included; / S_ref for coefficients
+	double area = 0.0;          // wetted area counted (image included)
+	double laminar_area = 0.0;  // of it, laminar
+	int panels = 0;
+	double min_running_length = 0.0, max_running_length = 0.0;
+};
+SkinFriction FlatPlateFriction(const BodyResult& body, const Vec3& free_stream, const SkinFrictionOptions& options);
+
 } // namespace aerotelic::tripanel

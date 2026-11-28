@@ -274,6 +274,8 @@ namespace AerotelicAeroTrim
 		TSharedPtr<FCase> C = MakeShared<FCase>();
 		C->AlphaDeg = AlphaDeg;
 		C->BetaDeg = BetaDeg;
+		C->ReynoldsPerLength = Setup.ReynoldsPerLength > 0.0 ? Setup.ReynoldsPerLength : 0.0;
+		C->TransitionReX = Setup.TransitionReX;
 		if (Control != nullptr && Control->IsSet())
 		{
 			C->Control = Control->Label;
@@ -624,8 +626,30 @@ namespace AerotelicAeroTrim
 			}
 			Sh.bImaged = C.bImagedSolve;
 			const double S = C.ReferenceAreaSolved > 0.0 ? C.ReferenceAreaSolved : 1.0;
-			C.ByBody.Add(WindAxes(F * (1.0 / S), M * (1.0 / S)));
+			FCoefs K = WindAxes(F * (1.0 / S), M * (1.0 / S));
+			// The flat-plate skin friction of the share's own panels (2026-11-28):
+			// a wing's leading edge per span station, a body's nose.
+			if (C.ReynoldsPerLength > 0.0 && Sh.Body >= 0 && Sh.Body < static_cast<int32>(C.Sol.bodies.size()))
+			{
+				tripanel::SkinFrictionOptions O;
+				O.reynolds_per_length = C.ReynoldsPerLength;
+				O.transition_re_x = C.TransitionReX;
+				O.mirror_y = C.bImagedSolve;
+				O.mask = Sh.Mask.empty() ? nullptr : &Sh.Mask;
+				if (Sh.bWing) O.span_axis = aerotelic::Vec3{ Sh.SpanAxis.X, Sh.SpanAxis.Y, Sh.SpanAxis.Z };
+				const tripanel::SkinFriction Fr = tripanel::FlatPlateFriction(C.Sol.bodies[Sh.Body], C.Stream, O);
+				K.CDf = aerotelic::Dot(Fr.force, C.Stream) / S;
+				K.LaminarFraction = Fr.area > 0.0 ? Fr.laminar_area / Fr.area : 0.0;
+			}
+			K.CDtotal = K.CD + K.CDf;
+			C.ByBody.Add(K);
 		}
+		// The configuration's friction is the shares' sum (every panel is
+		// some share's); the laminar fraction is area-weighted by share
+		// only approximately, so it is reported per share.
+		C.CDf = 0.0;
+		for (const FCoefs& K : C.ByBody) C.CDf += K.CDf;
+		C.CDtotal = C.CD + C.CDf;
 		C.CpMin = 1.0;
 		C.CpMax = -1e9;
 		C.NBody = 0;

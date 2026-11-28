@@ -591,6 +591,90 @@ int main() {
 				Check(worst_clear > 0.0, F("wake routing: every routed path point lies outside the slab (closest %.4f)", worst_clear));
 			}
 		}
+		// ---- 8. flat-plate skin friction on a synthetic solution ----
+		// A thin box 1 long (x), 1 wide (y), 0.004 thick with the free stream
+		// on every panel: the top and bottom are a flat plate of unit chord,
+		// the long sides two thin strips of the same running length, the ends
+		// carry no tangential flow. Against the plate laws integrated over
+		// the chord, laminar C_D = 1.328 Re^-1/2 per side and turbulent
+		// C_D = 0.074 Re^-1/5 per side, on the wetted area 2 + 2 x 0.004. The
+		// sum evaluates 1/sqrt(s) at each triangle's centroid, which under-reads
+		// the leading-edge cell (the first 1/60 of the chord holds 13% of the
+		// laminar drag), hence the tolerances.
+		{
+			const int nx = 60;
+			BodyResult plate;
+			plate.mesh = BoxMesh(1.0, 1.0, 0.004, nx, 10, 1);
+			const Vec3 stream{1.0, 0.0, 0.0};
+			for (const auto& tr : plate.mesh.triangles) {
+				PanelResult p;
+				const Vec3 a = plate.mesh.vertices[tr[0]], b = plate.mesh.vertices[tr[1]], c = plate.mesh.vertices[tr[2]];
+				p.centre = (a + b + c) * (1.0 / 3.0);
+				const Vec3 n = Cross(b - a, c - a);
+				p.area = 0.5 * Length(n);
+				p.normal = Normalized(n);
+				p.velocity = stream - p.normal * Dot(stream, p.normal);
+				p.cp = 1.0 - LengthSq(p.velocity);
+				plate.panels.push_back(p);
+			}
+			const double wetted = 2.0 + 2.0 * 0.004;
+			SkinFrictionOptions lam;
+			lam.reynolds_per_length = 1.0e5;      // Re_s stays below 3.5e6: laminar throughout
+			SkinFriction fl = FlatPlateFriction(plate, stream, lam);
+			const double cd_lam = 1.328 / std::sqrt(1.0e5) * wetted;
+			std::printf("skin friction: laminar plate Re 1e5: C_D %.5f against 1.328 Re^-1/2 x %.3f = %.5f (%d panels, area %.4f, laminar %.4f, s %.4f..%.4f)\n",
+				fl.force.x, wetted, cd_lam, fl.panels, fl.area, fl.laminar_area, fl.min_running_length, fl.max_running_length);
+			Check(std::fabs(fl.force.x / cd_lam - 1.0) < 0.08, F("skin friction: laminar plate within 8%% of Blasius (%.5f vs %.5f)", fl.force.x, cd_lam));
+			Check(fl.laminar_area == fl.area && fl.area > 1.99 * 1.0, F("skin friction: every counted panel laminar, the ends left out (area %.4f)", fl.area));
+			Check(std::fabs(fl.force.y) < 1e-12 && std::fabs(fl.force.z) < 1e-12, "skin friction: the shear is along the stream only");
+			Check(std::fabs(fl.min_running_length - 1.0 / (3.0 * nx)) < 1e-9 && std::fabs(fl.max_running_length - (1.0 - 1.0 / (3.0 * nx))) < 1e-9,
+				F("skin friction: running lengths from the leading edge, %.4f to %.4f", fl.min_running_length, fl.max_running_length));
+			SkinFrictionOptions turb = lam;
+			turb.reynolds_per_length = 1.0e7;
+			turb.transition_re_x = 0.0;            // turbulent from the edge
+			SkinFriction ft = FlatPlateFriction(plate, stream, turb);
+			const double cd_turb = 0.074 * std::pow(1.0e7, -0.2) * wetted;
+			std::printf("skin friction: turbulent plate Re 1e7: C_D %.5f against 0.074 Re^-1/5 x %.3f = %.5f\n", ft.force.x, wetted, cd_turb);
+			Check(std::fabs(ft.force.x / cd_turb - 1.0) < 0.03, F("skin friction: turbulent plate within 3%% of Prandtl-Schlichting (%.5f vs %.5f)", ft.force.x, cd_turb));
+			Check(ft.laminar_area == 0.0, "skin friction: nothing laminar with the transition at zero");
+			// Transition part way: Re 1e7 per length with Re_tr 3.5e6 turns
+			// turbulent at s = 0.35; the laminar area is that fraction.
+			SkinFrictionOptions mixed = lam;
+			mixed.reynolds_per_length = 1.0e7;
+			SkinFriction fm = FlatPlateFriction(plate, stream, mixed);
+			Check(std::fabs(fm.laminar_area / fm.area - 0.35) < 0.02, F("skin friction: transition at Re_s 3.5e6 leaves %.3f of the area laminar (0.35)", fm.laminar_area / fm.area));
+			Check(fm.force.x > ft.force.x * 0.6 && fm.force.x < ft.force.x, F("skin friction: the mixed plate (%.5f) drags less than the turbulent one (%.5f)", fm.force.x, ft.force.x));
+			// The image doubles everything; a mask halves it.
+			SkinFrictionOptions img = lam;
+			img.mirror_y = true;
+			SkinFriction fi = FlatPlateFriction(plate, stream, img);
+			Check(std::fabs(fi.force.x / (2.0 * fl.force.x) - 1.0) < 1e-9 && std::fabs(fi.area / (2.0 * fl.area) - 1.0) < 1e-9, F("skin friction: the image about y = 0 doubles the force and the area (%.6f vs 2 x %.6f)", fi.force.x, fl.force.x));
+			std::vector<char> top(plate.panels.size(), 0);
+			for (size_t t = 0; t < plate.panels.size(); ++t) if (plate.panels[t].normal.z > 0.5) top[t] = 1;
+			SkinFrictionOptions masked = lam;
+			masked.mask = &top;
+			SkinFriction fk = FlatPlateFriction(plate, stream, masked);
+			Check(std::fabs(fk.area - 1.0) < 1e-9 && std::fabs(fk.force.x - fl.force.x / wetted) < 1e-6, F("skin friction: the top face alone by mask, area %.4f, C_D %.5f", fk.area, fk.force.x));
+			// With a span axis the leading edge is found per band: shift the
+			// plate's rows so the edge is swept, and the running length must
+			// follow it rather than the foremost point.
+			BodyResult swept = plate;
+			for (Vec3& v : swept.mesh.vertices) v.x += 0.5 * (v.y + 0.5);
+			for (size_t t = 0; t < swept.panels.size(); ++t) {
+				const auto& tr = swept.mesh.triangles[t];
+				swept.panels[t].centre = (swept.mesh.vertices[tr[0]] + swept.mesh.vertices[tr[1]] + swept.mesh.vertices[tr[2]]) * (1.0 / 3.0);
+			}
+			SkinFrictionOptions nose = lam;
+			SkinFriction fn = FlatPlateFriction(swept, stream, nose);
+			SkinFrictionOptions banded = lam;
+			banded.span_axis = Vec3{0.0, 1.0, 0.0};
+			SkinFriction fb = FlatPlateFriction(swept, stream, banded);
+			std::printf("skin friction: swept plate from the nose C_D %.5f (s to %.3f), per band %.5f (s to %.3f), straight plate %.5f\n", fn.force.x, fn.max_running_length, fb.force.x, fb.max_running_length, fl.force.x);
+			Check(fn.max_running_length > 1.3 && fb.max_running_length < 1.05, F("skin friction: the banded leading edge follows the sweep (s to %.3f against %.3f from the nose)", fb.max_running_length, fn.max_running_length));
+			Check(std::fabs(fb.force.x / fl.force.x - 1.0) < 0.03, F("skin friction: the swept plate per band drags as the straight one (%.5f vs %.5f)", fb.force.x, fl.force.x));
+			SkinFrictionOptions none;
+			Check(FlatPlateFriction(plate, stream, none).panels == 0, "skin friction: no Reynolds number, no estimate");
+		}
 	} catch (const std::exception& e) {
 		Check(false, std::string("exception: ") + e.what());
 	}

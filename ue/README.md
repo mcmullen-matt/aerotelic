@@ -929,9 +929,26 @@ unknowns, take a second or two per angle.
   dashed curve per body (its own networks' force and moment, a mirrored
   entity's reflected copy included; the image side is already in the
   network sums) and the total in white. With a single solution a table
-  replaces the charts -- the six coefficients across, a row per body and
+  replaces the charts -- the coefficients across, a row per body and
   a Total row down -- with the lift from the wake doublet strength (the
-  exact circulation).
+  exact circulation). The drag comes in three columns (2026-11-28):
+  C_D,p the pressure (induced) drag of the potential flow, C_D,f a
+  flat-plate skin-friction estimate and C_D their sum. The estimate
+  (`tripanel::FlatPlateFriction`) treats every panel as a flat plate at
+  its running length from its component's leading edge (a wing's at the
+  panel's span station, found per band along the span axis and
+  interpolated; a body's at its nose), at its own edge speed:
+  Re_s = (Re per unit length)(V_e/V_inf) s, Blasius below the transition
+  Re_x (3.5e6, the Section Aerodynamics cue's), Prandtl-Schlichting
+  above, the shear along the surface velocity resolved on the stream.
+  The Set-up tab asks for the Reynolds number PER UNIT LENGTH (V/nu in
+  the project's length unit; default 20 m/s at sea level) so that no
+  component's length is presumed. The laminar share of each component's
+  wetted area is listed under the table. `tri_panel_check` section 8
+  checks the routine on a thin box against the plate laws (laminar within
+  8%, the centroid rule under-reading the leading-edge cell; turbulent
+  within 3%), the transition fraction, the image, the mask and a swept
+  edge followed per band.
 
 `core/tests/panel_loads_check.cpp` checks the strips against the network
 force, their order, the chords, the plane cuts (at a strip's centre within

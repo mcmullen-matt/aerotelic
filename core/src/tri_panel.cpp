@@ -10,6 +10,7 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 #include "aerotelic/mesh_cut.hpp"
 #include "aerotelic/parallel.hpp"
@@ -1064,6 +1065,105 @@ std::vector<Vec3> BinnedLoads(const Solution& sol, const Vec3& axis, const std::
 		}
 	}
 	return bins;
+}
+
+SkinFriction FlatPlateFriction(const BodyResult& body, const Vec3& free_stream, const SkinFrictionOptions& o) {
+	SkinFriction out;
+	const double v_inf = Length(free_stream);
+	if (!(o.reynolds_per_length > 0.0) || !(v_inf > 0.0) || body.panels.empty()) return out;
+	const TriMesh& mesh = body.mesh;
+	auto counted = [&](size_t t) {
+		if (t >= body.panels.size() || !(body.panels[t].area > 0.0)) return false;
+		if (o.mask != nullptr && t < o.mask->size() && !(*o.mask)[t]) return false;
+		return true;
+	};
+
+	// The leading edge: the minimum x of the component's own triangles, per
+	// band along the span axis (bands about one and a half panels wide, so
+	// a swept edge is followed station by station), or one band for all.
+	double area_sum = 0.0;
+	int n_counted = 0;
+	double lo = 1e300, hi = -1e300;
+	const Vec3 axis = o.span_axis ? Normalized(*o.span_axis) : Vec3{0.0, 0.0, 0.0};
+	for (size_t t = 0; t < mesh.triangles.size(); ++t) {
+		if (!counted(t)) continue;
+		area_sum += body.panels[t].area;
+		++n_counted;
+		if (o.span_axis) {
+			for (int k = 0; k < 3; ++k) {
+				const double a = Dot(mesh.vertices[mesh.triangles[t][k]], axis);
+				lo = std::min(lo, a); hi = std::max(hi, a);
+			}
+		}
+	}
+	if (n_counted == 0) return out;
+	const double panel_size = std::sqrt(area_sum / n_counted);
+	int n_bands = 1;
+	if (o.span_axis && hi > lo && panel_size > 0.0) n_bands = std::clamp(static_cast<int>(std::ceil((hi - lo) / (1.5 * panel_size))), 1, 4000);
+	auto band_of = [&](double a) {
+		if (n_bands == 1 || !(hi > lo)) return 0;
+		return std::clamp(static_cast<int>((a - lo) / (hi - lo) * n_bands), 0, n_bands - 1);
+	};
+	// Per band, the foremost vertex: its x and its station along the axis.
+	// The leading edge between stations is interpolated linearly through
+	// those points (a swept edge sampled at the grid's stations is exact),
+	// and held beyond the first and last.
+	std::vector<double> x_le(n_bands, 1e300), a_le(n_bands, 0.0);
+	for (size_t t = 0; t < mesh.triangles.size(); ++t) {
+		if (!counted(t)) continue;
+		for (int k = 0; k < 3; ++k) {
+			const Vec3& v = mesh.vertices[mesh.triangles[t][k]];
+			const double a = o.span_axis ? Dot(v, axis) : 0.0;
+			const int b = o.span_axis ? band_of(a) : 0;
+			if (v.x < x_le[b]) { x_le[b] = v.x; a_le[b] = a; }
+		}
+	}
+	std::vector<std::pair<double, double>> edge;   // (station, x) of the filled bands, in station order
+	for (int b = 0; b < n_bands; ++b) if (x_le[b] < 1e299) edge.emplace_back(a_le[b], x_le[b]);
+	std::sort(edge.begin(), edge.end());
+	auto edge_x_at = [&](double a) {
+		if (edge.size() == 1 || a <= edge.front().first) return edge.front().second;
+		if (a >= edge.back().first) return edge.back().second;
+		auto it = std::lower_bound(edge.begin(), edge.end(), std::make_pair(a, -1e300));
+		const auto& hi_pt = *it;
+		const auto& lo_pt = *(it - 1);
+		const double w = hi_pt.first > lo_pt.first ? (a - lo_pt.first) / (hi_pt.first - lo_pt.first) : 0.0;
+		return lo_pt.second + (hi_pt.second - lo_pt.second) * w;
+	};
+
+	out.min_running_length = 1e300;
+	for (size_t t = 0; t < mesh.triangles.size(); ++t) {
+		if (!counted(t)) continue;
+		const PanelResult& r = body.panels[t];
+		// The surface velocity's tangential part (the solver's is tangential
+		// already; a synthetic one may not be), relative to the free stream.
+		Vec3 vt = r.velocity - r.normal * Dot(r.velocity, r.normal);
+		const double speed = Length(vt);
+		if (!(speed > 1e-9 * v_inf)) continue;
+		const Vec3 t_hat = vt * (1.0 / speed);
+		const double q = speed / v_inf;
+		const double s_floor = 0.1 * std::sqrt(r.area);
+		const double x_edge = edge_x_at(o.span_axis ? Dot(r.centre, axis) : 0.0);
+		const double s = std::max(r.centre.x - x_edge, s_floor);
+		const double re_s = o.reynolds_per_length * q * s;
+		if (!(re_s > 0.0)) continue;
+		const bool laminar = re_s < o.transition_re_x;
+		const double cf = laminar ? 0.664 / std::sqrt(re_s) : 0.0592 * std::pow(re_s, -0.2);
+		const Vec3 f = t_hat * (cf * q * q * r.area);
+		out.force += f;
+		out.area += r.area;
+		if (laminar) out.laminar_area += r.area;
+		++out.panels;
+		out.min_running_length = std::min(out.min_running_length, s);
+		out.max_running_length = std::max(out.max_running_length, s);
+		if (o.mirror_y) {
+			out.force += Vec3{f.x, -f.y, f.z};
+			out.area += r.area;
+			if (laminar) out.laminar_area += r.area;
+		}
+	}
+	if (out.panels == 0) out.min_running_length = 0.0;
+	return out;
 }
 
 } // namespace aerotelic::tripanel

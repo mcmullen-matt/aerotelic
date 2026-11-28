@@ -72,10 +72,15 @@ namespace AerotelicAeroTrim
 		bool bImaged = false;         // the plane was on: its image is the other half
 	};
 
-	// Wind-axis coefficients.
+	// Wind-axis coefficients. CD is the pressure (induced) drag of the
+	// potential flow; CDf the flat-plate skin friction estimate along the
+	// stream (tripanel::FlatPlateFriction, 2026-11-28, zero without a
+	// Reynolds number) and CDtotal their sum. LaminarFraction: of the
+	// component's wetted area, how much the estimate took laminar.
 	struct FCoefs
 	{
 		double CL = 0.0, CD = 0.0, CY = 0.0, Cl = 0.0, Cm = 0.0, Cn = 0.0;
+		double CDf = 0.0, CDtotal = 0.0, LaminarFraction = 0.0;
 	};
 
 	// A control the trim turns: a flap of a chosen wing.
@@ -108,9 +113,12 @@ namespace AerotelicAeroTrim
 		aerotelic::Vec3 MomentReference;         // the solve's
 		bool bImagedSolve = false;               // the solve had the plane: every share is imaged
 		double ReferenceAreaSolved = 1.0;        // the solve's reference area
+		double ReynoldsPerLength = 0.0;          // the skin-friction estimate's Re per project length unit (0: none)
+		double TransitionReX = 3.5e6;
 		tripanel::Solution Sol;
 		bool bSolved = false;
 		double CL = 0.0, CD = 0.0, CY = 0.0, Cl = 0.0, Cm = 0.0, Cn = 0.0;
+		double CDf = 0.0, CDtotal = 0.0;         // skin friction (the shares' sum) and CD + CDf
 		TArray<FCoefs> ByBody;                   // per share
 		double CpMin = 1.0, CpMax = -1e9;
 		int32 NBody = 0, NWake = 0;
@@ -124,6 +132,11 @@ namespace AerotelicAeroTrim
 		bool bFuse = true;                      // fuse overlapping bodies before paneling
 		double WakeChords = 20.0;               // wake length in reference lengths
 		double ReferenceArea = 1.0, ReferenceLength = 1.0;   // project units
+		// The skin-friction estimate (Derive fills FCoefs::CDf): the Reynolds
+		// number per unit length, V / nu, per PROJECT length unit, so no
+		// component's own length is presumed; 0 leaves the estimate at zero.
+		double ReynoldsPerLength = 0.0;
+		double TransitionReX = 3.5e6;
 		TArray<AAerotelicEntityActor*> LiveEntities() const;
 	};
 

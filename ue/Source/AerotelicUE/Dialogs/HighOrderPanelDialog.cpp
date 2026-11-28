@@ -260,6 +260,9 @@ namespace
 		TSharedPtr<SCheckBox> SymmetryCheck, FuseCheck, ShowMeshCheck;
 		bool bSymmetryTouched = false;
 		double WakeChords = 20.0;
+		// The skin-friction estimate's Reynolds number PER UNIT LENGTH (V / nu,
+		// per project length unit) and the transition Re_x (2026-11-28).
+		double ReynoldsPerLength = 0.0, TransitionReX = 3.5e6;
 		double ReferenceArea = 1.0, ReferenceLength = 1.0;
 		TSharedPtr<SEditableTextBox> AlphaBox, BetaBox, PathBox;
 		TSharedPtr<STextBlock> LblWarn, LblMesh, LblSummary, LblInput;
@@ -318,6 +321,8 @@ namespace
 			S.bSymmetry = SymmetryCheck.IsValid() && SymmetryCheck->IsChecked();
 			S.bFuse = !FuseCheck.IsValid() || FuseCheck->IsChecked();
 			S.WakeChords = WakeChords;
+			S.ReynoldsPerLength = ReynoldsPerLength;
+			S.TransitionReX = TransitionReX;
 			S.ReferenceArea = ReferenceArea; S.ReferenceLength = ReferenceLength;
 			return S;
 		}
@@ -1040,13 +1045,29 @@ namespace
 				PolarTable->ClearChildren();
 				const FCase& C = *Cases[0];
 				const bool bMany = C.Shares.Num() > 1;
+				const bool bFriction = C.ReynoldsPerLength > 0.0;
 				PolarTable->AddSlot().AutoHeight().Padding(0, 0, 0, 8)
 				[
-					SNew(STextBlock).Text(FText::FromString(FString::Printf(TEXT("One solution, α = %g°, β = %g°. Wind axes: lift normal to the stream in the plane of symmetry, drag along it, side force along the third axis; moments about the origin on the reference length %.4g %s, roll about the stream, pitch about the side axis, yaw about the lift axis.%s"), C.AlphaDeg, C.BetaDeg, ReferenceLength, UTF8_TO_TCHAR(Units.LengthName()),
-						bMany ? TEXT(" One row per body (its own triangles of a fused surface; a mirrored body with both halves) and the total of them all.") : TEXT("")))).AutoWrapText(true)
+					SNew(STextBlock).Text(FText::FromString(FString::Printf(TEXT("One solution, α = %g°, β = %g°. Wind axes: lift normal to the stream in the plane of symmetry, drag along it, side force along the third axis; moments about the origin on the reference length %.4g %s, roll about the stream, pitch about the side axis, yaw about the lift axis.%s%s"), C.AlphaDeg, C.BetaDeg, ReferenceLength, UTF8_TO_TCHAR(Units.LengthName()),
+						bMany ? TEXT(" One row per body (its own triangles of a fused surface; a mirrored body with both halves) and the total of them all.") : TEXT(""),
+						bFriction ? *FString::Printf(TEXT(" C_D,p is the pressure (induced) drag of the potential flow; C_D,f the flat-plate skin friction at Re %.4g per %s with transition at Re_x %.3g (every panel at its running length from its component's leading edge and its own edge speed, laminar below, turbulent above); C_D their sum."), C.ReynoldsPerLength, UTF8_TO_TCHAR(Units.LengthName()), C.TransitionReX)
+							: TEXT(" No Reynolds number per unit length was given on the Set-up tab, so the skin-friction column is zero.")))).AutoWrapText(true)
 				];
-				// Coefficients across, bodies down (Matt, 2026-11-28).
-				const float LabelW = 178.0f, CellW = 102.0f; // 178 + 6 x 102 = 790 fits the 820-wide window; "Front Motor Cowling (mirror)" fits 178
+				// Coefficients across, bodies down (Matt, 2026-11-28); the drag in
+				// three columns: pressure, skin friction and their sum.
+				struct FColumn { const TCHAR* Name; double FCase::*Member; double FCoefs::*Body; };
+				const FColumn Columns[8] = {
+					{ TEXT("C_L  lift"), &FCase::CL, &FCoefs::CL },
+					{ TEXT("C_D,p  pressure (induced) drag"), &FCase::CD, &FCoefs::CD },
+					{ TEXT("C_D,f  skin friction"), &FCase::CDf, &FCoefs::CDf },
+					{ TEXT("C_D  total drag"), &FCase::CDtotal, &FCoefs::CDtotal },
+					{ TEXT("C_Y  side force"), &FCase::CY, &FCoefs::CY },
+					{ TEXT("C_l  roll (about the stream)"), &FCase::Cl, &FCoefs::Cl },
+					{ TEXT("C_m  pitch"), &FCase::Cm, &FCoefs::Cm },
+					{ TEXT("C_n  yaw (about the lift)"), &FCase::Cn, &FCoefs::Cn },
+				};
+				const int32 NColumns = UE_ARRAY_COUNT(Columns);
+				const float LabelW = 178.0f, CellW = 102.0f; // 178 + 8 x 102 = 994 fits the 1040-wide window; "Front Motor Cowling (mirror)" fits 178
 				auto Cell = [&](const FString& Text, bool bBold)
 				{
 					return SNew(SBox).WidthOverride(CellW).HAlign(HAlign_Right).Padding(FMargin(0, 0, 10, 0))
@@ -1070,22 +1091,35 @@ namespace
 				{
 					TSharedRef<SHorizontalBox> HeadRow = SNew(SHorizontalBox);
 					HeadRow->AddSlot().AutoWidth().VAlign(VAlign_Bottom) [ SNew(SBox).WidthOverride(LabelW) [ SNew(STextBlock).Text(bMany ? LOCTEXT("BodyHead", "Body") : FText::GetEmpty()).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ] ];
-					for (int32 i = 0; i < 6; ++i) HeadRow->AddSlot().AutoWidth() [ Head(Coefs[i].Name) ];
+					for (int32 i = 0; i < NColumns; ++i) HeadRow->AddSlot().AutoWidth() [ Head(Columns[i].Name) ];
 					PolarTable->AddSlot().AutoHeight().Padding(0, 2, 0, 4) [ HeadRow ];
 				}
 				auto AddRow = [&](const FString& Label, TFunction<double(int32)> Value, bool bBold)
 				{
 					TSharedRef<SHorizontalBox> Row = SNew(SHorizontalBox);
 					Row->AddSlot().AutoWidth().VAlign(VAlign_Center) [ SNew(SBox).WidthOverride(LabelW) [ SNew(STextBlock).Text(FText::FromString(Label)).Font(FCoreStyle::GetDefaultFontStyle(bBold ? "Bold" : "Regular", 9)) ] ];
-					for (int32 i = 0; i < 6; ++i) Row->AddSlot().AutoWidth() [ Cell(FString::Printf(TEXT("%.5f"), Value(i)), bBold) ];
+					for (int32 i = 0; i < NColumns; ++i) Row->AddSlot().AutoWidth() [ Cell(FString::Printf(TEXT("%.5f"), Value(i)), bBold) ];
 					PolarTable->AddSlot().AutoHeight().Padding(0, 2) [ Row ];
 				};
 				if (bMany)
 				{
 					for (int32 b = 0; b < C.Shares.Num() && b < C.ByBody.Num(); ++b)
-						AddRow(C.Shares[b].Name, [&C, b, &Coefs](int32 i) { return C.ByBody[b].*(Coefs[i].Body); }, false);
+						AddRow(C.Shares[b].Name, [&C, b, &Columns](int32 i) { return C.ByBody[b].*(Columns[i].Body); }, false);
 				}
-				AddRow(TEXT("Total"), [&C, &Coefs](int32 i) { return C.*(Coefs[i].Member); }, bMany);
+				AddRow(TEXT("Total"), [&C, &Columns](int32 i) { return C.*(Columns[i].Member); }, bMany);
+				if (bFriction && C.ByBody.Num() > 0)
+				{
+					// How much of each component the estimate took laminar.
+					FString Laminar;
+					for (int32 b = 0; b < C.Shares.Num() && b < C.ByBody.Num(); ++b)
+					{
+						if (C.Shares[b].bMirrorCopy || C.ByBody[b].CDf == 0.0) continue;
+						Laminar += FString::Printf(TEXT("%s%s %.0f%%"), Laminar.IsEmpty() ? TEXT("") : TEXT(", "), *C.Shares[b].Name, 100.0 * C.ByBody[b].LaminarFraction);
+					}
+					if (!Laminar.IsEmpty())
+						PolarTable->AddSlot().AutoHeight().Padding(0, 8, 0, 0)
+						[ MakeInfoLabel(FText::FromString(FString::Printf(TEXT("Laminar share of the wetted area: %s. A wing's leading edge is taken at each span station, a body's at its nose; the running length is along the stream axis from there. Blunt faces and surfaces in another body's wake get the plate law like the rest: no base drag, no interference."), *Laminar))) ];
+				}
 				if (C.Sol.lift_from_wake)
 				{
 					PolarTable->AddSlot().AutoHeight().Padding(0, 8, 0, 0)
@@ -1187,7 +1221,8 @@ namespace
 		"Without flaps the aero copy is the wing's own body. A boolean result is paneled as its operands' aero copies. Bodies whose bounds overlap are FUSED into one closed surface by the mesh boolean before anything is solved, so nothing of one body lies inside another -- a wing root inside a fuselage, a tailplane on a fin -- which a panel method cannot tolerate (panels inside another body are not a wetted surface). "
 		"The mesh report on the Set-up tab lists every body's triangle count, edge lengths, worst aspect ratio and closedness, what was fused, and warns of anything left overlapping; tick the box to see the mesh with its edges in the main 3D view. A dense solve is comfortable to a few thousand panels and runs by GMRES beyond; coarsen the grids on the Mesh tabs for a quick look, refine them for the answer.\n\n"
 		"SET-UP\n"
-		"Choose the bodies, the angles and the references, then Solve. The angle of attack and the angle of sideslip each take one value or a comma separated list, but only one of them may be a list: the solutions are a sweep of that angle with the other fixed. Sideslip needs the symmetry plane off. The solves run in the background, one per angle; the dialog stays usable.\n\n"
+		"Choose the bodies, the angles and the references, then Solve. The angle of attack and the angle of sideslip each take one value or a comma separated list, but only one of them may be a list: the solutions are a sweep of that angle with the other fixed. Sideslip needs the symmetry plane off. The solves run in the background, one per angle; the dialog stays usable. "
+		"The Reynolds number per unit length (V/ν in the project's length unit; 1.37 million per metre is 20 m/s at sea level) and the transition Re_x feed only the skin-friction estimate of the Forces and Moments table; the potential solution does not depend on them.\n\n"
 		"SURFACE PRESSURE\n"
 		"The panels coloured by the pressure coefficient, flat per panel with their edges drawn (so the mesh is in plain sight), lit from the eye. Left-drag orbits, right- or middle-drag pans, the wheel zooms, Home frames the bodies. "
 		"Click the colour bar to set the minimum, the maximum, the colour map and the edges; the range defaults to the 2nd to 98th percentile of the pressures of every solution together. The arrows step between solutions.\n\n"
@@ -1197,7 +1232,11 @@ namespace
 		"The last view, All bodies, is l / q of the whole configuration along y: every panel's load spread over uniform bins.\n\n"
 		"FORCES AND MOMENTS\n"
 		"The wind-axis coefficients against the swept angle: lift, induced drag (a potential flow has no friction) and side force; roll about the stream, pitch about the side axis and yaw about the lift axis, about the origin on the reference length. "
-		"With more than one body each chart shows a dashed curve per body -- its own triangles of a fused surface -- and the total in white. With a single solution the values are tabulated instead, with the lift from the wake circulation beside the pressure-integrated total: the two agree to a few per cent on a sound mesh, and drift apart on a poor one.\n\n"
+		"With more than one body each chart shows a dashed curve per body -- its own triangles of a fused surface -- and the total in white. With a single solution the values are tabulated instead, the coefficients across and a row per body with the total last, with the lift from the wake circulation beside the pressure-integrated total: the two agree to a few per cent on a sound mesh, and drift apart on a poor one.\n\n"
+		"SKIN FRICTION (the table's C_D,f and C_D)\n"
+		"A viscous drag estimate over the inviscid solution, the three-dimensional form of the Section Aerodynamics cue. Every panel is a piece of flat plate at its running length s from its component's leading edge -- a wing's at the panel's span station, a body's at its nose, s measured along the stream axis -- at its own edge speed: Re_s = (Re per unit length) (V_e/V∞) s, laminar below the transition Re_x with Blasius' c_f = 0.664 Re_s^-1/2, turbulent at or above it with Prandtl-Schlichting's c_f = 0.0592 Re_s^-1/5. "
+		"The shear acts along the surface velocity, so the panel's drag is c_f (V_e/V∞)² A resolved on the stream, summed over each component's own panels (the image included when the plane is on) and divided by S_ref. C_D,p is the pressure drag of the potential flow, the induced drag; C_D is the sum of the two. "
+		"The Reynolds number is given per unit length so that no component's own length is presumed. Not modelled: the stagnation point (the run starts at the planform leading edge), base drag on blunt faces, the wake of one body over another, pressure-gradient effects on the plate laws, roughness. The laminar share of each component's wetted area is listed under the table.\n\n"
 		"TRIM AND STRUCTURAL LOADS\n"
 		"Trimming the configuration to a flight condition and handing its pressures to the structural analysis is done under Model > Load Cases: an aero load case there is a point of the V-n diagram, solved with this same method on this same mesh and stored for Analysis > Structural, where every panel's pressure lands on the structural face it is. This dialog is the analysis view: sweeps, pressures, loadings and polars.\n\n"
 		"THE HIGHER-ORDER CODE\n"
@@ -1215,7 +1254,7 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 		return;
 	}
 
-	const FVector2D Size(820, 940);
+	const FVector2D Size(1040, 940);   // the forces-and-moments table: a label and eight coefficient columns
 	TSharedRef<SWindow> Window = SNew(SWindow)
 		.Title(LOCTEXT("Title", "Panel Method"))
 		.ClientSize(Size)
@@ -1229,6 +1268,9 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 	S->Units = Doc != nullptr ? Doc->GetUnits() : aerotelic::UnitSystem{};
 	const FText AreaSuffix = FText::FromString(FString(TEXT(" ")) + UTF8_TO_TCHAR(S->Units.AreaName().c_str()));
 	const FText LengthSuffix = FText::FromString(FString(TEXT(" ")) + UTF8_TO_TCHAR(S->Units.LengthName()));
+	const FText PerLengthSuffix = FText::FromString(FString(TEXT(" /")) + UTF8_TO_TCHAR(S->Units.LengthName()));
+	// 20 m/s in sea-level air (nu 1.46e-5 m^2/s): 1.37 million per metre, in the project's unit.
+	S->ReynoldsPerLength = FMath::RoundToDouble(1.37e6 * S->Units.LengthToSI());
 	for (const aerotelic::Colormap& M : aerotelic::Colormaps()) S->MapNames->Add(MakeShared<FString>(UTF8_TO_TCHAR(M.name.c_str())));
 
 	auto Spin = [S](double FState::*Member, double Min, double Max, double Delta, const FText& Suffix)
@@ -1332,12 +1374,16 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("Area", "Reference area S_ref:"), Spin(&FState::ReferenceArea, 1e-12, 1e12, 1.0, AreaSuffix)) ]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("Length", "Reference length (moments):"), Spin(&FState::ReferenceLength, 1e-12, 1e12, 0.1, LengthSuffix)) ]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("Wake", "Wake length, reference lengths:"), Spin(&FState::WakeChords, 1, 1000, 5, FText::GetEmpty())) ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("RePerLength", "Reynolds number per unit length:"), Spin(&FState::ReynoldsPerLength, 0, 1e15, 1e5, PerLengthSuffix)) ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("ReTransition", "Transition Re_x:"), Spin(&FState::TransitionReX, 0, 1e12, 1e5, FText::GetEmpty())) ]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
 				[
 					MakeInfoLabel(LOCTEXT("FlowHint",
 						"The flow runs along +x, tilted towards +z by the angle of attack. A comma separated list of angles of attack (or of sideslip, not both) solves one case per angle: the other tabs step through them. "
 						"A potential flow is similar at every speed and density: Cp = 1 - (V/V∞)² and the coefficients are C_F = -∮ Cp n dA / S_ref, so neither is asked for. "
 						"The reference area defaults to the planform area of the chosen wings (both halves) and the reference length to the first root chord; with no wing, to the first body's frontal ellipse and length. Both are in the project's units. "
+						"The skin-friction estimate of the Forces and Moments table alone needs a Reynolds number, given PER UNIT LENGTH, V/ν, so that no component's length is presumed (the default is 20 m/s at sea level, 1.37 million per metre, in the project's unit); "
+						"each panel is a flat plate at its running length from its component's leading edge, laminar until Re_x reaches the transition value, as in Section Aerodynamics. "
 						"To trim the configuration to a flight condition and load the structure with the result, define an aero load case under Model > Load Cases."))
 				])
 		]
