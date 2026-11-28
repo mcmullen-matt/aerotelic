@@ -602,6 +602,16 @@ namespace AerotelicAeroTrim
 		// Per share: its panels' force and moment, with the image when the
 		// solve had the plane.
 		C.ByBody.Reset();
+		C.PanelCf.clear();
+		C.PanelLaminar.clear();
+		if (C.ReynoldsPerLength > 0.0)
+		{
+			for (const tripanel::BodyResult& BR : C.Sol.bodies)
+			{
+				C.PanelCf.emplace_back(BR.panels.size(), std::numeric_limits<double>::quiet_NaN());
+				C.PanelLaminar.emplace_back(BR.panels.size(), static_cast<char>(-1));
+			}
+		}
 		for (FShare& Sh : C.Shares)
 		{
 			aerotelic::Vec3 F{ 0, 0, 0 }, M{ 0, 0, 0 };
@@ -638,9 +648,19 @@ namespace AerotelicAeroTrim
 				O.mirror_y = C.bImagedSolve;
 				O.mask = Sh.Mask.empty() ? nullptr : &Sh.Mask;
 				if (Sh.bWing) O.span_axis = aerotelic::Vec3{ Sh.SpanAxis.X, Sh.SpanAxis.Y, Sh.SpanAxis.Z };
+				O.per_panel = true;
 				const tripanel::SkinFriction Fr = tripanel::FlatPlateFriction(C.Sol.bodies[Sh.Body], C.Stream, O);
 				K.CDf = aerotelic::Dot(Fr.force, C.Stream) / S;
 				K.LaminarFraction = Fr.area > 0.0 ? Fr.laminar_area / Fr.area : 0.0;
+				// The share's panels into the body's per-panel picture.
+				std::vector<double>& Cf = C.PanelCf[Sh.Body];
+				std::vector<char>& Lam = C.PanelLaminar[Sh.Body];
+				for (size_t t = 0; t < Fr.cf.size() && t < Cf.size(); ++t)
+				{
+					if (Fr.laminar[t] < 0) continue;
+					Cf[t] = Fr.cf[t];
+					Lam[t] = Fr.laminar[t];
+				}
 			}
 			K.CDtotal = K.CD + K.CDf;
 			K.LoverD = K.CDtotal != 0.0 ? K.CL / K.CDtotal : std::numeric_limits<double>::quiet_NaN();

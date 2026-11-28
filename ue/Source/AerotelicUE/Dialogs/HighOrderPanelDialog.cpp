@@ -43,6 +43,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -198,19 +199,33 @@ namespace
 	// vertices, both windings -- the engine's two-sided convention, as the
 	// bodies are drawn) carrying its own Cp, and the image when the solve
 	// had the plane. Flat facets show the panels as the panels they are.
+	// What the surface picture shows (2026-11-28, Matt): the pressure
+	// coefficient on the colour map, the transition front as two colours
+	// (laminar / turbulent, from the skin-friction estimate's per-panel
+	// switch), or the local skin-friction coefficient on the colour map.
+	enum class ESurfaceField { Cp, Transition, Cf };
+	const FLinearColor kLaminarColor(0.227f, 0.482f, 0.835f);     // #3a7bd5
+	const FLinearColor kTurbulentColor(0.835f, 0.420f, 0.227f);   // #d56b3a
+	const FLinearColor kNoEstimateColor(0.45f, 0.45f, 0.45f);
+
 	struct FCpMesh
 	{
 		TArray<FVector> Vertices;
 		TArray<int32> Triangles;
 		TArray<FVector> Normals;
-		TArray<double> Cp; // per vertex
+		TArray<double> Cp;      // per vertex
+		TArray<double> Cf;      // per vertex; NaN where the estimate has none (empty: no estimate)
+		TArray<int8> Laminar;   // per vertex; 1 / 0 / -1 none
 	};
 
 	FCpMesh BuildCpMesh(const FCase& C)
 	{
 		FCpMesh M;
-		for (const tripanel::BodyResult& B : C.Sol.bodies)
+		for (size_t b = 0; b < C.Sol.bodies.size(); ++b)
 		{
+			const tripanel::BodyResult& B = C.Sol.bodies[b];
+			const std::vector<double>* Cf = b < C.PanelCf.size() ? &C.PanelCf[b] : nullptr;
+			const std::vector<char>* Lam = b < C.PanelLaminar.size() ? &C.PanelLaminar[b] : nullptr;
 			for (size_t t = 0; t < B.mesh.triangles.size(); ++t)
 			{
 				const tripanel::PanelResult& P = B.panels[t];
@@ -225,6 +240,11 @@ namespace
 						M.Vertices.Add(FVector(V.x, V.y, V.z));
 						M.Normals.Add(FVector(P.normal.x, Side == 1 ? -P.normal.y : P.normal.y, P.normal.z));
 						M.Cp.Add(P.cp);
+						if (Cf != nullptr)
+						{
+							M.Cf.Add(t < Cf->size() ? (*Cf)[t] : std::numeric_limits<double>::quiet_NaN());
+							M.Laminar.Add(Lam != nullptr && t < Lam->size() ? static_cast<int8>((*Lam)[t]) : static_cast<int8>(-1));
+						}
 					}
 					M.Triangles.Append({ Base, Base + 1, Base + 2, Base, Base + 2, Base + 1 });
 				}
@@ -233,14 +253,29 @@ namespace
 		return M;
 	}
 
-	TArray<FColor> ColorsFor(const FCpMesh& M, const aerotelic::Colormap& Map, double Lo, double Hi)
+	TArray<FColor> ColorsFor(const FCpMesh& M, ESurfaceField Field, const aerotelic::Colormap& Map, double Lo, double Hi)
 	{
 		TArray<FColor> Out;
 		Out.Reserve(M.Cp.Num());
 		const double Span = Hi - Lo;
-		for (double Cp : M.Cp)
+		const FColor None = AAerotelicColoredMeshActor::VertexColorFromSRGB(kNoEstimateColor.R, kNoEstimateColor.G, kNoEstimateColor.B);
+		const FColor Laminar = AAerotelicColoredMeshActor::VertexColorFromSRGB(kLaminarColor.R, kLaminarColor.G, kLaminarColor.B);
+		const FColor Turbulent = AAerotelicColoredMeshActor::VertexColorFromSRGB(kTurbulentColor.R, kTurbulentColor.G, kTurbulentColor.B);
+		for (int32 i = 0; i < M.Cp.Num(); ++i)
 		{
-			const double T = Span > 1e-12 ? (Cp - Lo) / Span : 0.5;
+			if (Field == ESurfaceField::Transition)
+			{
+				const int8 L = M.Laminar.IsValidIndex(i) ? M.Laminar[i] : -1;
+				Out.Add(L < 0 ? None : (L ? Laminar : Turbulent));
+				continue;
+			}
+			double V = M.Cp[i];
+			if (Field == ESurfaceField::Cf)
+			{
+				V = M.Cf.IsValidIndex(i) ? M.Cf[i] : std::numeric_limits<double>::quiet_NaN();
+				if (!FMath::IsFinite(V)) { Out.Add(None); continue; }
+			}
+			const double T = Span > 1e-12 ? (V - Lo) / Span : 0.5;
 			const aerotelic::Rgb C = Map.Sample(T);
 			Out.Add(AAerotelicColoredMeshActor::VertexColorFromSRGB(C.r, C.g, C.b));
 		}
@@ -284,10 +319,74 @@ namespace
 		const aerotelic::Colormap* Map = &aerotelic::DefaultColormap();
 		double CpLo = -1.0, CpHi = 1.0;
 		bool bRangeAuto = true;
+		// The field shown and the skin-friction scale (auto: 0 to the 98th
+		// percentile of every solution's cf).
+		ESurfaceField Field = ESurfaceField::Cp;
+		double CfLo = 0.0, CfHi = 0.01;
+		bool bCfRangeAuto = true;
+		TSharedRef<TArray<TSharedPtr<FString>>> FieldNames = MakeShared<TArray<TSharedPtr<FString>>>();
 		bool bFramed = false;
 		bool bEdges = true;
 		FCpMesh Mesh; // of the current case
 		TSharedRef<TArray<TSharedPtr<FString>>> MapNames = MakeShared<TArray<TSharedPtr<FString>>>();
+
+		// The active scale: Cp's or cf's (the transition front has none).
+		double ActiveLo() const { return Field == ESurfaceField::Cf ? CfLo : CpLo; }
+		double ActiveHi() const { return Field == ESurfaceField::Cf ? CfHi : CpHi; }
+		bool HasEstimate() const { const FCase* C = CurrentCase(); return C != nullptr && !C->PanelCf.empty(); }
+		FText FieldName(ESurfaceField F) const
+		{
+			switch (F)
+			{
+			case ESurfaceField::Transition: return LOCTEXT("FieldTransition", "Transition front");
+			case ESurfaceField::Cf: return LOCTEXT("FieldCf", "Skin friction coefficient cf");
+			default: return LOCTEXT("FieldCp", "Pressure coefficient Cp");
+			}
+		}
+		void SetField(ESurfaceField F)
+		{
+			if (Field == F) return;
+			Field = F;
+			UpdateSurface(false);
+		}
+		// 0 up to the cf below which 98% of the WETTED AREA lies, over every
+		// solution: by count the leading-edge panels (small, cf ~ 1/sqrt(s))
+		// set a scale that leaves the rest of the surface one colour.
+		void AutoCfRange()
+		{
+			TArray<TPair<double, double>> All;   // (cf, area)
+			double Total = 0.0;
+			for (const TSharedPtr<FCase>& C : Cases)
+			{
+				for (size_t b = 0; b < C->PanelCf.size() && b < C->Sol.bodies.size(); ++b)
+				{
+					const std::vector<double>& Body = C->PanelCf[b];
+					const std::vector<tripanel::PanelResult>& Panels = C->Sol.bodies[b].panels;
+					for (size_t t = 0; t < Body.size() && t < Panels.size(); ++t)
+					{
+						if (!FMath::IsFinite(Body[t]) || !(Panels[t].area > 0.0)) continue;
+						All.Emplace(Body[t], Panels[t].area);
+						Total += Panels[t].area;
+					}
+				}
+			}
+			CfLo = 0.0;
+			if (All.Num() == 0 || !(Total > 0.0)) { CfHi = 0.01; return; }
+			All.Sort([](const TPair<double, double>& A, const TPair<double, double>& B) { return A.Key < B.Key; });
+			double Cum = 0.0;
+			CfHi = All.Last().Key;
+			for (const TPair<double, double>& P : All)
+			{
+				Cum += P.Value;
+				if (Cum >= 0.98 * Total) { CfHi = P.Key; break; }
+			}
+			if (CfHi <= CfLo) CfHi = CfLo + 1e-6;
+		}
+		TArray<FColor> ColorsNow()
+		{
+			if (Field == ESurfaceField::Cf && bCfRangeAuto) AutoCfRange();
+			return ColorsFor(Mesh, Field, *Map, ActiveLo(), ActiveHi());
+		}
 
 		// Span loading (tab 3): the view shown, an index into LoadViews().
 		TSharedPtr<SAerotelicLinePlot> LoadPlot;
@@ -692,23 +791,50 @@ namespace
 				{
 					FScreenshotRequest::RequestScreenshot(FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), TEXT("panel_smoke_viewport.png")), false, false);
 				}
-				if (S->Cases.Num() > 1) S->SetCurrent(1);
-				if (S->Tabs.IsValid()) S->Tabs->SetActiveTab(2);
-				Later(1.5f, [Weak, Later]()
+				// The loading and the polars, after the surface fields.
+				auto Rest = [Weak, Later]()
 				{
 					TSharedPtr<FState> S = Weak.Pin();
 					if (!S.IsValid()) return;
-					S->Screenshot(TEXT("panel_smoke_loads.png"));
-					if (S->Tabs.IsValid()) S->Tabs->SetActiveTab(3);
-					Later(1.5f, [Weak]()
+					S->SetField(ESurfaceField::Cp);
+					if (S->Cases.Num() > 1) S->SetCurrent(1);
+					if (S->Tabs.IsValid()) S->Tabs->SetActiveTab(2);
+					Later(1.5f, [Weak, Later]()
 					{
 						TSharedPtr<FState> S = Weak.Pin();
 						if (!S.IsValid()) return;
-						S->Screenshot(TEXT("panel_smoke_polars.png"));
-						UE_LOG(LogTemp, Log, TEXT("PanelMethod smoke: done, quitting"));
-						FPlatformMisc::RequestExit(false);
+						S->Screenshot(TEXT("panel_smoke_loads.png"));
+						if (S->Tabs.IsValid()) S->Tabs->SetActiveTab(3);
+						Later(1.5f, [Weak]()
+						{
+							TSharedPtr<FState> S = Weak.Pin();
+							if (!S.IsValid()) return;
+							S->Screenshot(TEXT("panel_smoke_polars.png"));
+							UE_LOG(LogTemp, Log, TEXT("PanelMethod smoke: done, quitting"));
+							FPlatformMisc::RequestExit(false);
+						});
 					});
-				});
+				};
+				// The other two surface fields, when the estimate ran.
+				if (S->HasEstimate())
+				{
+					S->SetField(ESurfaceField::Transition);
+					Later(1.0f, [Weak, Later, Rest]()
+					{
+						TSharedPtr<FState> S = Weak.Pin();
+						if (!S.IsValid()) return;
+						S->Screenshot(TEXT("panel_smoke_transition.png"));
+						S->SetField(ESurfaceField::Cf);
+						Later(1.0f, [Weak, Rest]()
+						{
+							TSharedPtr<FState> S = Weak.Pin();
+							if (!S.IsValid()) return;
+							S->Screenshot(TEXT("panel_smoke_cf.png"));
+							Rest();
+						});
+					});
+				}
+				else Rest();
 			});
 		}
 
@@ -740,7 +866,7 @@ namespace
 			if (bRebuildMesh || Mesh.Vertices.Num() == 0)
 			{
 				Mesh = BuildCpMesh(*C);
-				const TArray<FColor> Colors = ColorsFor(Mesh, *Map, CpLo, CpHi);
+				const TArray<FColor> Colors = ColorsNow();
 				if (bSmoke && Mesh.Cp.Num() > 0)
 				{
 					UE_LOG(LogTemp, Log, TEXT("PanelMethod smoke: Cp mesh %d vertices, Cp %.3f .. %.3f mapped on %.3f .. %.3f with %s; colour[0] %s, colour[mid] %s"),
@@ -756,7 +882,7 @@ namespace
 			}
 			else
 			{
-				MeshActor->SetColors(ColorsFor(Mesh, *Map, CpLo, CpHi));
+				MeshActor->SetColors(ColorsNow());
 				MeshActor->SetEdges(bEdges);
 			}
 			View->RequestRedraw();
@@ -784,24 +910,28 @@ namespace
 				CpHi = Hi;
 			}
 			bRangeAuto = true;
+			bCfRangeAuto = true;
 			UpdateSurface(false);
 		}
 
-		// The colour bar's popup: the range and the map.
+		// The colour bar's popup: the active field's range and the map.
 		void OpenColorPopup(const FPointerEvent& Event)
 		{
 			if (!ColorBar.IsValid()) return;
 			TSharedPtr<FState> Self = AsShared();
-			auto Spin = [Self](double FState::*Member, double Delta)
+			const bool bCf = Field == ESurfaceField::Cf;
+			auto Spin = [Self, bCf](bool bHi)
 			{
 				return SNew(SAerotelicNumericEntry)
-					.Value_Lambda([Self, Member]() { return (*Self).*Member; })
-					.Delta(Delta).LiveUpdate(false)
-					.OnValueCommitted_Lambda([Self, Member](double V, ETextCommit::Type)
+					.Value_Lambda([Self, bHi]() { return bHi ? Self->ActiveHi() : Self->ActiveLo(); })
+					.Delta(bCf ? 0.0005 : 0.1).LiveUpdate(false)
+					.OnValueCommitted_Lambda([Self, bCf, bHi](double V, ETextCommit::Type)
 					{
-						(*Self).*Member = V;
-						if (Self->CpHi <= Self->CpLo) Self->CpHi = Self->CpLo + 1e-6;
-						Self->bRangeAuto = false;
+						double& Lo = bCf ? Self->CfLo : Self->CpLo;
+						double& Hi = bCf ? Self->CfHi : Self->CpHi;
+						(bHi ? Hi : Lo) = V;
+						if (Hi <= Lo) Hi = Lo + 1e-6;
+						if (bCf) Self->bCfRangeAuto = false; else Self->bRangeAuto = false;
 						Self->UpdateSurface(false);
 					});
 			};
@@ -812,9 +942,9 @@ namespace
 					[
 						SNew(SVerticalBox)
 						+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
-						[ SNew(STextBlock).Text(LOCTEXT("PopupTitle", "Pressure coefficient colour scale")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 10)) ]
-						+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("Min", "Minimum:"), Spin(&FState::CpLo, 0.1), 110.0f) ]
-						+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("Max", "Maximum:"), Spin(&FState::CpHi, 0.1), 110.0f) ]
+						[ SNew(STextBlock).Text(bCf ? LOCTEXT("PopupTitleCf", "Skin friction coefficient colour scale") : LOCTEXT("PopupTitle", "Pressure coefficient colour scale")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 10)) ]
+						+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("Min", "Minimum:"), Spin(false), 110.0f) ]
+						+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("Max", "Maximum:"), Spin(true), 110.0f) ]
 						+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
 						[
 							FormRow(LOCTEXT("MapLabel", "Colour map:"),
@@ -842,7 +972,8 @@ namespace
 						+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 0).HAlign(HAlign_Left)
 						[ Button(LOCTEXT("AutoRange", "Auto range (all solutions)"), [Self]() { Self->AutoRange(); }) ]
 						+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 0)
-						[ MakeInfoLabel(LOCTEXT("PopupHint", "The range defaults to the 2nd to 98th percentile of the pressures of every solution together, so the colours mean the same from one solution to the next and a spike at a junction does not swamp the scale. Click outside to close.")) ]
+						[ MakeInfoLabel(bCf ? LOCTEXT("PopupHintCf", "The range defaults to 0 up to the skin-friction coefficient below which 98% of the wetted area of every solution lies (the small leading-edge panels run far higher: cf ~ 1/sqrt(s)). Grey panels have no estimate. Click outside to close.")
+							: LOCTEXT("PopupHint", "The range defaults to the 2nd to 98th percentile of the pressures of every solution together, so the colours mean the same from one solution to the next and a spike at a junction does not swamp the scale. Click outside to close.")) ]
 					]
 				];
 			FSlateApplication::Get().PushMenu(ColorBar.ToSharedRef(), FWidgetPath(), Content, Event.GetScreenSpacePosition(), FPopupTransitionEffect(FPopupTransitionEffect::ContextMenu));
@@ -1230,9 +1361,10 @@ namespace
 		"SET-UP\n"
 		"Choose the bodies, the angles and the references, then Solve. The angle of attack and the angle of sideslip each take one value or a comma separated list, but only one of them may be a list: the solutions are a sweep of that angle with the other fixed. Sideslip needs the symmetry plane off. The solves run in the background, one per angle; the dialog stays usable. "
 		"The Reynolds number per unit length (V/ν in the project's length unit; 1.37 million per metre is 20 m/s at sea level) and the transition Re_x feed only the skin-friction estimate of the Forces and Moments table; the potential solution does not depend on them.\n\n"
-		"SURFACE PRESSURE\n"
-		"The panels coloured by the pressure coefficient, flat per panel with their edges drawn (so the mesh is in plain sight), lit from the eye. Left-drag orbits, right- or middle-drag pans, the wheel zooms, Home frames the bodies. "
-		"Click the colour bar to set the minimum, the maximum, the colour map and the edges; the range defaults to the 2nd to 98th percentile of the pressures of every solution together. The arrows step between solutions.\n\n"
+		"SURFACE FIELDS\n"
+		"The panels coloured by one of three fields, chosen at the top right, flat per panel with their edges drawn (so the mesh is in plain sight), lit from the eye: the PRESSURE COEFFICIENT on the colour map; the TRANSITION FRONT, two colours -- blue where the skin-friction estimate took the panel laminar, orange where turbulent -- so the front is the boundary between them; or the local SKIN FRICTION COEFFICIENT cf of that estimate on the colour map (highest at the leading edges, where the running length is shortest). "
+		"The last two need the Reynolds number per unit length on the Set-up tab; without it the panels are grey. Left-drag orbits, right- or middle-drag pans, the wheel zooms, Home frames the bodies. "
+		"Click the colour bar to set the minimum, the maximum, the colour map and the edges of the field shown; Cp's range defaults to the 2nd to 98th percentile of the pressures of every solution together, cf's to 0 up to the value below which 98% of the wetted area lies. The arrows step between solutions.\n\n"
 		"SPAN LOADING\n"
 		"For a wing, on the left axis: the lift per unit span over the dynamic pressure, l / q (a length in the project's units), against the span fraction. The wing's own triangles (its share of a fused surface) are cut by a plane normal to its span every 5% of the semi-span; the pressure on the section's outline is integrated along it, resolved normal to the stream and to the span axis -- the force per unit span itself, no strip and no width. "
 		"The elliptic distribution of the same integral is dashed beside it. On the right axis: the section lift coefficient cl on the planform's chord at that station. A wing built tip to tip shows both halves; with the symmetry plane on, the image half is drawn as well. "
@@ -1410,7 +1542,16 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 				+ SVerticalBox::Slot().AutoHeight() [ Stat(S->LblSummary) ])
 		];
 
-	// ---- tab 2: surface pressure ----
+	// ---- tab 2: surface fields ----
+	for (ESurfaceField F : { ESurfaceField::Cp, ESurfaceField::Transition, ESurfaceField::Cf }) S->FieldNames->Add(MakeShared<FString>(S->FieldName(F).ToString()));
+	auto Swatch = [](const FLinearColor& Color, const FText& Label)
+	{
+		return SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
+			[ SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor(Color).Padding(0) [ SNew(SBox).WidthOverride(16).HeightOverride(16) ] ]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+			[ SNew(STextBlock).Text(Label) ];
+	};
 	TSharedRef<SWidget> SurfaceTab =
 		SAssignNew(S->View, SAerotelicSceneView)
 		.Overlay()
@@ -1419,18 +1560,55 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 			+ SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Center).Padding(0, 0, 8, 0)
 			[
 				SAssignNew(S->ColorBar, SAerotelicColorBar)
+				.Visibility_Lambda([S]() { return S->Field == ESurfaceField::Transition ? EVisibility::Collapsed : EVisibility::Visible; })
 				.Colormap_Lambda([S]() { return S->Map; })
-				.MinValue_Lambda([S]() { return S->CpLo; })
-				.MaxValue_Lambda([S]() { return S->CpHi; })
-				.Title(LOCTEXT("CpTitle", "Cp"))
+				.MinValue_Lambda([S]() { return S->ActiveLo(); })
+				.MaxValue_Lambda([S]() { return S->ActiveHi(); })
+				.Title_Lambda([S]() { return S->Field == ESurfaceField::Cf ? LOCTEXT("CfTitle", "cf") : LOCTEXT("CpTitle", "Cp"); })
 				.OnClicked(FOnAerotelicColorBarClicked::CreateLambda([S](const FPointerEvent& E) { S->OpenColorPopup(E); }))
+			]
+			// The transition front's legend, in the colour bar's place.
+			+ SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Center).Padding(0, 0, 8, 0)
+			[
+				SNew(SBorder).Padding(8)
+				.Visibility_Lambda([S]() { return S->Field == ESurfaceField::Transition ? EVisibility::Visible : EVisibility::Collapsed; })
+				[
+					SNew(SVerticalBox)
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6) [ SNew(STextBlock).Text(LOCTEXT("TransitionLegend", "Transition front")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ Swatch(kLaminarColor, LOCTEXT("LegendLaminar", "laminar")) ]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ Swatch(kTurbulentColor, LOCTEXT("LegendTurbulent", "turbulent")) ]
+					+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ Swatch(kNoEstimateColor, LOCTEXT("LegendNone", "no estimate")) ]
+				]
+			]
+			// The field picker.
+			+ SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Top).Padding(0, 8, 8, 0)
+			[
+				SNew(SBox).WidthOverride(230)
+				[
+					SNew(SComboBox<TSharedPtr<FString>>)
+					.OptionsSource(&*S->FieldNames)
+					.InitiallySelectedItem((*S->FieldNames)[0])
+					.OnGenerateWidget_Lambda([](TSharedPtr<FString> N) { return SNew(STextBlock).Text(FText::FromString(*N)); })
+					.OnSelectionChanged_Lambda([S](TSharedPtr<FString> N, ESelectInfo::Type)
+					{
+						if (!N.IsValid()) return;
+						const int32 i = S->FieldNames->IndexOfByKey(N);
+						S->SetField(i == 1 ? ESurfaceField::Transition : i == 2 ? ESurfaceField::Cf : ESurfaceField::Cp);
+					})
+					[ SNew(STextBlock).Text_Lambda([S]() { return S->FieldName(S->Field); }) ]
+				]
 			]
 			+ SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(8)
 			[ MakeCaseStepper(S) ]
 			+ SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(8)
 			[
-				SNew(STextBlock).ColorAndOpacity(FLinearColor(0.85f, 0.85f, 0.85f, 0.9f))
-				.Text_Lambda([S]() { return S->Cases.Num() ? LOCTEXT("ViewHint", "Left-drag orbits, right-drag pans, wheel zooms, Home frames. Click the colour bar for the range, map and edges.") : LOCTEXT("ViewEmpty", "Solve first (Set-up tab); the panels appear here coloured by Cp, edges drawn."); })
+				SNew(STextBlock).ColorAndOpacity(FLinearColor(0.85f, 0.85f, 0.85f, 0.9f)).AutoWrapText(true)
+				.Text_Lambda([S]()
+				{
+					if (S->Cases.Num() == 0) return LOCTEXT("ViewEmpty", "Solve first (Set-up tab); the panels appear here coloured by the field chosen at the right, edges drawn.");
+					if (S->Field != ESurfaceField::Cp && !S->HasEstimate()) return LOCTEXT("ViewNoEstimate", "No skin-friction estimate: give a Reynolds number per unit length on the Set-up tab and solve again. Grey means no estimate.");
+					return LOCTEXT("ViewHint", "Left-drag orbits, right-drag pans, wheel zooms, Home frames. Click the colour bar for the range, map and edges.");
+				})
 			]
 		];
 
@@ -1480,7 +1658,7 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 
 	TArray<FAerotelicTab> Tabs;
 	Tabs.Add({ LOCTEXT("SetupTab", "Set-up"), SetupTab });
-	Tabs.Add({ LOCTEXT("SurfaceTab", "Surface Pressure"), SurfaceTab });
+	Tabs.Add({ LOCTEXT("SurfaceTab", "Surface Fields"), SurfaceTab });
 	Tabs.Add({ LOCTEXT("LoadsTab", "Span Loading"), LoadsTab });
 	Tabs.Add({ LOCTEXT("PolarsTab", "Forces and Moments"), PolarsTab });
 	Tabs.Add({ LOCTEXT("HelpTab", "Help"), MakeHelpTab(FText::FromString(kHelp)) });
@@ -1519,6 +1697,9 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 		FString Alphas(TEXT("0, 4"));
 		FParse::Value(FCommandLine::Get(), TEXT("AerotelicPanelSmokeAlpha="), Alphas);
 		S->AlphaBox->SetText(FText::FromString(Alphas));
+		// -AerotelicPanelSmokeRe=<Re per project length unit> overrides the
+		// skin-friction estimate's Reynolds number (to picture a transition front).
+		FParse::Value(FCommandLine::Get(), TEXT("AerotelicPanelSmokeRe="), S->ReynoldsPerLength);
 		S->PathBox->SetText(FText::GetEmpty());
 		S->Solve();
 	}

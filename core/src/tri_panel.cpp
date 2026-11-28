@@ -1131,6 +1131,10 @@ SkinFriction FlatPlateFriction(const BodyResult& body, const Vec3& free_stream, 
 		return lo_pt.second + (hi_pt.second - lo_pt.second) * w;
 	};
 
+	if (o.per_panel) {
+		out.cf.assign(body.panels.size(), std::numeric_limits<double>::quiet_NaN());
+		out.laminar.assign(body.panels.size(), -1);
+	}
 	out.min_running_length = 1e300;
 	for (size_t t = 0; t < mesh.triangles.size(); ++t) {
 		if (!counted(t)) continue;
@@ -1149,6 +1153,7 @@ SkinFriction FlatPlateFriction(const BodyResult& body, const Vec3& free_stream, 
 		if (!(re_s > 0.0)) continue;
 		const bool laminar = re_s < o.transition_re_x;
 		const double cf = laminar ? 0.664 / std::sqrt(re_s) : 0.0592 * std::pow(re_s, -0.2);
+		if (o.per_panel) { out.cf[t] = cf; out.laminar[t] = laminar ? 1 : 0; }
 		const Vec3 f = t_hat * (cf * q * q * r.area);
 		out.force += f;
 		out.area += r.area;

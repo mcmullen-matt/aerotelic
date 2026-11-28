@@ -286,6 +286,7 @@ struct SkinFrictionOptions {
 	std::optional<Vec3> span_axis;      // bands along it locate the leading edge per station (unset: the nose)
 	bool mirror_y = false;              // add every panel's image about y = 0 (the symmetric solve)
 	const std::vector<char>* mask = nullptr;   // this component's panels of the body (unset: all)
+	bool per_panel = false;             // also fill SkinFriction::cf / laminar (for a picture of the surface)
 };
 struct SkinFriction {
 	Vec3 force;                 // sum cf (V_e/V_inf)^2 A t_hat, the image included; / S_ref for coefficients
@@ -293,6 +294,11 @@ struct SkinFriction {
 	double laminar_area = 0.0;  // of it, laminar
 	int panels = 0;
 	double min_running_length = 0.0, max_running_length = 0.0;
+	// With per_panel: one entry per panel of the body -- the local cf (NaN
+	// for a panel not counted: outside the mask, no tangential flow) and
+	// 1 laminar / 0 turbulent / -1 not counted.
+	std::vector<double> cf;
+	std::vector<char> laminar;
 };
 SkinFriction FlatPlateFriction(const BodyResult& body, const Vec3& free_stream, const SkinFrictionOptions& options);
 

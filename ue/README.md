@@ -850,7 +850,17 @@ unknowns, take a second or two per angle.
   `velocity_upper` per panel. The tab's only read-out is a summary
   (panels, unknowns, curvature measure, time); the coefficients live in
   the fourth tab.
-* *Surface Pressure* -- the bodies coloured by Cp, rendered by the engine
+* *Surface Fields* (was *Surface Pressure* until 2026-11-28) -- the bodies
+  coloured by a field chosen at the top right: Cp on the colour map; the
+  TRANSITION FRONT as two colours (blue laminar, orange turbulent, grey no
+  estimate) from the skin-friction estimate's per-panel switch; or that
+  estimate's local cf on the colour map (`FCase::PanelCf` /
+  `PanelLaminar`, filled by Derive when a Reynolds number per unit length
+  is given; `FlatPlateFriction` with `per_panel`). The colour bar shows
+  the active field's scale (cf auto-ranges from 0 to the value below
+  which 98% of the wetted area lies, area-weighted because the small
+  leading-edge panels run to cf ~ 1/sqrt(s)); the transition field shows
+  a legend instead. Rendered by the engine
   itself through a scene capture (`Widgets/SceneView`,
   `Standalone/AerotelicSceneViewActor`) into a texture the tab shows,
   with the main view's mouse conventions (left-drag orbits,
@@ -3663,9 +3673,11 @@ back with every field.
   default wing; no welcome screen): the High Order Panel dialog opens,
   solves at 0 and 4 degrees (or the list given by
   `-AerotelicPanelSmokeAlpha=<list>`; a single angle pictures the
-  forces-and-moments table instead of the charts), steps through its
-  three result tabs saving
-  `Saved/Screenshots/panel_smoke_{surface,loads,polars}.png`, and quits.
+  forces-and-moments table instead of the charts; `-AerotelicPanelSmokeRe=`
+  sets the Reynolds number per unit length, e.g. 1e8 for a transition
+  front on my_drone), steps through its three result tabs saving
+  `Saved/Screenshots/panel_smoke_{surface,transition,cf,loads,polars}.png`
+  (the transition and cf pictures only with a Reynolds number), and quits.
   Look at the pictures. With `-AerotelicProject=<path>\p38.yaml` it
   solves the whole P-38 (seven bodies, ~2400 unknowns, a few seconds a
   case) and the pictures show the multi-body views: the eye-lit Cp on

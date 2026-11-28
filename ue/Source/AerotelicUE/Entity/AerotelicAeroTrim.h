@@ -116,6 +116,11 @@ namespace AerotelicAeroTrim
 		double ReferenceAreaSolved = 1.0;        // the solve's reference area
 		double ReynoldsPerLength = 0.0;          // the skin-friction estimate's Re per project length unit (0: none)
 		double TransitionReX = 3.5e6;
+		// The estimate per panel, per solved body (Derive, with a Reynolds
+		// number): the local cf (NaN where none) and 1 laminar / 0 turbulent
+		// / -1 none, for the surface picture. Empty without a Reynolds number.
+		std::vector<std::vector<double>> PanelCf;
+		std::vector<std::vector<char>> PanelLaminar;
 		tripanel::Solution Sol;
 		bool bSolved = false;
 		double CL = 0.0, CD = 0.0, CY = 0.0, Cl = 0.0, Cm = 0.0, Cn = 0.0;
