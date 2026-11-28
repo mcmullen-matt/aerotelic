@@ -1050,28 +1050,35 @@ namespace
 				[
 					SNew(STextBlock).Text(FText::FromString(FString::Printf(TEXT("One solution, α = %g°, β = %g°. Wind axes: lift normal to the stream in the plane of symmetry, drag along it, side force along the third axis; moments about the origin on the reference length %.4g %s, roll about the stream, pitch about the side axis, yaw about the lift axis.%s%s"), C.AlphaDeg, C.BetaDeg, ReferenceLength, UTF8_TO_TCHAR(Units.LengthName()),
 						bMany ? TEXT(" One row per body (its own triangles of a fused surface; a mirrored body with both halves) and the total of them all.") : TEXT(""),
-						bFriction ? *FString::Printf(TEXT(" C_D,p is the pressure (induced) drag of the potential flow; C_D,f the flat-plate skin friction at Re %.4g per %s with transition at Re_x %.3g (every panel at its running length from its component's leading edge and its own edge speed, laminar below, turbulent above); C_D their sum."), C.ReynoldsPerLength, UTF8_TO_TCHAR(Units.LengthName()), C.TransitionReX)
-							: TEXT(" No Reynolds number per unit length was given on the Set-up tab, so the skin-friction column is zero.")))).AutoWrapText(true)
+						bFriction ? *FString::Printf(TEXT(" C_D,p is the pressure (induced) drag of the potential flow; C_D,f the flat-plate skin friction at Re %.4g per %s with transition at Re_x %.3g (every panel at its running length from its component's leading edge and its own edge speed, laminar below, turbulent above); C_D their sum, and L/D the lift over that total drag (a body's own ratio on its row, the configuration's in the Total row)."), C.ReynoldsPerLength, UTF8_TO_TCHAR(Units.LengthName()), C.TransitionReX)
+							: TEXT(" No Reynolds number per unit length was given on the Set-up tab, so the skin-friction column is zero and L/D is on the pressure drag alone.")))).AutoWrapText(true)
 				];
 				// Coefficients across, bodies down (Matt, 2026-11-28); the drag in
 				// three columns: pressure, skin friction and their sum.
-				struct FColumn { const TCHAR* Name; double FCase::*Member; double FCoefs::*Body; };
-				const FColumn Columns[8] = {
-					{ TEXT("C_L  lift"), &FCase::CL, &FCoefs::CL },
-					{ TEXT("C_D,p  pressure (induced) drag"), &FCase::CD, &FCoefs::CD },
-					{ TEXT("C_D,f  skin friction"), &FCase::CDf, &FCoefs::CDf },
-					{ TEXT("C_D  total drag"), &FCase::CDtotal, &FCoefs::CDtotal },
-					{ TEXT("C_Y  side force"), &FCase::CY, &FCoefs::CY },
-					{ TEXT("C_l  roll (about the stream)"), &FCase::Cl, &FCoefs::Cl },
-					{ TEXT("C_m  pitch"), &FCase::Cm, &FCoefs::Cm },
-					{ TEXT("C_n  yaw (about the lift)"), &FCase::Cn, &FCoefs::Cn },
+				struct FColumn { const TCHAR* Name; double FCase::*Member; double FCoefs::*Body; bool bRatio; };   // bRatio: two decimals (L/D), else five
+				const FColumn Columns[9] = {
+					{ TEXT("C_L  lift"), &FCase::CL, &FCoefs::CL, false },
+					{ TEXT("C_D,p  pressure (induced) drag"), &FCase::CD, &FCoefs::CD, false },
+					{ TEXT("C_D,f  skin friction"), &FCase::CDf, &FCoefs::CDf, false },
+					{ TEXT("C_D  total drag"), &FCase::CDtotal, &FCoefs::CDtotal, false },
+					{ TEXT("L/D  on the total drag"), &FCase::LoverD, &FCoefs::LoverD, true },
+					{ TEXT("C_Y  side force"), &FCase::CY, &FCoefs::CY, false },
+					{ TEXT("C_l  roll (about the stream)"), &FCase::Cl, &FCoefs::Cl, false },
+					{ TEXT("C_m  pitch"), &FCase::Cm, &FCoefs::Cm, false },
+					{ TEXT("C_n  yaw (about the lift)"), &FCase::Cn, &FCoefs::Cn, false },
 				};
 				const int32 NColumns = UE_ARRAY_COUNT(Columns);
-				const float LabelW = 178.0f, CellW = 102.0f; // 178 + 8 x 102 = 994 fits the 1040-wide window; "Front Motor Cowling (mirror)" fits 178
+				const float LabelW = 178.0f, CellW = 100.0f; // 178 + 9 x 100 = 1078 fits the 1120-wide window; "Front Motor Cowling (mirror)" fits 178
 				auto Cell = [&](const FString& Text, bool bBold)
 				{
 					return SNew(SBox).WidthOverride(CellW).HAlign(HAlign_Right).Padding(FMargin(0, 0, 10, 0))
 						[ SNew(STextBlock).Text(FText::FromString(Text)).Font(FCoreStyle::GetDefaultFontStyle(bBold ? "Bold" : "Regular", 9)) ];
+				};
+				// A value: by the column's format; a NaN (L/D with no drag) is a dash.
+				auto Value = [&](int32 i, double V)
+				{
+					if (!FMath::IsFinite(V)) return FString(TEXT("–"));
+					return Columns[i].bRatio ? FString::Printf(TEXT("%.2f"), V) : FString::Printf(TEXT("%.5f"), V);
 				};
 				// A column head: the symbol in bold over its description, "C_L  lift" split at the double space.
 				auto Head = [&](const TCHAR* Name)
@@ -1094,11 +1101,11 @@ namespace
 					for (int32 i = 0; i < NColumns; ++i) HeadRow->AddSlot().AutoWidth() [ Head(Columns[i].Name) ];
 					PolarTable->AddSlot().AutoHeight().Padding(0, 2, 0, 4) [ HeadRow ];
 				}
-				auto AddRow = [&](const FString& Label, TFunction<double(int32)> Value, bool bBold)
+				auto AddRow = [&](const FString& Label, TFunction<double(int32)> ValueOf, bool bBold)
 				{
 					TSharedRef<SHorizontalBox> Row = SNew(SHorizontalBox);
 					Row->AddSlot().AutoWidth().VAlign(VAlign_Center) [ SNew(SBox).WidthOverride(LabelW) [ SNew(STextBlock).Text(FText::FromString(Label)).Font(FCoreStyle::GetDefaultFontStyle(bBold ? "Bold" : "Regular", 9)) ] ];
-					for (int32 i = 0; i < NColumns; ++i) Row->AddSlot().AutoWidth() [ Cell(FString::Printf(TEXT("%.5f"), Value(i)), bBold) ];
+					for (int32 i = 0; i < NColumns; ++i) Row->AddSlot().AutoWidth() [ Cell(Value(i, ValueOf(i)), bBold) ];
 					PolarTable->AddSlot().AutoHeight().Padding(0, 2) [ Row ];
 				};
 				if (bMany)
@@ -1235,7 +1242,7 @@ namespace
 		"With more than one body each chart shows a dashed curve per body -- its own triangles of a fused surface -- and the total in white. With a single solution the values are tabulated instead, the coefficients across and a row per body with the total last, with the lift from the wake circulation beside the pressure-integrated total: the two agree to a few per cent on a sound mesh, and drift apart on a poor one.\n\n"
 		"SKIN FRICTION (the table's C_D,f and C_D)\n"
 		"A viscous drag estimate over the inviscid solution, the three-dimensional form of the Section Aerodynamics cue. Every panel is a piece of flat plate at its running length s from its component's leading edge -- a wing's at the panel's span station, a body's at its nose, s measured along the stream axis -- at its own edge speed: Re_s = (Re per unit length) (V_e/V∞) s, laminar below the transition Re_x with Blasius' c_f = 0.664 Re_s^-1/2, turbulent at or above it with Prandtl-Schlichting's c_f = 0.0592 Re_s^-1/5. "
-		"The shear acts along the surface velocity, so the panel's drag is c_f (V_e/V∞)² A resolved on the stream, summed over each component's own panels (the image included when the plane is on) and divided by S_ref. C_D,p is the pressure drag of the potential flow, the induced drag; C_D is the sum of the two. "
+		"The shear acts along the surface velocity, so the panel's drag is c_f (V_e/V∞)² A resolved on the stream, summed over each component's own panels (the image included when the plane is on) and divided by S_ref. C_D,p is the pressure drag of the potential flow, the induced drag; C_D is the sum of the two, and L/D is C_L over that C_D -- the configuration's on the Total row, each body's own ratio on its row (a body whose pressure drag comes out negative, a seam artefact, shows a negative ratio). "
 		"The Reynolds number is given per unit length so that no component's own length is presumed. Not modelled: the stagnation point (the run starts at the planform leading edge), base drag on blunt faces, the wake of one body over another, pressure-gradient effects on the plate laws, roughness. The laminar share of each component's wetted area is listed under the table.\n\n"
 		"TRIM AND STRUCTURAL LOADS\n"
 		"Trimming the configuration to a flight condition and handing its pressures to the structural analysis is done under Model > Load Cases: an aero load case there is a point of the V-n diagram, solved with this same method on this same mesh and stored for Analysis > Structural, where every panel's pressure lands on the structural face it is. This dialog is the analysis view: sweeps, pressures, loadings and polars.\n\n"
@@ -1254,7 +1261,7 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 		return;
 	}
 
-	const FVector2D Size(1040, 940);   // the forces-and-moments table: a label and eight coefficient columns
+	const FVector2D Size(1120, 940);   // the forces-and-moments table: a label and nine coefficient columns
 	TSharedRef<SWindow> Window = SNew(SWindow)
 		.Title(LOCTEXT("Title", "Panel Method"))
 		.ClientSize(Size)

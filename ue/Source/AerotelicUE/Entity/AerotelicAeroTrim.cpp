@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -642,6 +643,7 @@ namespace AerotelicAeroTrim
 				K.LaminarFraction = Fr.area > 0.0 ? Fr.laminar_area / Fr.area : 0.0;
 			}
 			K.CDtotal = K.CD + K.CDf;
+			K.LoverD = K.CDtotal != 0.0 ? K.CL / K.CDtotal : std::numeric_limits<double>::quiet_NaN();
 			C.ByBody.Add(K);
 		}
 		// The configuration's friction is the shares' sum (every panel is
@@ -650,6 +652,7 @@ namespace AerotelicAeroTrim
 		C.CDf = 0.0;
 		for (const FCoefs& K : C.ByBody) C.CDf += K.CDf;
 		C.CDtotal = C.CD + C.CDf;
+		C.LoverD = C.CDtotal != 0.0 ? C.CL / C.CDtotal : std::numeric_limits<double>::quiet_NaN();
 		C.CpMin = 1.0;
 		C.CpMax = -1e9;
 		C.NBody = 0;

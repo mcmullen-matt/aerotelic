@@ -933,7 +933,8 @@ unknowns, take a second or two per angle.
   a Total row down -- with the lift from the wake doublet strength (the
   exact circulation). The drag comes in three columns (2026-11-28):
   C_D,p the pressure (induced) drag of the potential flow, C_D,f a
-  flat-plate skin-friction estimate and C_D their sum. The estimate
+  flat-plate skin-friction estimate and C_D their sum, followed by L/D
+  on that total drag (per body and for the whole). The estimate
   (`tripanel::FlatPlateFriction`) treats every panel as a flat plate at
   its running length from its component's leading edge (a wing's at the
   panel's span station, found per band along the span axis and

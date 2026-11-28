@@ -81,6 +81,7 @@ namespace AerotelicAeroTrim
 	{
 		double CL = 0.0, CD = 0.0, CY = 0.0, Cl = 0.0, Cm = 0.0, Cn = 0.0;
 		double CDf = 0.0, CDtotal = 0.0, LaminarFraction = 0.0;
+		double LoverD = 0.0;   // CL / CDtotal; NaN when the total drag is zero
 	};
 
 	// A control the trim turns: a flap of a chosen wing.
@@ -119,6 +120,7 @@ namespace AerotelicAeroTrim
 		bool bSolved = false;
 		double CL = 0.0, CD = 0.0, CY = 0.0, Cl = 0.0, Cm = 0.0, Cn = 0.0;
 		double CDf = 0.0, CDtotal = 0.0;         // skin friction (the shares' sum) and CD + CDf
+		double LoverD = 0.0;                     // CL / CDtotal (NaN when CDtotal is zero)
 		TArray<FCoefs> ByBody;                   // per share
 		double CpMin = 1.0, CpMax = -1e9;
 		int32 NBody = 0, NWake = 0;
