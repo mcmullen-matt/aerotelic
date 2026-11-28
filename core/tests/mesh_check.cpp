@@ -507,22 +507,41 @@ int Run() {
 		Check(std::fabs(drum.Volume() - kPi * 0.5 * 0.5 * 2.0) < 1e-9, "revolution primitive: a rectangular profile has the cylinder's volume pi r^2 L");
 		Check(std::fabs(drum.SurfaceArea() - 2.0 * kPi * 0.5 * (0.5 + 2.0)) < 1e-9, "revolution primitive: ... and the cylinder's area 2 pi r (r + L)");
 		Check(std::fabs(drum.BuildMeshes(tol)[0].mesh.SignedVolume() / drum.Volume() - 1.0) < 2e-2, "revolution primitive: the drum's mesh volume within the faceting");
-		// The copy keeps its own profile; the end poles are held on the axis.
+		// The copy keeps its own profile; the end poles are held at x/L 0 and
+		// 1 with their radii kept (an end off the axis gets a flat disc).
 		PrimitiveModel copy = drum;
 		NurbsSpec loose = rect;
-		loose.poles(0, 1) = 0.3;
-		loose.poles(3, 0) = 0.7;
+		loose.poles(0, 0) = -0.2; loose.poles(0, 1) = 0.3;
+		loose.poles(3, 0) = 0.7; loose.poles(3, 1) = -0.1;
 		copy.SetRevolutionCurve(loose);
 		const Mat held = copy.rev_curve().poles();
-		Check(held(0, 0) == 0.0 && held(0, 1) == 0.0 && held(3, 0) == 1.0 && held(3, 1) == 0.0, "revolution primitive: the profile's end poles are put on the axis at x/L 0 and 1");
+		Check(held(0, 0) == 0.0 && held(0, 1) == 0.3 && held(3, 0) == 1.0 && held(3, 1) == 0.0, "revolution primitive: the end poles are held at x/L 0 and 1, their radii kept (a negative one clamped to the axis)");
 		Check(drum.rev_curve().poles()(0, 1) == 0.0 && std::fabs(drum.Volume() - kPi * 0.5 * 0.5 * 2.0) < 1e-9, "revolution primitive: a copy's profile is its own (the original unchanged)");
+		// Both ends off the axis: a straight two-pole profile at r/L 0.2 is a
+		// cylinder r 0.4 x L 2 with two flat discs -- exact volume and area,
+		// the mesh closed with the discs (volume within the faceting), the
+		// OCCT solid the same.
+		PrimitiveModel tube;
+		tube.shape = PrimitiveShape::Revolution;
+		tube.rev_length = 2.0;
+		NurbsSpec straight;
+		straight.degree = 1;
+		straight.poles = Mat::FromRows({{0.0, 0.2}, {1.0, 0.2}});
+		tube.SetRevolutionCurve(straight);
+		Check(std::fabs(tube.Volume() - kPi * 0.4 * 0.4 * 2.0) < 1e-9, "revolution primitive: open-ended profile -- the cylinder's volume pi r^2 L");
+		Check(std::fabs(tube.SurfaceArea() - (2.0 * kPi * 0.4 * 2.0 + 2.0 * kPi * 0.4 * 0.4)) < 1e-9, "revolution primitive: open-ended profile -- the side plus two discs");
+		TriMesh tm = tube.BuildMeshes(tol)[0].mesh;
+		CheckBody("revolution primitive, open ends", tm, tube.BuildSolid(), 2e-2);
+		Check(std::fabs(tm.SignedVolume() / tube.Volume() - 1.0) < 2e-2, "revolution primitive: the open-ended mesh is capped (volume within the faceting)");
+		// A profile that reaches the axis between its ends (a degree-1 run
+		// along r = 0; a pole below the axis is clamped to it on the way in).
 		bool threw = false;
 		PrimitiveModel bad = drum;
 		NurbsSpec dip = rect;
-		dip.poles = Mat::FromRows({{0.0, 0.0}, {0.3, 0.25}, {0.5, -0.1}, {0.7, 0.25}, {1.0, 0.0}});
+		dip.poles = Mat::FromRows({{0.0, 0.0}, {0.3, 0.25}, {0.45, -0.1}, {0.55, 0.0}, {0.7, 0.25}, {1.0, 0.0}});
 		bad.SetRevolutionCurve(dip);
 		try { bad.Validate(); } catch (const std::invalid_argument&) { threw = true; }
-		Check(threw, "revolution primitive: a profile crossing the axis is refused");
+		Check(threw, "revolution primitive: a profile touching the axis between its ends is refused");
 	}
 
 	// ---- the entity's grid (MeshSpec, the Mesh tab) ----

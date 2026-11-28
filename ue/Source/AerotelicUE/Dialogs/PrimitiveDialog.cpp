@@ -32,8 +32,9 @@ namespace
 		"Cylinder: Radius and Length, with its axis along X. "
 		"Body of revolution: a Length L along the axis of rotation (X) and the profile on the Profile tab. Changing the shape keeps the other shapes' numbers.\n\n"
 		"PROFILE (body of revolution)\n"
-		"The propeller spinner's editor, with L for R: one curve, radius against length, revolved about the X axis. Both ends are held on the axis so the body is closed, and they move along the axis only via Length. "
-		"The curve is kept as fractions of L (x/L across, r/L up), so Length scales the whole body uniformly; the picture is drawn in model units. Drag poles, add or remove them, set the degree, reset the knots, or reset to the default -- the spinner's ogive at a fineness ratio of 4 (largest radius L/8). "
+		"The same curve editor as the fuselage's profiles, in dimensionless space: x/L across (the nose at 0, the tail at 1) and r/L up, equal aspect. The first pole is held at x/L = 0 and the last at x/L = 1; every pole's radius is free (never below the axis). "
+		"An end radius of zero makes a pointed end, a radius above zero a flat end face, as a cylinder's. Length L on the Shape tab (or below the picture) scales the whole body; the picture itself does not change with it. "
+		"Drag poles, add or remove them, set the degree, reset the knots, or reset to the default -- the spinner's ogive at a fineness ratio of 4 (largest radius L/8), both ends on the axis. "
 		"The profile must stay above the axis between its ends.\n\n"
 		"PUTTING IT IN PLACE\n"
 		"Every primitive is built centred on the origin (the body of revolution from x = -L/2 to +L/2). To move it, right-click its row in the Scene tree and choose Transform: the translation there is the centre's position and the rotation turns it about that centre.\n\n"
@@ -53,33 +54,28 @@ void SPrimitiveDialog::Construct(const FArguments& InArgs, PrimitiveModel* InMod
 	ShapeOptions.Add(MakeShared<FString>(TEXT("Body of revolution")));
 	const int32 NShapes = ShapeOptions.Num();
 
-	// ---- the revolution profile's editor: the propeller's Spinner editor with L for R ----
-	// Built first: the Length rows rescale it. The curve is (x/L, r/L) and
-	// the picture is in model units, so both scales are L.
+	// ---- the revolution profile's editor: the fuselage curves' convention ----
+	// Dimensionless: x/L across, r/L up, equal aspect; the first pole held
+	// at x/L = 0 and the last at x/L = 1 by the editor's end-pole rule
+	// (ConstrainPole), their radii free; r never below the axis. Length L
+	// is a plain number, as the fuselage's: the picture does not rescale.
 	FCurveEditorSlot ProfileSlot;
 	ProfileSlot.Curve = &Model->rev_curve_mut();
 	ProfileSlot.Color = FLinearColor(0.75f, 0.78f, 0.85f);
 	ProfileSlot.Label = LOCTEXT("ProfileLabel", "profile");
 	ProfileSlot.YClampLo = 0.0;
-	ProfileSlot.FixedPoles.Add(0, FVector2D(0.0, 0.0));
-	ProfileSlot.FixedPoles.Add(-1, FVector2D(1.0, 0.0));
 	ProfileSlot.Basis = ECurveBasisPlacement::Below;
-	const double L0 = FMath::Max(Model->rev_length, 1e-9);
 	TSharedRef<SCurveEditor> ProfileEditor = SNew(SCurveEditor)
-		.XLabel(LOCTEXT("XAxial", "Axial (x)"))
-		.YLabel(LOCTEXT("YRadius", "Radius (r)"))
-		.Title(LOCTEXT("ProfileTitle", "Body of revolution  ·  revolved about the X axis  ·  both ends on the axis"))
+		.XLabel(LOCTEXT("XAxial", "Axial fraction (x/L)"))
+		.YLabel(LOCTEXT("YRadius", "Radius (r/L)"))
+		.Title(LOCTEXT("ProfileTitle", "Radius profile  ·  revolved about the X axis  ·  nose at x/L = 0, tail at x/L = 1"))
 		.DefaultYMax(0.25)
-		.XScale(L0).YScale(L0).EqualAspect(true);
+		.XScale(1.0).YScale(1.0).EqualAspect(true)
+		.LeadingName(LOCTEXT("Nose", "nose")).TrailingName(LOCTEXT("Tail", "tail"));
 	ProfileEditor->SetSlots({ ProfileSlot });
 	FSimpleDelegate OnProfileChanged = FSimpleDelegate::CreateLambda([this]() { Changed(); });
 	ProfileEditor->SetOnChanged(OnProfileChanged);
-	auto SetLength = [Model, ProfileEditor](double V)
-	{
-		Model->rev_length = V;
-		const double L = FMath::Max(V, 1e-9);
-		ProfileEditor->SetScales(L, L);
-	};
+	auto SetLength = [Model](double V) { Model->rev_length = V; };
 
 	auto Row = [](const FText& Label, TSharedRef<SWidget> Field, TAttribute<EVisibility> Vis, const FText& Tip)
 	{
@@ -152,11 +148,11 @@ void SPrimitiveDialog::Construct(const FArguments& InArgs, PrimitiveModel* InMod
 
 		// ---- Body of revolution rows ----
 		+ SVerticalBox::Slot().AutoHeight()
-		[ NumRow(LOCTEXT("RevLength", "Length L (X):"), 3, [Model]() { return Model->rev_length; }, SetLength, LOCTEXT("RevLengthTip", "Length of the body along its axis of rotation, which lies along X: the one scale of the profile on the Profile tab (x/L across, r/L up).")) ]
+		[ NumRow(LOCTEXT("RevLength", "Length L (X):"), 3, [Model]() { return Model->rev_length; }, SetLength, LOCTEXT("RevLengthTip", "Length of the body along its axis of rotation, which lies along X: the one scale of the dimensionless profile on the Profile tab (x/L across, r/L up).")) ]
 		+ SVerticalBox::Slot().AutoHeight()
 		[
 			SNew(SBox).Visibility_Lambda([this]() { return ShapeRowVisibility(3); }).Padding(0, 2)
-			[ MakeInfoLabel(LOCTEXT("RevHint", "The radius along the length is the curve on the Profile tab, revolved about X and held on the axis at both ends; Length scales the whole body.")) ]
+			[ MakeInfoLabel(LOCTEXT("RevHint", "The radius along the length is the dimensionless curve on the Profile tab (x/L, r/L), revolved about X; its first pole sits at x/L = 0 and its last at x/L = 1. Length scales the whole body; an end radius above zero gives a flat end face.")) ]
 		]
 
 		// ---- Read-outs ----
@@ -195,7 +191,7 @@ void SPrimitiveDialog::Construct(const FArguments& InArgs, PrimitiveModel* InMod
 								SetLength(V);
 								Changed();
 							}),
-						EVisibility::Visible, LOCTEXT("ProfileLengthTip", "The body's length along its axis of rotation; the profile is kept as fractions of it.")),
+						EVisibility::Visible, LOCTEXT("ProfileLengthTip", "The body's length along its axis of rotation; the profile is in fractions of it and does not change.")),
 					MakeDegreeSpin(LOCTEXT("Degree", "Degree:"), [Model]() { return &Model->rev_curve_mut(); }, ProfileEditor, OnProfileChanged,
 						LOCTEXT("PolyDegreeTip", "Curve degree  (1 = polygon, 2 = quadratic, 3 = cubic ...).")),
 				},
@@ -225,7 +221,7 @@ void SPrimitiveDialog::Construct(const FArguments& InArgs, PrimitiveModel* InMod
 			MakeInfoLabel(TAttribute<FText>::CreateLambda([Model]()
 			{
 				return Model->shape == PrimitiveShape::Revolution
-					? LOCTEXT("ProfileInfo", "One curve, radius against length, revolved about the X axis. Both ends are held on the axis so the body is closed; they move along the axis only via Length. The curve must stay above the axis between its ends.")
+					? LOCTEXT("ProfileInfo", "One dimensionless curve, r/L against x/L, revolved about the X axis and scaled by Length. The first pole is held at x/L = 0 (the nose) and the last at x/L = 1 (the tail); their radii are free -- on the axis the end is a point, above it a flat end face. The curve must stay above the axis between its ends.")
 					: LOCTEXT("ProfileInfoOff", "This profile is used when the Shape tab's shape is Body of revolution; it is kept while another shape is chosen.");
 			}).Get())
 		];

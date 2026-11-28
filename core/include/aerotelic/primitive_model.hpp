@@ -6,11 +6,14 @@
 // fill-exclusion volumes, centred on the origin, axis conventions).
 //
 // Body of revolution (2026-11-28, Matt): a fourth shape, a NURBS profile of
-// radius against axial position revolved about the x axis -- the
-// propeller's spinner as a primitive of its own. ONE length scale, the
-// length L along the axis of rotation: the profile is kept as (x/L, r/L),
-// both end poles held on the axis, so changing L scales the whole body.
-// Built centred on the origin like the cylinder (x from -L/2 to L/2).
+// radius against axial position revolved about the x axis, defined in
+// DIMENSIONLESS space like the fuselage's curves: the profile is (x/L, r/L)
+// with the first pole held at x/L = 0 and the last at x/L = 1, their radii
+// free (an end radius above zero gets a flat end face, as a cylinder's).
+// ONE length scale, the length L along the axis of rotation, so changing L
+// scales the whole body. Built centred on the origin like the cylinder (x
+// from -L/2 to L/2). The default profile is the spinner's ogive at a
+// fineness ratio of 4, both ends on the axis.
 
 #include <array>
 #include <memory>
@@ -45,10 +48,10 @@ public:
 
 	void SetShape(PrimitiveShape s) { shape = s; }
 
-	// The revolution profile, (x/L, r/L), an open curve from (0, 0) to
-	// (1, 0). Set from a spec (the end poles are put on the axis as the
-	// spinner's are); the default is the spinner's ogive at a fineness
-	// ratio of 4 (maximum radius L/8).
+	// The revolution profile, (x/L, r/L), an open curve whose first pole
+	// is held at x/L = 0 and last at x/L = 1 (radii free, kept >= 0). Set
+	// from a spec; the default is the spinner's ogive at a fineness ratio
+	// of 4 (maximum radius L/8), both ends on the axis.
 	const NurbsCurve& rev_curve() const { return *rev_curve_; }
 	NurbsCurve& rev_curve_mut() { return *rev_curve_; }
 	void SetRevolutionCurve(const NurbsSpec& spec);

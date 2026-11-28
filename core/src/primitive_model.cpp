@@ -128,15 +128,14 @@ PrimitiveModel& PrimitiveModel::operator=(const PrimitiveModel& other) {
 }
 
 void PrimitiveModel::SetRevolutionCurve(const NurbsSpec& spec_in) {
-	// Held on the axis at both ends, and at the two ends of the length,
-	// as the spinner's profile is.
+	// The first pole at x/L = 0 and the last at x/L = 1 (the fuselage
+	// curves' rule); the radii are the user's, never below the axis.
 	NurbsSpec spec = spec_in;
 	const int n = spec.poles.rows();
 	if (n < 2) throw std::invalid_argument("the revolution profile needs at least two poles");
 	spec.poles(0, 0) = 0.0;
-	spec.poles(0, 1) = 0.0;
 	spec.poles(n - 1, 0) = 1.0;
-	spec.poles(n - 1, 1) = 0.0;
+	for (int i = 0; i < n; ++i) spec.poles(i, 1) = std::max(spec.poles(i, 1), 0.0);
 	std::unique_ptr<NurbsCurve> curve = NurbsCurve::Create(spec);
 	if (curve->periodic()) throw std::invalid_argument("the revolution profile must be an open (clamped) curve");
 	rev_curve_ = std::move(curve);
@@ -150,16 +149,30 @@ double PrimitiveModel::RevolutionMaxRadiusRatio() const {
 }
 
 LoftSource PrimitiveModel::RevolutionLoft() const {
-	// The profile (x/L, r/L) revolved about x, centred on the origin; both
-	// ends are on the axis, so the chain starts and ends at an apex.
+	// The profile (x/L, r/L) revolved about x, centred on the origin, as
+	// the cylinder's loft: u in [0, 1] a flat front disc from the axis out
+	// to the profile's first radius, [1, 2] the profile, [2, 3] a flat aft
+	// disc back to the axis. An end on the axis needs no disc, and the
+	// chain starts (or ends) at the profile's apex instead.
 	const double L = rev_length;
 	const NurbsCurve* curve = rev_curve_.get();
+	const std::vector<double> p0 = curve->Evaluate(0.0), p1 = curve->Evaluate(1.0);
+	const double r0 = std::max(p0[1], 0.0), r1 = std::max(p1[1], 0.0);
+	constexpr double kOnAxis = 1e-9;
 	LoftSource src;
 	src.closed_curve = true;
 	src.v_seeds = {0.0, 0.25, 0.5, 0.75};
-	src.section = [curve, L](double s, const std::vector<double>& v) {
-		std::vector<double> p = curve->Evaluate(s);
-		const double x = (p[0] - 0.5) * L, r = std::max(p[1], 0.0) * L;
+	src.u_min = r0 > kOnAxis ? 0.0 : 1.0;
+	src.u_max = r1 > kOnAxis ? 3.0 : 2.0;
+	for (double u = src.u_min; u <= src.u_max + 0.5; u += 1.0) src.u_seeds.push_back(u);
+	src.section = [curve, L, r0, r1](double u, const std::vector<double>& v) {
+		double x, r;
+		if (u <= 1.0) { x = -0.5 * L; r = r0 * u * L; }
+		else if (u <= 2.0) {
+			std::vector<double> p = curve->Evaluate(u - 1.0);
+			x = (p[0] - 0.5) * L; r = std::max(p[1], 0.0) * L;
+		}
+		else { x = 0.5 * L; r = r1 * (3.0 - u) * L; }
 		Mat m(static_cast<int>(v.size()), 3);
 		for (size_t j = 0; j < v.size(); ++j) {
 			const double phi = 2.0 * kPi * v[j];
@@ -230,14 +243,16 @@ double PrimitiveModel::SurfaceArea() const {
 		return 2.0 * kPi * r * (r + l);
 	}
 	if (shape == PrimitiveShape::Revolution) {
-		// Pappus: 2 pi * integral of r ds along the profile.
+		// Pappus: 2 pi * integral of r ds along the profile, plus the flat
+		// end discs where an end radius is above zero.
 		Mat pts = rev_curve_->Sample(4000);
 		double sum = 0.0;
 		for (int i = 1; i < pts.rows(); ++i) {
 			const double dx = pts(i, 0) - pts(i - 1, 0), dr = pts(i, 1) - pts(i - 1, 1);
 			sum += 0.5 * (pts(i - 1, 1) + pts(i, 1)) * std::sqrt(dx * dx + dr * dr);
 		}
-		return 2.0 * kPi * sum * rev_length * rev_length;
+		const double r0 = std::max(pts(0, 1), 0.0), r1 = std::max(pts(pts.rows() - 1, 1), 0.0);
+		return (2.0 * kPi * sum + kPi * (r0 * r0 + r1 * r1)) * rev_length * rev_length;
 	}
 	double lx = size[0], ly = size[1], lz = size[2];
 	return 2.0 * (lx * ly + ly * lz + lz * lx);
@@ -250,6 +265,7 @@ void PrimitiveModel::Validate() const {
 		double min_r = std::numeric_limits<double>::infinity();
 		for (int i = 1; i < pts.rows() - 1; ++i) min_r = std::min(min_r, pts(i, 1));
 		if (!(min_r > 0.0)) throw std::invalid_argument("the revolution profile touches or crosses the axis between its ends");
+		if (pts(0, 1) < 0.0 || pts(pts.rows() - 1, 1) < 0.0) throw std::invalid_argument("the revolution profile's end radii must not be below the axis");
 		return;
 	}
 	if (shape == PrimitiveShape::Sphere) {
@@ -381,7 +397,15 @@ TopoDS_Shape PrimitiveModel::BuildSolid() const {
 			ma.SetValue(j + 1, mults[j]);
 		}
 		Handle(Geom_BSplineCurve) curve = new Geom_BSplineCurve(arr, w, ka, ma, c.degree());
-		BRepBuilderAPI_MakeWire wire(BRepBuilderAPI_MakeEdge(curve).Edge(), BRepBuilderAPI_MakeEdge(gp_Pnt(0.5 * L, 0.0, 0.0), gp_Pnt(-0.5 * L, 0.0, 0.0)).Edge());
+		// The profile, then down to the axis at the aft end (when the end
+		// radius is above zero), along the axis forward, and up to the
+		// profile's start: the face of a closed body with flat end discs.
+		const double r0 = std::max(poles(0, 1), 0.0) * L, r1 = std::max(poles(n - 1, 1), 0.0) * L;
+		const gp_Pnt aft_rim(0.5 * L, r1, 0.0), aft_axis(0.5 * L, 0.0, 0.0), fwd_axis(-0.5 * L, 0.0, 0.0), fwd_rim(-0.5 * L, r0, 0.0);
+		BRepBuilderAPI_MakeWire wire(BRepBuilderAPI_MakeEdge(curve).Edge());
+		if (r1 > 1e-12 * L) wire.Add(BRepBuilderAPI_MakeEdge(aft_rim, aft_axis).Edge());
+		wire.Add(BRepBuilderAPI_MakeEdge(aft_axis, fwd_axis).Edge());
+		if (r0 > 1e-12 * L) wire.Add(BRepBuilderAPI_MakeEdge(fwd_axis, fwd_rim).Edge());
 		if (!wire.IsDone()) throw std::runtime_error("could not close the revolution profile along the axis");
 		BRepBuilderAPI_MakeFace face(wire.Wire(), true);
 		if (!face.IsDone()) throw std::runtime_error("could not make a face from the revolution profile");

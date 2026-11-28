@@ -2143,24 +2143,34 @@ a diaphragm). The fixes, as Matt chose them:
 * **Body of revolution primitive** (2026-11-28, Matt): a fourth
   `PrimitiveShape`, `Revolution` -- the propeller spinner as a primitive of
   its own. ONE length scale, `rev_length` L along the axis of rotation
-  (x); the profile `rev_curve` is a NURBS of (x/L, r/L) with both end
-  poles held on the axis (`PrimitiveModel::SetRevolutionCurve`), default
-  the spinner's ogive scaled to a fineness ratio of 4 (r_max = L/8). Built
-  centred on the origin (x from -L/2 to L/2) like the cylinder. Mesh:
-  the spinner's ring loft (`RevolutionLoft`, apexes at both ends; the Mesh
-  tab's lofted rows apply); solid: the profile revolved as
-  `SpinnerSolid` does; Volume = pi int r^2 dx and area = 2 pi int r ds
-  along the sampled profile; extents L x 2 r_max x 2 r_max. The Primitive
-  panel gained a *Profile* tab that is the Spinner tab's editor and
-  controls (Length, Degree, Reset Knots, Reset to Default; no reference
-  image, Matt's choice) with L for R, drawn in model units; the Shape tab
-  has the Length row. Add menu: *Body of Revolution* (`AddRevolution`,
-  toolbar `REV`). File: `shape: revolution`, `rev_length`, `rev_curve`;
-  older files get the defaults. `mesh_check` checks the mesh against
-  OCCT's revolved solid, Volume() against the mesh, a rectangular profile
-  against the cylinder's exact volume and area, the end poles held, a copy
-  owning its profile and a profile crossing the axis refused;
-  `project_yaml_check` the round trip and the defaults for an old file.
+  (x); the profile `rev_curve` is a NURBS in DIMENSIONLESS space, (x/L,
+  r/L), defined as the fuselage's curves are: the first pole held at
+  x/L = 0 and the last at x/L = 1 (`PrimitiveModel::SetRevolutionCurve`,
+  and the editor's end-pole rule), the radii free and never below the
+  axis -- an end radius of zero is a point, above zero a flat end disc
+  (the cylinder loft's cap stations, u in [0, 1] and [2, 3] of
+  `RevolutionLoft`). Default: the spinner's ogive scaled to a fineness
+  ratio of 4 (r_max = L/8), both ends on the axis. Built centred on the
+  origin (x from -L/2 to L/2) like the cylinder. Mesh: the ring loft (the
+  Mesh tab's lofted rows apply); solid: the profile revolved as
+  `SpinnerSolid` does, the wire closed down to and along the axis;
+  Volume = pi int r^2 dx, area = 2 pi int r ds plus the end discs;
+  extents L x 2 r_max x 2 r_max. The Primitive panel gained a *Profile*
+  tab: the same curve editor as the fuselage's (x/L across, r/L up,
+  equal aspect, nose/tail names) with Length, Degree, Reset Knots and
+  Reset to Default below it (no reference image, Matt's choice); Length
+  does not rescale the picture. The Shape tab has the Length row. Add
+  menu: *Body of Revolution* (`AddRevolution`, toolbar `REV`). File:
+  `shape: revolution`, `rev_length`, `rev_curve`; older files get the
+  defaults. (First cut the same day drew the picture in model units with
+  both ends pinned to the axis -- Matt: "not what I wanted"; redone as
+  above.) `mesh_check` checks the mesh against OCCT's revolved solid,
+  Volume() against the mesh, a rectangular profile against the cylinder's
+  exact volume and area, the end poles held at x/L 0 and 1 with their
+  radii kept, an open-ended two-pole profile as a capped cylinder (exact
+  volume and area, mesh and solid), a copy owning its profile and a
+  profile crossing the axis refused; `project_yaml_check` the round trip
+  and the defaults for an old file.
 * **Tests**: `mesh_check` (box cells, cylinder counts, the structured
   loft against `LoftNetwork`), `project_yaml_check` (`mesh:` round trip),
   `structural_fea_check.py` (the thin-walled box beam within 2% of
