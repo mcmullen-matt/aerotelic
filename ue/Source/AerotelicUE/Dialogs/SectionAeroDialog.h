@@ -22,7 +22,8 @@ namespace aerotelic { class Airfoil; }
 //
 // Right, the pressure distribution of every enabled method on one chart
 // (upper surface solid, lower dashed, Cp negative upward), with a
-// transition cue (the earlier of Re_x reaching 3.5e6 and the first adverse
+// transition cue (the earlier of Re_x reaching the 'Inviscid: transition Re_x' field,
+// default 5e5 shared with the Panel Method, and the first adverse
 // gradient) and Stratford's turbulent-separation cue on each surface, the
 // Stratford parameter optionally on the right axis; below it a table of
 // the force and moment coefficients per method. A Polar tab sweeps the

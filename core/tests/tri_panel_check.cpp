@@ -14,6 +14,7 @@
 
 #include "aerotelic/mesh_boolean.hpp"
 #include "aerotelic/sdf.hpp"
+#include "aerotelic/section_aero.hpp"
 #include "aerotelic/tri_panel.hpp"
 #include "aerotelic/wing_panels.hpp"
 
@@ -619,7 +620,11 @@ int main() {
 			}
 			const double wetted = 2.0 + 2.0 * 0.004;
 			SkinFrictionOptions lam;
-			lam.reynolds_per_length = 1.0e5;      // Re_s stays below 3.5e6: laminar throughout
+			// The default transition Re_x is the one constant both analyses quote.
+			Check(SkinFrictionOptions{}.transition_re_x == kDefaultTransitionReX && SectionAeroRequest{}.transition_re_x == kDefaultTransitionReX
+				&& kDefaultTransitionReX == 5.0e5,
+				F("skin friction: default transition Re_x %.3g, the Section Aerodynamics request's too", kDefaultTransitionReX));
+			lam.reynolds_per_length = 1.0e5;      // Re_s stays below the default 5e5: laminar throughout
 			SkinFriction fl = FlatPlateFriction(plate, stream, lam);
 			const double cd_lam = 1.328 / std::sqrt(1.0e5) * wetted;
 			std::printf("skin friction: laminar plate Re 1e5: C_D %.5f against 1.328 Re^-1/2 x %.3f = %.5f (%d panels, area %.4f, laminar %.4f, s %.4f..%.4f)\n",
@@ -637,12 +642,19 @@ int main() {
 			std::printf("skin friction: turbulent plate Re 1e7: C_D %.5f against 0.074 Re^-1/5 x %.3f = %.5f\n", ft.force.x, wetted, cd_turb);
 			Check(std::fabs(ft.force.x / cd_turb - 1.0) < 0.03, F("skin friction: turbulent plate within 3%% of Prandtl-Schlichting (%.5f vs %.5f)", ft.force.x, cd_turb));
 			Check(ft.laminar_area == 0.0, "skin friction: nothing laminar with the transition at zero");
-			// Transition part way: Re 1e7 per length with Re_tr 3.5e6 turns
-			// turbulent at s = 0.35; the laminar area is that fraction.
+			// Transition part way: Re 1e7 per length with Re_tr 3.5e6 (set
+			// explicitly) turns turbulent at s = 0.35; the laminar area is that
+			// fraction. At the default 5e5 the same plate turns at s = 0.05.
 			SkinFrictionOptions mixed = lam;
 			mixed.reynolds_per_length = 1.0e7;
+			mixed.transition_re_x = 3.5e6;
 			SkinFriction fm = FlatPlateFriction(plate, stream, mixed);
 			Check(std::fabs(fm.laminar_area / fm.area - 0.35) < 0.02, F("skin friction: transition at Re_s 3.5e6 leaves %.3f of the area laminar (0.35)", fm.laminar_area / fm.area));
+			SkinFrictionOptions mixed_default = lam;
+			mixed_default.reynolds_per_length = 1.0e7;
+			SkinFriction fd = FlatPlateFriction(plate, stream, mixed_default);
+			Check(std::fabs(fd.laminar_area / fd.area - 0.05) < 0.02, F("skin friction: the default transition Re_s leaves %.3f of the area laminar (0.05)", fd.laminar_area / fd.area));
+			Check(fd.force.x > fm.force.x, F("skin friction: the earlier default transition drags more (%.5f) than at 3.5e6 (%.5f)", fd.force.x, fm.force.x));
 			Check(fm.force.x > ft.force.x * 0.6 && fm.force.x < ft.force.x, F("skin friction: the mixed plate (%.5f) drags less than the turbulent one (%.5f)", fm.force.x, ft.force.x));
 			// The image doubles everything; a mask halves it.
 			SkinFrictionOptions img = lam;

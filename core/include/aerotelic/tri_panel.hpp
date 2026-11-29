@@ -55,6 +55,7 @@
 #include <vector>
 
 #include "aerotelic/mesh.hpp"
+#include "aerotelic/transition.hpp"
 #include "aerotelic/vec3.hpp"
 
 namespace aerotelic::tripanel {
@@ -282,7 +283,7 @@ std::vector<Vec3> BinnedLoads(const Solution& sol, const Vec3& axis, const std::
 // like everything else: no base drag, no interference.
 struct SkinFrictionOptions {
 	double reynolds_per_length = 0.0;   // Re per unit of the mesh's length (V_inf / nu); 0: nothing computed
-	double transition_re_x = 3.5e6;     // Re_s at which the plate is taken turbulent (the section cue's value)
+	double transition_re_x = kDefaultTransitionReX;   // Re_s at which the plate is taken turbulent (the Section Aerodynamics cue's default, transition.hpp)
 	std::optional<Vec3> span_axis;      // bands along it locate the leading edge per station (unset: the nose)
 	bool mirror_y = false;              // add every panel's image about y = 0 (the symmetric solve)
 	const std::vector<char>* mask = nullptr;   // this component's panels of the body (unset: all)

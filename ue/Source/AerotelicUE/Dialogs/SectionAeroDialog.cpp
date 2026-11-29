@@ -82,6 +82,7 @@ namespace
 		// Conditions.
 		double AlphaDeg = 2.0;
 		double Reynolds = 1.0e6;
+		double TransitionReX = aerotelic::kDefaultTransitionReX; // the inviscid methods' Re_x transition cue (shared default with the Panel Method)
 		int32 PointsIndex = 1;
 		TArray<bool> MethodOn;
 
@@ -219,6 +220,7 @@ namespace
 		SectionAeroRequest Req = SectionRequestFor(*S.Working);
 		Req.alpha_deg = S.AlphaDeg;
 		Req.reynolds = S.Reynolds;
+		Req.transition_re_x = S.TransitionReX;
 		Req.n_points = NPointsOf(S);
 		Req.ncrit = S.Ncrit;
 		Req.xft_upper = S.XftUpper;
@@ -834,7 +836,7 @@ namespace
 		"BOUNDARY-LAYER CUES (the third method's own)\n"
 		"Transition (yellow) is where the amplification factor of the most amplified Tollmien-Schlichting wave, integrated from the stagnation point, reaches n_crit (9 by default; lower it for a noisy stream, raise it for a quiet one), located inside its panel by the transition residual of mfoil's section IV.E, or the forced location when 'forced transition x/c' is below 1 on that surface; a layer still laminar at the trailing edge transitions at the start of the wake and shows no marker. Separation (red) is the shape-factor criterion: the first station where the kinematic shape factor H_k = delta*/theta reaches the laminar threshold (3.83 by default, where XFOIL's laminar skin-friction closure falls to zero, i.e. the Falkner-Skan separation profile) or, after transition, the turbulent threshold (2.8 by default, incipient detachment: Kline's 2.7, Castillo and George's 2.76 +/- 0.23); both are fields. Detachment (magenta) is the stricter marker where the solved turbulent skin friction itself falls to zero, which the closure puts near H_k 3.5. The right-axis overlay draws H_k, c_f (on the free-stream dynamic pressure), delta*/c, theta/c or the amplification / sqrt(c_tau) along both surfaces.\n\n"
 		"INVISCID CUES (layered on the two inviscid methods)\n"
-		"Reynolds number: yours, on the chord. Transition cue (yellow): on each surface from the stagnation point, the earlier of the station where Re_x = Re (V/U)(s/c) reaches 3.5e6 and the first adverse pressure gradient (the suction peak). Skin-friction drag ('Cd frict.'): each surface is treated as a flat plate unwrapped from the stagnation point, at the local edge speed and projected on the wind; its drag is computed twice over the whole surface, with the laminar law (Blasius, Cf = 0.664 Re_s^-1/2) and with the turbulent law (Prandtl-Schlichting, Cf = 0.0592 Re_s^-1/5), and the two are averaged with the transition location as the weight: the laminar fraction is the arc length from stagnation to the transition cue over the surface's whole arc length (1 when the surface is laminar to the trailing edge). The pressure Cd beside it is the inviscid residual, not a drag. In the chart's legend the cue markers are shown as boxes of their own colour; the curves as line swatches. Separation cue (red): Stratford's criterion for turbulent separation (J. Fluid Mech. 5:1-16, 1959), fully turbulent from stagnation given the transition cue's low fidelity: from the suction peak, Cpbar = 1 - (V/Vmax)^2, x measured from the equivalent flat-plate origin x_EL = integral of (V/Vmax)^3 ds over the favourable run, and separation where Cpbar (x dCpbar/dx)^1/2 (1e-6 Re_x)^-0.1 reaches 0.39 (0.35 where d2p/dx2 < 0). The criterion holds while Cpbar <= 4/7; the grey marker shows where that is exceeded and the cue stops. Because an inviscid distribution recovers to stagnation at a finite-angle trailing edge, the criterion often trips in the last few percent of chord at low incidence: read that as 'no separation ahead of the trailing-edge recovery'. The right-axis overlay 'Stratford S' draws the parameter.\n\n"
+		"Reynolds number: yours, on the chord. Transition cue (yellow): on each surface from the stagnation point, the earlier of the station where Re_x = Re (V/U)(s/c) reaches the 'Inviscid: transition Re_x' field and the first adverse pressure gradient (the suction peak). The field defaults to 5e5, the flat-plate engineering value (White, Anderson, Schlichting's 3.5e5-1e6 range); natural transition in a very quiet stream reaches 2.8e6 (Schubauer and Skramstad, NACA Rep. 909, turbulence below 0.08%; the e^N method at N = 9) and up to about 3.5e6 in flight (N about 10), while a noisy stream (turbulence about 1%, N about 3) is the 5e5 end. The Panel Method's skin-friction estimate uses the same default, so the two analyses agree unless you change one. Skin-friction drag ('Cd frict.'): each surface is treated as a flat plate unwrapped from the stagnation point, at the local edge speed and projected on the wind; its drag is computed twice over the whole surface, with the laminar law (Blasius, Cf = 0.664 Re_s^-1/2) and with the turbulent law (Prandtl-Schlichting, Cf = 0.0592 Re_s^-1/5), and the two are averaged with the transition location as the weight: the laminar fraction is the arc length from stagnation to the transition cue over the surface's whole arc length (1 when the surface is laminar to the trailing edge). The pressure Cd beside it is the inviscid residual, not a drag. In the chart's legend the cue markers are shown as boxes of their own colour; the curves as line swatches. Separation cue (red): Stratford's criterion for turbulent separation (J. Fluid Mech. 5:1-16, 1959), fully turbulent from stagnation given the transition cue's low fidelity: from the suction peak, Cpbar = 1 - (V/Vmax)^2, x measured from the equivalent flat-plate origin x_EL = integral of (V/Vmax)^3 ds over the favourable run, and separation where Cpbar (x dCpbar/dx)^1/2 (1e-6 Re_x)^-0.1 reaches 0.39 (0.35 where d2p/dx2 < 0). The criterion holds while Cpbar <= 4/7; the grey marker shows where that is exceeded and the cue stops. Because an inviscid distribution recovers to stagnation at a finite-angle trailing edge, the criterion often trips in the last few percent of chord at low incidence: read that as 'no separation ahead of the trailing-edge recovery'. The right-axis overlay 'Stratford S' draws the parameter.\n\n"
 		"POLAR\n"
 		"Two charts side by side, every enabled method on both, each series labelled with its method and quantity, one vertical axis per chart: the left chart has Cl (solid) and Cm c/4 (dashed) against the angle of attack from -6 to 16 degrees; the right chart has Cd (solid) and Cm c/4 (dashed) against Cl. The inviscid methods are swept at once: straight lines, no stall, and their 'Cd' is the flat-plate friction estimate plus the pressure residual, not a measured drag. The boundary-layer method is swept on request with the Sweep button, on a worker thread (23 solves, several seconds); only its converged angles are drawn, as markers, and the polar dims as [stale] when the section or the conditions change until swept again. Its Cd is the Squire-Young total.\n\n"
 		"APPLY\n"
@@ -1045,6 +1047,27 @@ void ShowAerotelicSectionAeroDialog(TFunction<void(const FText&)> Status, std::s
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 4, 0) [ SNew(STextBlock).Text(LOCTEXT("Points", "Points:")) ]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 12, 0)
 			[ SNew(SBox).WidthOverride(80) [ ChoiceCombo(PointLabels, [S]() { return S->PointsIndex; }, [S](int32 I) { S->PointsIndex = I; Solve(S); }) ] ]
+		]
+		// The inviscid methods' transition cue, on its own row like the
+		// boundary-layer method's fields below (the first row is full).
+		+ SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 4, 0)
+			[
+				SNew(STextBlock).Text(LOCTEXT("ReTransition", "Inviscid: transition Re_x"))
+				.ToolTipText(LOCTEXT("ReTransitionTip", "The inviscid methods' transition cue: a laminar run turns turbulent where Re_x = Re (V/U)(s/c) reaches this value (or at the first adverse gradient, whichever is earlier). 5e5 is the flat-plate engineering default; 2.8e6 to 3.5e6 only for a very quiet stream. The Panel Method's skin friction shares the default."))
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 12, 0)
+			[
+				SNew(SBox).WidthOverride(110)
+				[
+					SNew(SAerotelicNumericEntry).Value_Lambda([S]() { return S->TransitionReX; }).MinValue(0.0).MaxValue(1.0e12).Delta(1.0e5).LiveUpdate(false)
+					.OnValueCommitted_Lambda([S](double V, ETextCommit::Type) { if (V == S->TransitionReX) return; S->TransitionReX = V; Solve(S); })
+				]
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 4, 0)
+			[ SNew(STextBlock).Text(LOCTEXT("ReTransitionNote", "(5e5 flat-plate default, shared with the Panel Method)")).ColorAndOpacity(FSlateColor::UseSubduedForeground()) ]
 		]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
 		[

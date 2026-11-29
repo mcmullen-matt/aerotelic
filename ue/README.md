@@ -950,8 +950,10 @@ unknowns, take a second or two per angle.
   panel's span station, found per band along the span axis and
   interpolated; a body's at its nose), at its own edge speed:
   Re_s = (Re per unit length)(V_e/V_inf) s, Blasius below the transition
-  Re_x (3.5e6, the Section Aerodynamics cue's), Prandtl-Schlichting
-  above, the shear along the surface velocity resolved on the stream.
+  Re_x (default 5e5, one constant in `core/include/aerotelic/transition.hpp`
+  shared with the Section Aerodynamics cue; editable on the Set-up tab),
+  Prandtl-Schlichting above, the shear along the surface velocity resolved
+  on the stream.
   The Set-up tab asks for the Reynolds number PER UNIT LENGTH (V/nu in
   the project's length unit; default 20 m/s at sea level) so that no
   component's length is presumed. The laminar share of each component's
@@ -3823,8 +3825,15 @@ cusp keeps a finite speed.
 
 **Viscous cues, Mach 0, Reynolds number the user's.** On each surface from
 the stagnation point: the *transition cue* is the earlier of the station
-where `Re_x = Re (V/U)(s/c)` reaches 3.5e6 and the first adverse pressure
-gradient (the suction peak); the *skin-friction drag* treats each surface
+where `Re_x = Re (V/U)(s/c)` reaches the dialog's "Inviscid: transition Re_x" field
+and the first adverse pressure gradient (the suction peak). The field
+defaults to 5e5 (`kDefaultTransitionReX` in
+`core/include/aerotelic/transition.hpp`, shared with the Panel Method's
+skin friction): the flat-plate engineering value of White, Anderson and
+Schlichting's 3.5e5-1e6 range; natural transition in a very quiet stream
+reaches 2.8e6 (Schubauer and Skramstad, NACA Rep. 909; e^N with N = 9) and
+about 3.5e6 in flight, so raise the field for those conditions. The
+*skin-friction drag* treats each surface
 as a flat plate unwrapped from the stagnation point, at the local edge
 speed and projected on the wind, computed twice over the whole surface --
 laminar (Blasius, `Cf = 0.664 Re_s^-1/2`) and turbulent

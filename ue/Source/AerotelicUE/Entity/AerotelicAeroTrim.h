@@ -115,7 +115,7 @@ namespace AerotelicAeroTrim
 		bool bImagedSolve = false;               // the solve had the plane: every share is imaged
 		double ReferenceAreaSolved = 1.0;        // the solve's reference area
 		double ReynoldsPerLength = 0.0;          // the skin-friction estimate's Re per project length unit (0: none)
-		double TransitionReX = 3.5e6;
+		double TransitionReX = aerotelic::kDefaultTransitionReX;
 		// The estimate per panel, per solved body (Derive, with a Reynolds
 		// number): the local cf (NaN where none) and 1 laminar / 0 turbulent
 		// / -1 none, for the surface picture. Empty without a Reynolds number.
@@ -143,7 +143,7 @@ namespace AerotelicAeroTrim
 		// number per unit length, V / nu, per PROJECT length unit, so no
 		// component's own length is presumed; 0 leaves the estimate at zero.
 		double ReynoldsPerLength = 0.0;
-		double TransitionReX = 3.5e6;
+		double TransitionReX = aerotelic::kDefaultTransitionReX;   // transition.hpp: the Section Aerodynamics cue's default too
 		TArray<AAerotelicEntityActor*> LiveEntities() const;
 	};
 

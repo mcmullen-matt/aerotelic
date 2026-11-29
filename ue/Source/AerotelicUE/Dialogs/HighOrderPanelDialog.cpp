@@ -296,8 +296,9 @@ namespace
 		bool bSymmetryTouched = false;
 		double WakeChords = 20.0;
 		// The skin-friction estimate's Reynolds number PER UNIT LENGTH (V / nu,
-		// per project length unit) and the transition Re_x (2026-11-28).
-		double ReynoldsPerLength = 0.0, TransitionReX = 3.5e6;
+		// per project length unit) and the transition Re_x (2026-11-28; the
+		// default is transition.hpp's, shared with Section Aerodynamics).
+		double ReynoldsPerLength = 0.0, TransitionReX = aerotelic::kDefaultTransitionReX;
 		double ReferenceArea = 1.0, ReferenceLength = 1.0;
 		TSharedPtr<SEditableTextBox> AlphaBox, BetaBox, PathBox;
 		TSharedPtr<STextBlock> LblWarn, LblMesh, LblSummary, LblInput;

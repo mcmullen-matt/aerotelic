@@ -18,6 +18,7 @@
 
 #include "aerotelic/mat.hpp"
 #include "aerotelic/nurbs.hpp"
+#include "aerotelic/transition.hpp"
 
 namespace aerotelic {
 
@@ -32,7 +33,7 @@ struct SectionAeroRequest {
 	int n_points = 512;             // method resolution (power of two for the conformal map)
 	int panel_nodes = 200;          // airfoil nodes of the panel methods (cosine resampling of the contour)
 	double te_blend_start = 0.7;    // x/c from which the trailing-edge gap is blended out
-	double transition_re_x = 3.5e6; // Re_x at which a laminar run is taken to transition (inviscid methods' cue)
+	double transition_re_x = kDefaultTransitionReX; // Re_x at which a laminar run is taken to transition (inviscid methods' cue); the Panel Method's default too
 	// Boundary-layer method (mfoil):
 	double ncrit = 9.0;             // e^N critical amplification factor
 	double xft_upper = 1.0;         // forced transition x/c per surface (1 = natural only)
