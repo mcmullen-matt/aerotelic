@@ -33,7 +33,12 @@ struct FAerotelicSceneRow
 // body and mirror rows beneath with their own checkbox. Click to select
 // (a body row selects its entity), double-click to edit, right-click for
 // the row's menu: an entity's Hide/Show, Edit, Rename, Transform, Color,
-// Mirrored and Delete; a body's Hide/Show and Color.
+// Mirrored and Delete; a body's Hide/Show and Color. Right-click on the
+// "Scene" header for the whole tree: Expand All / Collapse All (every
+// entity and body row open, or only the entity list), Show All (every
+// entity, body, mirror and layer visible) / Hide All (the entities hidden,
+// their body and layer flags left as they are so a later Show on one
+// entity restores the pattern inside it).
 class SAerotelicSceneTree : public SCompoundWidget
 {
 public:
@@ -59,6 +64,11 @@ private:
 	TSharedPtr<SWidget> MakeEntityMenu(FItem Item);
 	TSharedPtr<SWidget> MakeBodyMenu(FItem Item);
 	TSharedPtr<SWidget> MakeLayerMenu(FItem Item);
+	// The "Scene" header's right-click menu and its four actions.
+	FReply OnHeaderMouseButtonUp(const FGeometry& Geometry, const FPointerEvent& Event);
+	TSharedRef<SWidget> MakeHeaderMenu();
+	void SetAllExpanded(bool bExpanded);
+	void SetAllVisible(bool bVisible);
 	// Generates (or regenerates) one body's structure through the document,
 	// reporting on the status bar or in a message box.
 	void GenerateStructure(AAerotelicEntityActor* Entity, const FString& Role);
@@ -76,6 +86,7 @@ private:
 
 	TArray<FItem> Items;
 	TSharedPtr<STreeView<FItem>> Tree;
+	TSharedPtr<SWidget> Header;
 	bool bSyncingSelection = false;
 	FOnAerotelicStatus OnStatusDelegate;
 	FDelegateHandle ListChangedHandle;

@@ -104,7 +104,12 @@ The layout follows the Python/Qt version's main window (`aerotelic/ui/main_windo
   Click to select (a body row selects its entity), double-click to edit,
   right-click an entity for Hide/Show, Edit, Rename, Transform, Color,
   Default Color, Mirrored (toggle), Delete; a body for Hide/Show, Color,
-  Entity's Color.
+  Entity's Color. Right-click the **Scene** header for the whole tree:
+  Expand All / Collapse All (every entity and body row open, or only the
+  entity list) and Show All / Hide All. Show All makes every entity, body,
+  mirrored body and layer visible; Hide All hides the entities only and
+  keeps the body and layer flags, so a later Show on one entity brings back
+  the pattern that was visible inside it.
 * **Copy and Paste** (Edit menu, Ctrl+C / Ctrl+V, and Copy on the tree
   row's own menu): duplicates the selected *parameterisation* as a second,
   wholly **independent** entity -- not a link. The copy is made the way a

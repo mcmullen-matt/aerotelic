@@ -13,6 +13,7 @@
 #include "Widgets/Colors/SColorBlock.h"
 #include "Widgets/Colors/SColorPicker.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
+#include "Framework/Application/SlateApplication.h"
 #include "Styling/CoreStyle.h"
 #include "Misc/MessageDialog.h"
 
@@ -78,9 +79,19 @@ void SAerotelicSceneTree::Construct(const FArguments& InArgs)
 		SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(6, 4)
 		[
-			SNew(STextBlock)
-			.Text(LOCTEXT("Header", "Scene"))
-			.Font(FCoreStyle::GetDefaultFontStyle("Bold", 10))
+			// The header takes a right-click for the whole-tree menu
+			// (Expand / Collapse All, Show / Hide All); a plain text block
+			// has no mouse events, so it sits in a borderless SBorder.
+			SAssignNew(Header, SBorder)
+			.BorderImage(FCoreStyle::Get().GetBrush("NoBorder"))
+			.Padding(0)
+			.OnMouseButtonUp(this, &SAerotelicSceneTree::OnHeaderMouseButtonUp)
+			.ToolTipText(LOCTEXT("HeaderTip", "Right-click for the whole tree: Expand All, Collapse All, Show All, Hide All"))
+			[
+				SNew(STextBlock)
+				.Text(LOCTEXT("Header", "Scene"))
+				.Font(FCoreStyle::GetDefaultFontStyle("Bold", 10))
+			]
 		]
 		+ SVerticalBox::Slot().FillHeight(1.0f).Padding(2)
 		[
@@ -486,6 +497,82 @@ TSharedPtr<SWidget> SAerotelicSceneTree::OnContextMenuOpening()
 	case FAerotelicSceneRow::EKind::MirrorLayer: return MakeLayerMenu(Selected[0]);
 	default: return MakeBodyMenu(Selected[0]);
 	}
+}
+
+FReply SAerotelicSceneTree::OnHeaderMouseButtonUp(const FGeometry&, const FPointerEvent& Event)
+{
+	if (Event.GetEffectingButton() != EKeys::RightMouseButton || !Header.IsValid())
+	{
+		return FReply::Unhandled();
+	}
+	FSlateApplication::Get().PushMenu(Header.ToSharedRef(), FWidgetPath(), MakeHeaderMenu(), Event.GetScreenSpacePosition(),
+		FPopupTransitionEffect(FPopupTransitionEffect::ContextMenu));
+	return FReply::Handled();
+}
+
+TSharedRef<SWidget> SAerotelicSceneTree::MakeHeaderMenu()
+{
+	FMenuBuilder Menu(true, nullptr, nullptr, false, &FCoreStyle::Get(), /*bSearchable*/ false);
+	Menu.AddMenuEntry(LOCTEXT("ExpandAll", "Expand All"),
+		LOCTEXT("ExpandAllTip", "Open every entity row and every body row that has layers, so the whole hierarchy is in view"),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &SAerotelicSceneTree::SetAllExpanded, true)));
+	Menu.AddMenuEntry(LOCTEXT("CollapseAll", "Collapse All"),
+		LOCTEXT("CollapseAllTip", "Close every row, leaving only the entity list"),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &SAerotelicSceneTree::SetAllExpanded, false)));
+	Menu.AddMenuSeparator();
+	Menu.AddMenuEntry(LOCTEXT("ShowAll", "Show All"),
+		LOCTEXT("ShowAllTip", "Show every entity, body, mirrored body and layer in the 3D view"),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &SAerotelicSceneTree::SetAllVisible, true)));
+	Menu.AddMenuEntry(LOCTEXT("HideAll", "Hide All"),
+		LOCTEXT("HideAllTip", "Hide every entity. Body and layer settings are kept, so Show on one entity later brings back what was visible inside it"),
+		FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &SAerotelicSceneTree::SetAllVisible, false)));
+	return Menu.MakeWidget();
+}
+
+void SAerotelicSceneTree::SetAllExpanded(bool bExpanded)
+{
+	if (!Tree.IsValid()) return;
+	// The live expansion state is what RefreshItems snapshots (WasExpanded,
+	// BodyWasExpanded), so this holds through later edits of the model.
+	for (const FItem& Row : Items)
+	{
+		for (const FItem& Body : Row->Children)
+		{
+			if (Body->Children.Num() > 0 || !bExpanded) Tree->SetItemExpansion(Body, bExpanded);
+		}
+		Tree->SetItemExpansion(Row, bExpanded);
+	}
+	Tree->RequestTreeRefresh();
+	Status(bExpanded ? LOCTEXT("ExpandedAll", "Scene tree expanded.") : LOCTEXT("CollapsedAll", "Scene tree collapsed to the entity list."));
+}
+
+void SAerotelicSceneTree::SetAllVisible(bool bVisible)
+{
+	int32 Count = 0;
+	for (const FItem& Row : Items)
+	{
+		AAerotelicEntityActor* E = Row->Entity.Get();
+		if (!E) continue;
+		++Count;
+		E->SetEntityVisible(bVisible);
+		if (!bVisible) continue; // Hide All: the entity flag only (see the header comment)
+		const int32 NumBodies = E->GetBodies().Num();
+		for (int32 i = 0; i < NumBodies; ++i)
+		{
+			E->SetBodyVisible(i, true);
+			E->SetMirrorBodyVisible(i, true);
+		}
+		const int32 NumLayers = E->GetLayers().Num();
+		for (int32 l = 0; l < NumLayers; ++l)
+		{
+			E->SetLayerVisible(l, true);
+			E->SetMirrorLayerVisible(l, true);
+		}
+	}
+	// The rows' checkboxes poll the flags; nothing to rebuild.
+	Status(bVisible
+		? FText::Format(LOCTEXT("ShownAll", "All {0} entities shown, with every body and layer."), Count)
+		: FText::Format(LOCTEXT("HiddenAll", "All {0} entities hidden."), Count));
 }
 
 TSharedPtr<SWidget> SAerotelicSceneTree::MakeEntityMenu(FItem Item)
