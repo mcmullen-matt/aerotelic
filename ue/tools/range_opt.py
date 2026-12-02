@@ -134,6 +134,11 @@ class Evaluator:
         self.cache = self._load(self.cache_path, {"evaluations": []})
         self.state = self._load(self.state_path, {"thicknesses": None, "trim_start": None, "reference": None})
         self.n_eval = len(self.cache["evaluations"])
+        # The cached measures re-scored with the current penalty weights, so a
+        # resumed run is consistent with itself.
+        for e in self.cache["evaluations"]:
+            if e.get("measure") is not None:
+                e["J"] = self.objective(e["measure"])
         self.extra = None
         if args.extra_design:
             with open(args.extra_design, "r", encoding="utf-8-sig") as f:
@@ -277,7 +282,12 @@ class Evaluator:
                 m["notes"].append("%s: no trim (%s)" % (cc["name"], cc["note"]))
             else:
                 if not cc["converged"]:
-                    pen = 2.0 * abs(cc["lift_error"] or 0.0) + 2.0 * max(0.0, abs(cc["cm"] or 0.0) - 0.05)
+                    # A load case short of its trim is a slightly wrong load
+                    # (the inertia relief absorbs the residual moment), not a
+                    # design failure: a small penalty, a tiebreaker. Case 1
+                    # of my_drone wanders between |C_m| 0.03 and 0.10 at the
+                    # same design, so a heavy weight here would be noise.
+                    pen = 1.0 * abs(cc["lift_error"] or 0.0) + 0.5 * max(0.0, abs(cc["cm"] or 0.0) - 0.05)
                     m["penalty"] += pen
                     m["notes"].append("%s: trim not converged (lift %+.1f%%, Cm %.3f)" % (cc["name"], 100 * (cc["lift_error"] or 0), cc["cm"] or 0))
                 if not cc["fea_ok"] and not self.args.no_sizing:
@@ -297,7 +307,7 @@ class Evaluator:
             m["l_over_d"] = float("nan")
         else:
             if not m["cruise"]["converged"]:
-                m["penalty"] += 2.0 * abs(m["cruise"]["lift_error"] or 0.0) + 2.0 * max(0.0, abs(m["cruise"]["cm"] or 0.0) - 0.05)
+                m["penalty"] += 1.0 * abs(m["cruise"]["lift_error"] or 0.0) + 0.5 * max(0.0, abs(m["cruise"]["cm"] or 0.0) - 0.05)
                 m["notes"].append("cruise: trim not converged (lift %+.1f%%)" % (100 * (m["cruise"]["lift_error"] or 0)))
             sl = cr.get("span_loading") or {}
             span = float(air.get("wing_span") or (sl.get("y_max", 0) - sl.get("y_min", 0)))
