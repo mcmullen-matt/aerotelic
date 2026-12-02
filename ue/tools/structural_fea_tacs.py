@@ -77,8 +77,10 @@ RESULT. The same keys as structural_fea.py's result (see its run_job
 docstring) plus "backend": "tacs", "tacs_version", "tacs_dofs" (the
 multiplier nodes of the rigid elements included) and "sensitivities":
 {"design_variables": [{"component", "region", "kind", "thickness"}],
-"functions": [{"name", "component", "value", "gradient": [d/d t_i]}]}.
-"linear_solver" is "gmres" (TACS's one Krylov method, with its
+"functions": [{"name", "component", "value", "gradient": [d/d t_i]}]}, and
+with modes asked for "frequency_sensitivities": [{"mode", "frequency",
+"eigenvalue", "gradient": [d f / d t_i in Hz per metre]}] over the same
+variables (2026-12-01). "linear_solver" is "gmres" (TACS's one Krylov method, with its
 near-complete ILU: the default fill makes it a direct solve in all but
 name); "eigensolver" "tacs_lanczos".
 """
@@ -1167,6 +1169,41 @@ def run_job(job_dir):
             order = np.argsort(eigs)
             picked = [i for i in order if keep_mode[i]][:n_modes]
             frequencies = np.sqrt(np.maximum(eigs[picked], 0.0)) / (2.0 * np.pi)
+            # The eigenvalue sensitivities (2026-12-01, for a frequency
+            # constraint in a sizing loop): d lambda / d t over the same
+            # thickness design variables as the static adjoint (the free
+            # model's element callback numbers them identically), with
+            # d f / d t = (d lambda / d t) / (8 pi^2 f). TACS: phi^T (dK/dt -
+            # lambda dM/dt) phi for a mass-normalised phi.
+            frequency_sensitivities = []
+            try:
+                funcs_m = {}
+                modal.evalFunctions(funcs_m)
+                keys_by_index = {}
+                for key in funcs_m:
+                    tail = key.rsplit(".", 1)[-1]
+                    if tail.isdigit():
+                        keys_by_index[int(tail)] = key.split("_", 1)[1] if key.startswith(modal.name + "_") else key
+                for k, i in enumerate(picked):
+                    fname = keys_by_index.get(int(i))
+                    if fname is None:
+                        continue
+                    sens_m = {}
+                    modal.evalFunctionsSens(sens_m, evalFuncs=[fname], includeDVSens=True, includeXptSens=False)
+                    var_m = modal.getVarName() if hasattr(modal, "getVarName") else "struct"
+                    grad = None
+                    for key, value in sens_m.items():
+                        if key.endswith(fname):
+                            grad = value.get(var_m)
+                    f_hz = float(frequencies[k])
+                    if grad is None or not f_hz > 0.0:
+                        continue
+                    g = np.asarray(grad, dtype=np.float64).reshape(-1)
+                    frequency_sensitivities.append({"mode": int(k), "frequency": f_hz, "eigenvalue": float(eigs[i]),
+                                                    "gradient": [float(v) for v in g / (8.0 * np.pi ** 2 * f_hz)]})
+            except Exception as exc:  # noqa: BLE001 -- a bonus on a good eigensolve
+                log("  note: the eigenvalue sensitivities could not be evaluated: %s: %s" % (type(exc).__name__, exc))
+            result["frequency_sensitivities"] = frequency_sensitivities
             mode_shapes = []
             for i in picked:
                 shape = np.zeros((n_nodes, 3))

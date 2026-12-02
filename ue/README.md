@@ -4569,3 +4569,81 @@ name; the boolean cannot rise above its operand; the wing moves to the
 top and no further; every move fires the delegate; a second wing at 40%
 span and half chord, listed first, does not take the reference length
 from the larger one in either order; the reopened file keeps the order.
+
+## Range optimisation: planform and structure for an electric aircraft (2026-12-01)
+
+Matt: "perform an aerostructural optimization that attempts to maximize
+the range of this electric vehicle ... this optimization will use the
+simplex model already developed to modify the structures and outer mold
+line of the BoolOp 1 solid body. The aero analysis comes from the panel
+method, the structural analysis can come from TACS or Kratos ... The
+load constraints are identified in the Vn diagram." Battery mass, the
+propulsive efficiency and the fuselage's internal volume fixed.
+
+**The objective.** For a battery-electric aircraft the Breguet range is
+R = eta E_batt (L/D) / (m g); with eta and E_batt fixed it is (L/D) / m.
+The driver minimises J = (m / (L/D)) / (m0 / (L/D)0), the inverse range
+relative to the baseline, plus penalties (a case that will not trim, a
+failure index above 1, a first elastic mode below 6 Hz, a variable past
+its bound). m is the sized airframe plus the project's point masses; L/D
+is the cruise lift over the induced drag of the configuration's span
+loading in the Trefftz plane (Glauert's series fitted to the binned l/q
+along y: C_Di = pi AR sum n A_n^2 -- the panel method's own pressure
+drag carries the seam and junction artefacts and was not used) plus the
+flat-plate skin friction at the cruise speed, the aircraft trimmed at 1 g
+about its mass centre.
+
+**Three programs.**
+
+- `AerotelicRangeEval`, a commandlet (`-run=AerotelicRangeEval
+  -RangeProject=<yaml> -Design=<json> -Out=<dir>`): one evaluation of a
+  design. It applies the design (the wing's semi-span scale, chord scales
+  at root and tip anchored on the quarter-chord line, twist pole
+  increments; the tailplane's chord scale; skin thicknesses per body, a
+  body without a material given another's with `{"thickness", "like"}`;
+  the wings' rib and spar thicknesses; the fuselage's frame and longeron
+  thicknesses), rebuilds the structure layers and the boolean, weighs the
+  result with the point masses, RECOMPUTES THE V-n CASES for that weight
+  -- Matt's rule: Case 1 at V_A and n_max (the positive stall line), Case
+  2 at 1.5 V_A and n_max, Case 3 at 1.5 V_A and n_min, Case 4 at the
+  negative stall line and n_min -- writes them into the document's load
+  cases, trims each with the application's TrimDriver (synchronously, as
+  the Boolean probe does) to |C_m| < 0.05 about the mass centre (Matt's
+  tolerance; the lift tolerance stays 0.5%), builds each case's FEA model
+  through the shared `FeaCaseState` engine (skins and layers, mass items
+  on RBE3, hinge ties and pushrods, mapped pressures, free flight) and
+  runs it on TACS, keeping the job directory (`FRequest::JobDir`, new),
+  the first case with the natural frequencies; trims the cruise (n = 1 at
+  the design's speed) and writes the span loading; saves `design.yaml`
+  and `result.json`.
+- `tools/tacs_range_sizing.py` (WSL, the TACS environment): minimum-mass
+  thickness sizing over SEVERAL job directories at once, the variables
+  GROUPS of components (a groups file: label patterns and kind), every
+  component's discrete KS <= 1 in every case, and f_1 >= f_min from the
+  modal problem -- `structural_fea_tacs.py` now writes
+  `frequency_sensitivities` (TACS's eigenvalue derivatives, d f / d t =
+  d lambda / d t / (8 pi^2 f)) beside the static adjoint. SLSQP in
+  millimetres, best-feasible reporting, as `tacs_thickness_opt.py`.
+- `tools/range_opt.py` (the WingDesigner environment): the driver. Nelder
+  & Mead's simplex exactly as `span_load_optimizer.cpp` runs it, over
+  seven variables (span scale, root and tip chord scales, mid and tip
+  twist increments, tailplane chord scale, cruise speed), each evaluation
+  = the commandlet + the sizing (+ a second pass when the sized weight
+  moves the trims' weight by more than 2%); cached in
+  `evaluations.json`, resumable, `history.csv`, `best/`, `report.md`.
+
+**What the first runs taught.** my_drone's booms and motor cowlings
+carry no material in the file, so the fused Body 1 was left out of the
+FEA and the weight (the inherited-skin rule); the optimisation gives them
+the wing's 2024-T3 at 1 mm and sizes them. The V-n diagram's CL_max 1.2
+is referred to the chosen wings' planform including the fin (S_ref 1.34
+m^2), so Case 1 trims at alpha 22.5 deg with 44 deg of elevator --
+potential flow has no stall, and the case sits at the edge of the
+method; V_S is 19.9 m/s, so the cruise speed lives in 22-50 m/s. At the
+baseline planform the sizing takes the structure from 17.1 to 11.2 kg
+(skins to their 0.4 mm floor, ribs and fuselage internals to 0.3 mm,
+wing spars 1.3 mm, the fin skin UP to its 3 mm bound to relieve the
+fuselage skin at the T-tail junction, the active constraint) and the
+first mode from 14.2 to 8.8 Hz. Cruise at 32 m/s: C_L 0.48, Trefftz
+C_Di 0.0126 (e 0.86), C_Df 0.0089, L/D 22.3 (the panel's own pressure
+drag would say 9.9). The run's figures are in the driver's `report.md`.

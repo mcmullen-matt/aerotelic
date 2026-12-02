@@ -302,6 +302,12 @@ namespace AerotelicStructuralFea
 
 		// Where to write the solution (displacement, von Mises).
 		FString VtkPath;
+		// The job directory to write (nodes.bin, faces.bin, job.json, ...)
+		// and KEEP, when set: an optimisation loop (AerotelicRangeEval,
+		// 2026-12-01) re-runs the script on it with other thicknesses. Empty:
+		// a fresh directory under the user's temp, deleted after the run
+		// unless AEROTELIC_FEA_KEEP is set.
+		FString JobDir;
 	};
 
 	// One line of the script's per_material list: the skin or the ribs of

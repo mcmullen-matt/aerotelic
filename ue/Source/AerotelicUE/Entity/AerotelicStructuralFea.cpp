@@ -222,11 +222,14 @@ namespace AerotelicStructuralFea
 			Interpreter.Python = AerotelicMeshLib::FindPython();
 		}
 
-		const FString Dir = FPaths::Combine(FPlatformProcess::UserTempDir(), TEXT("aerotelic_fea_") + FGuid::NewGuid().ToString(EGuidFormats::Short));
+		const FString Dir = Request.JobDir.IsEmpty()
+			? FPaths::Combine(FPlatformProcess::UserTempDir(), TEXT("aerotelic_fea_") + FGuid::NewGuid().ToString(EGuidFormats::Short))
+			: FPaths::ConvertRelativePathToFull(Request.JobDir);
 		IFileManager::Get().MakeDirectory(*Dir, true);
 		// AEROTELIC_FEA_KEEP=1 keeps the job directory (nodes.bin, faces.bin,
-		// ribs.bin, job.json, the Kratos files) for running the script by hand.
-		const bool bKeep = !FPlatformMisc::GetEnvironmentVariable(TEXT("AEROTELIC_FEA_KEEP")).IsEmpty();
+		// ribs.bin, job.json, the Kratos files) for running the script by hand;
+		// a directory the request named is always kept.
+		const bool bKeep = !Request.JobDir.IsEmpty() || !FPlatformMisc::GetEnvironmentVariable(TEXT("AEROTELIC_FEA_KEEP")).IsEmpty();
 		if (bKeep) UE_LOG(LogTemp, Display, TEXT("AerotelicStructuralFea: keeping the job directory %s"), *Dir);
 		auto Cleanup = [&Dir, bKeep]() { if (!bKeep) IFileManager::Get().DeleteDirectory(*Dir, false, true); };
 
