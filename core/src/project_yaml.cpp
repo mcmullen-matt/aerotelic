@@ -931,21 +931,17 @@ YAML::Node EncodeLoadCases(const LoadCasesSpec& spec) {
 		YAML::Node n;
 		n["cl_max"] = vn.cl_max;
 		n["cl_min"] = vn.cl_min;
-		n["v_ne"] = vn.v_ne;
 		n["n_max"] = vn.n_max;
 		n["n_min"] = vn.n_min;
+		// V_D and V_ne: each hardcoded (m/s) or parametric (x V_A) (2026-12-02).
+		auto SpeedDef = [](const VnSpeedDef& d) { YAML::Node s; s["mode"] = std::string(d.parametric ? "parametric" : "hardcode"); s["value"] = d.value; s.SetStyle(YAML::EmitterStyle::Flow); return s; };
+		n["v_d"] = SpeedDef(vn.v_d);
+		n["v_ne"] = SpeedDef(vn.v_ne);
+		n["v_c_k"] = vn.v_c_k;
+		n["v_c_k_min"] = vn.v_c_k_min;
+		n["v_c_k_max"] = vn.v_c_k_max;
 		if (vn.weight_auto) n["weight"] = std::string("auto"); else n["weight"] = vn.weight;
 		if (vn.area_auto) n["area"] = std::string("auto"); else n["area"] = vn.area;
-		// The parametric envelope (2026-12-02): written only when on, so old
-		// files are untouched and a file without the keys reads as off.
-		if (vn.speeds_from_va) {
-			n["speeds_from_va"] = true;
-			n["v_d_ratio"] = vn.v_d_ratio;
-			n["v_ne_ratio"] = vn.v_ne_ratio;
-			n["v_c_k"] = vn.v_c_k;
-			n["v_c_k_min"] = vn.v_c_k_min;
-			n["v_c_k_max"] = vn.v_c_k_max;
-		}
 		n.SetStyle(YAML::EmitterStyle::Flow);
 		root["vn_diagram"] = n;
 	}
@@ -1028,11 +1024,19 @@ LoadCasesSpec DecodeLoadCases(const YAML::Node& node) {
 		VnDiagramSpec& d = spec.vn;
 		if (vn["cl_max"]) d.cl_max = vn["cl_max"].as<double>();
 		if (vn["cl_min"]) d.cl_min = vn["cl_min"].as<double>();
-		if (vn["v_ne"]) d.v_ne = vn["v_ne"].as<double>();
 		if (vn["n_max"]) d.n_max = vn["n_max"].as<double>();
 		if (vn["n_min"]) d.n_min = vn["n_min"].as<double>();
-		// `density` is no longer part of the V-n diagram (it is in equivalent
-		// airspeed at sea level); an old file's key is ignored.
+		// V_D and V_ne (2026-12-02): either `{mode: hardcode|parametric, value}`,
+		// or a bare scalar (an old file's hardcoded V_ne in m/s).
+		auto ReadSpeed = [](const YAML::Node& s, VnSpeedDef& out) {
+			if (!s) return;
+			if (s.IsMap()) { if (s["mode"]) out.parametric = s["mode"].as<std::string>() == "parametric"; if (s["value"]) out.value = s["value"].as<double>(); }
+			else { out.parametric = false; out.value = s.as<double>(); }   // old scalar v_ne: hardcoded
+		};
+		ReadSpeed(vn["v_d"], d.v_d);
+		ReadSpeed(vn["v_ne"], d.v_ne);
+		// `density` and the old parametric keys (speeds_from_va, v_d_ratio,
+		// v_ne_ratio) are no longer part of the V-n diagram; ignored on load.
 		if (const YAML::Node w = vn["weight"]) {
 			if (w.IsScalar() && w.as<std::string>() == "auto") d.weight_auto = true;
 			else { d.weight_auto = false; d.weight = w.as<double>(); }
@@ -1041,9 +1045,6 @@ LoadCasesSpec DecodeLoadCases(const YAML::Node& node) {
 			if (a.IsScalar() && a.as<std::string>() == "auto") d.area_auto = true;
 			else { d.area_auto = false; d.area = a.as<double>(); }
 		}
-		if (vn["speeds_from_va"]) d.speeds_from_va = vn["speeds_from_va"].as<bool>();
-		if (vn["v_d_ratio"]) d.v_d_ratio = vn["v_d_ratio"].as<double>();
-		if (vn["v_ne_ratio"]) d.v_ne_ratio = vn["v_ne_ratio"].as<double>();
 		if (vn["v_c_k"]) d.v_c_k = vn["v_c_k"].as<double>();
 		if (vn["v_c_k_min"]) d.v_c_k_min = vn["v_c_k_min"].as<double>();
 		if (vn["v_c_k_max"]) d.v_c_k_max = vn["v_c_k_max"].as<double>();

@@ -724,15 +724,17 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 	// ---- 3. the parametric V-n envelope (2026-12-02: follows the weight) ----
 	aerotelic::LoadCasesSpec LC = Doc->GetLoadCases();
 	aerotelic::VnDiagramSpec& Vn = LC.vn;
-	Vn.speeds_from_va = true;   // the optimisation always drives the parametric envelope
+	// The optimisation drives V_D and V_ne parametrically (multiples of V_A).
+	Vn.v_d = { true, 1.5 };
+	Vn.v_ne = { true, 1.35 };
 	if (const TSharedPtr<FJsonObject> VnJson = ObjectOr(Design, TEXT("vn")))
 	{
 		Vn.cl_max = NumberOr(VnJson, TEXT("cl_max"), Vn.cl_max);
 		Vn.cl_min = NumberOr(VnJson, TEXT("cl_min"), Vn.cl_min);
 		Vn.n_max = NumberOr(VnJson, TEXT("n_max"), Vn.n_max);
 		Vn.n_min = NumberOr(VnJson, TEXT("n_min"), Vn.n_min);
-		Vn.v_d_ratio = NumberOr(VnJson, TEXT("v_d_ratio"), Vn.v_d_ratio);
-		Vn.v_ne_ratio = NumberOr(VnJson, TEXT("v_ne_ratio"), Vn.v_ne_ratio);
+		Vn.v_d.value = NumberOr(VnJson, TEXT("v_d_ratio"), Vn.v_d.value);
+		Vn.v_ne.value = NumberOr(VnJson, TEXT("v_ne_ratio"), Vn.v_ne.value);
 		Vn.v_c_k_min = NumberOr(VnJson, TEXT("k_min"), Vn.v_c_k_min);
 		Vn.v_c_k_max = NumberOr(VnJson, TEXT("k_max"), Vn.v_c_k_max);
 	}

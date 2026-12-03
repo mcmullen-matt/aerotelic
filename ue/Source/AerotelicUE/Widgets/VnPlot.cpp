@@ -68,9 +68,16 @@ double SAerotelicVnPlot::ManoeuvreSpeed() const { return aerotelic::VnDiagramSpe
 double SAerotelicVnPlot::NegativeStallSpeed() const { return aerotelic::VnDiagramSpec::StallSpeed(Spec.cl_min, -1.0, aerotelic::kSeaLevelDensity, Weight, Area); }
 double SAerotelicVnPlot::NegativeCornerSpeed() const { return aerotelic::VnDiagramSpec::StallSpeed(Spec.cl_min, Spec.n_min, aerotelic::kSeaLevelDensity, Weight, Area); }
 
+double SAerotelicVnPlot::EffectiveVne() const
+{
+	const double VNe = Speeds().v_ne;
+	if (VNe > 0.0) return VNe;
+	return Spec.v_ne.parametric ? 60.0 : Spec.v_ne.value;   // no weight yet: a sane axis
+}
+
 bool SAerotelicVnPlot::Inside(double V, double N) const
 {
-	if (V < 0.0 || V > Spec.v_ne) return false;
+	if (V < 0.0 || V > EffectiveVne()) return false;
 	if (N > Spec.n_max || N < Spec.n_min) return false;
 	if (Weight > 0.0 && Area > 0.0)
 	{
@@ -97,7 +104,7 @@ SAerotelicVnPlot::FFrame SAerotelicVnPlot::Frame(const FVector2D& LocalSize) con
 {
 	FFrame F;
 	F.VMin = 0.0;
-	F.VMax = FMath::Max(Spec.v_ne * 1.12, 1.0);
+	F.VMax = FMath::Max(EffectiveVne() * 1.12, 1.0);
 	for (const FAerotelicVnPoint& P : Points) F.VMax = FMath::Max(F.VMax, P.Speed * 1.08);
 	F.NMax = FMath::Max(Spec.n_max, 1.0) + 0.6;
 	F.NMin = FMath::Min(Spec.n_min, -1.0) - 0.6;
@@ -163,16 +170,19 @@ int32 SAerotelicVnPlot::OnPaint(const FPaintArgs& Args, const FGeometry& Geometr
 	Text(TEXT("V, m/s"), FVector2D(F.Origin.X + F.Size.X - 40, F.Origin.Y + F.Size.Y + 18), kText, Font, LayerId + 6);
 	Text(TEXT("n"), FVector2D(6, F.Origin.Y), kText, Bold, LayerId + 6);
 
-	// The envelope.
+	// The envelope. V_ne, V_D and the cruise speed V_C follow the envelope
+	// (resolved from the weight and area; V_D and V_ne by their VnSpeedDef).
+	const aerotelic::VnSpeeds Sp = Speeds();
 	const bool bStall = Weight > 0.0 && Area > 0.0;
-	const double VA = bStall ? FMath::Min(ManoeuvreSpeed(), Spec.v_ne) : 0.0;
-	const double VNegCorner = bStall ? FMath::Min(NegativeCornerSpeed(), Spec.v_ne) : 0.0;
+	const double VNe = EffectiveVne();
+	const double VA = bStall ? FMath::Min(ManoeuvreSpeed(), VNe) : 0.0;
+	const double VNegCorner = bStall ? FMath::Min(NegativeCornerSpeed(), VNe) : 0.0;
 	TArray<FVector2D> Envelope;
 	// The positive stall boundary from the origin to V_A (or to V_ne where it never reaches n_max).
 	constexpr int32 Samples = 48;
 	if (bStall)
 	{
-		const double VEnd = VA > 0.0 ? VA : Spec.v_ne;
+		const double VEnd = VA > 0.0 ? VA : VNe;
 		for (int32 i = 0; i <= Samples; ++i)
 		{
 			const double V = VEnd * i / Samples;
@@ -184,11 +194,11 @@ int32 SAerotelicVnPlot::OnPaint(const FPaintArgs& Args, const FGeometry& Geometr
 		Envelope.Add(F.ToPixel(0.0, 0.0));
 		Envelope.Add(F.ToPixel(0.0, Spec.n_max));
 	}
-	Envelope.Add(F.ToPixel(Spec.v_ne, Spec.n_max));
-	Envelope.Add(F.ToPixel(Spec.v_ne, Spec.n_min));
+	Envelope.Add(F.ToPixel(VNe, Spec.n_max));
+	Envelope.Add(F.ToPixel(VNe, Spec.n_min));
 	if (bStall)
 	{
-		const double VEnd = VNegCorner > 0.0 ? VNegCorner : Spec.v_ne;
+		const double VEnd = VNegCorner > 0.0 ? VNegCorner : VNe;
 		for (int32 i = Samples; i >= 0; --i)
 		{
 			const double V = VEnd * i / Samples;
@@ -233,13 +243,32 @@ int32 SAerotelicVnPlot::OnPaint(const FPaintArgs& Args, const FGeometry& Geometr
 			Line({ F.ToPixel(VS, F.NMin), F.ToPixel(VS, 1.0) }, kStall * FLinearColor(1, 1, 1, 0.6f), 1.0f, LayerId + 3);
 			Text(FString::Printf(TEXT("V_S %.1f"), VS), F.ToPixel(VS, F.NMin) + FVector2D(3, -14), kStall, Font, LayerId + 6);
 		}
-		if (VA > 0.0 && VA < Spec.v_ne)
+		if (VA > 0.0 && VA < VNe)
 		{
 			Line({ F.ToPixel(VA, F.NMin), F.ToPixel(VA, Spec.n_max) }, kEnvelope * FLinearColor(1, 1, 1, 0.5f), 1.0f, LayerId + 3);
 			Text(FString::Printf(TEXT("V_A %.1f"), VA), F.ToPixel(VA, Spec.n_max) + FVector2D(3, -14), kEnvelope, Font, LayerId + 6);
 		}
+		// The cruise band (k_min..k_max x V_A) as a faint shaded strip, and the
+		// current cruise speed V_C within it; the dive speed V_D as a marker.
+		const double VCLo = Spec.v_c_k_min * Sp.v_a, VCHi = FMath::Min(Spec.v_c_k_max * Sp.v_a, F.VMax);
+		if (VCLo > 0.0 && VCHi > VCLo)
+		{
+			const FVector2D A0 = F.ToPixel(VCLo, F.NMin), B1 = F.ToPixel(VCHi, F.NMax);
+			FSlateDrawElement::MakeBox(Out, LayerId + 2, Geometry.ToPaintGeometry(FVector2f((float)(B1.X - A0.X), (float)(A0.Y - B1.Y)), FSlateLayoutTransform(FVector2f((float)A0.X, (float)B1.Y))),
+				White, ESlateDrawEffect::None, FLinearColor(0.3f, 0.7f, 1.0f, 0.06f));
+		}
+		if (Sp.v_c > 0.0 && Sp.v_c < F.VMax)
+		{
+			Line({ F.ToPixel(Sp.v_c, F.NMin), F.ToPixel(Sp.v_c, F.NMax) }, FLinearColor(0.4f, 0.8f, 1.0f, 0.7f), 1.0f, LayerId + 3);
+			Text(FString::Printf(TEXT("V_C %.1f"), Sp.v_c), F.ToPixel(Sp.v_c, F.NMin) + FVector2D(3, -26), FLinearColor(0.6f, 0.85f, 1.0f), Font, LayerId + 6);
+		}
+		if (Sp.v_d > 0.0 && Sp.v_d < F.VMax && FMath::Abs(Sp.v_d - VNe) > 0.1)
+		{
+			Line({ F.ToPixel(Sp.v_d, F.NMin), F.ToPixel(Sp.v_d, Spec.n_max) }, kEnvelope * FLinearColor(1, 1, 1, 0.35f), 1.0f, LayerId + 3);
+			Text(FString::Printf(TEXT("V_D %.1f"), Sp.v_d), F.ToPixel(Sp.v_d, Spec.n_max) + FVector2D(3, -14), kEnvelope * FLinearColor(1, 1, 1, 0.8f), Font, LayerId + 6);
+		}
 	}
-	Text(FString::Printf(TEXT("V_ne %.1f"), Spec.v_ne), F.ToPixel(Spec.v_ne, F.NMax) + FVector2D(3, 2), kEnvelope, Font, LayerId + 6);
+	Text(FString::Printf(TEXT("V_ne %.1f"), VNe), F.ToPixel(VNe, F.NMax) + FVector2D(3, 2), kEnvelope, Font, LayerId + 6);
 	Text(FString::Printf(TEXT("n_max %g"), Spec.n_max), F.ToPixel(F.VMin, Spec.n_max) + FVector2D(4, -13), kEnvelope, Font, LayerId + 6);
 	Text(FString::Printf(TEXT("n_min %g"), Spec.n_min), F.ToPixel(F.VMin, Spec.n_min) + FVector2D(4, 2), kEnvelope, Font, LayerId + 6);
 

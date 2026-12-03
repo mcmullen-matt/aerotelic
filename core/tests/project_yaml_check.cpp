@@ -909,7 +909,7 @@ void CheckMassItemsRoundTrip() {
 // be used; a file without the key loads with none.
 void CheckLoadCasesRoundTrip() {
 	LoadCasesSpec spec;
-	spec.vn.cl_max = 1.5; spec.vn.cl_min = -0.9; spec.vn.v_ne = 55.0; spec.vn.n_max = 3.8; spec.vn.n_min = -1.5;
+	spec.vn.cl_max = 1.5; spec.vn.cl_min = -0.9; spec.vn.v_ne = {false, 55.0}; spec.vn.n_max = 3.8; spec.vn.n_min = -1.5;
 	spec.vn.weight_auto = false; spec.vn.weight = 150.0;
 	AeroLoadCaseSpec a;
 	a.name = "Pull-up"; a.speed = 30.0; a.load_factor = 3.8;
@@ -949,7 +949,7 @@ void CheckLoadCasesRoundTrip() {
 	{
 		LoadCasesSpec p;
 		p.vn.cl_max = 1.2; p.vn.cl_min = -0.7; p.vn.n_max = 4.0; p.vn.n_min = -2.0;
-		p.vn.speeds_from_va = true; p.vn.v_d_ratio = 1.5; p.vn.v_ne_ratio = 1.35; p.vn.v_c_k = 1.0; p.vn.v_c_k_min = 0.9; p.vn.v_c_k_max = 1.3;
+		p.vn.v_d = {true, 1.5}; p.vn.v_ne = {true, 1.35}; p.vn.v_c_k = 1.0; p.vn.v_c_k_min = 0.9; p.vn.v_c_k_max = 1.3;
 		AeroLoadCaseSpec c1; c1.name = "Case 1"; c1.anchor.speed = "VA"; c1.anchor.load = "n_max"; p.aero.push_back(c1);
 		AeroLoadCaseSpec c2; c2.name = "Case 2"; c2.anchor.speed = "VD"; c2.anchor.load = "n_max"; p.aero.push_back(c2);
 		AeroLoadCaseSpec c4; c4.name = "Case 4"; c4.anchor.speed = "VAN"; c4.anchor.load = "n_min"; p.aero.push_back(c4);
@@ -975,12 +975,17 @@ void CheckLoadCasesRoundTrip() {
 		VnSpeeds sp2 = ResolveVnSpeeds(p.vn, 2.0 * W, S);
 		Check(std::fabs(sp2.v_a - VA * std::sqrt(2.0)) < 1e-6, "load cases: the envelope follows the weight (V_A ~ sqrt(W))");
 
-		const LoadCasesSpec pb = DecodeLoadCases(EncodeLoadCases(p));
-		Check(pb.vn.speeds_from_va && pb.vn.v_d_ratio == 1.5 && pb.vn.v_c_k_max == 1.3
+		// A hardcoded V_ne (an old file's scalar) and a parametric V_D round-trip.
+		LoadCasesSpec ph = p; ph.vn.v_ne = {false, 72.0};
+		const LoadCasesSpec pb = DecodeLoadCases(EncodeLoadCases(ph));
+		Check(pb.vn.v_d.parametric && pb.vn.v_d.value == 1.5 && !pb.vn.v_ne.parametric && pb.vn.v_ne.value == 72.0 && pb.vn.v_c_k_max == 1.3
 			&& pb.aero.size() == 4 && pb.aero[0].anchor.speed == "VA" && pb.aero[0].anchor.load == "n_max" && pb.aero[3].anchor.speed == "VC",
-			"load cases: the parametric envelope and the anchors round-trip");
+			"load cases: the per-speed modes and the anchors round-trip");
+		// An old file's bare scalar v_ne decodes as hardcoded.
+		VnDiagramSpec legacy; { YAML::Node y; y["cl_max"] = 1.2; y["v_ne"] = 65.0; YAML::Node root; root["vn_diagram"] = y; root["aero"] = YAML::Node(YAML::NodeType::Sequence); root["structural"] = YAML::Node(YAML::NodeType::Sequence); legacy = DecodeLoadCases(root).vn; }
+		Check(!legacy.v_ne.parametric && legacy.v_ne.value == 65.0, "load cases: an old file's scalar v_ne reads as hardcoded");
 
-		LoadCasesSpec pbad = p; pbad.vn.v_c_k_max = 2.0;   // cruise past the dive speed
+		LoadCasesSpec pbad = p; pbad.vn.v_c_k_max = 2.0;   // cruise past the (parametric) dive speed
 		Check(!LoadCasesProblem(pbad).empty(), "load cases: a cruise band reaching past V_D is a problem");
 	}
 

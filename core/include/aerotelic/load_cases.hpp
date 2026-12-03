@@ -50,34 +50,37 @@ struct LoadCaseBody {
 // exceed speed. Weight and area default to the mass report of the chosen
 // bodies and the largest wing's planform area ("auto"); typed otherwise.
 //
-// PARAMETRIC (2026-12-02): so the load cases follow the planform as an
-// optimiser changes it, the speeds are derived from the manoeuvre speed
-// V_A (the positive stall boundary meeting n_max): V_D = v_d_ratio x V_A,
-// V_ne = v_ne_ratio x V_A, and the cruise speed V_C = k x V_A with the
-// optimiser free to pick k in [v_c_k_min, v_c_k_max] (which bounds the
-// cruise lift coefficient CL_max / (k^2 n_max)). A case anchored to one of
-// these speeds (AeroLoadCaseSpec::VnAnchor) is placed on the moving
-// envelope rather than at a fixed speed. speeds_from_va false keeps the old
-// behaviour: v_ne is the typed never-exceed, there is no V_D, and cases are
-// read from their stored speed and load factor.
+// V_D and V_ne are each defined ONE WAY (2026-12-02, Matt): either
+// hardcoded (a speed in m/s EAS) or parametric (a multiple of the manoeuvre
+// speed V_A, which follows the planform through the weight). The cruise
+// speed V_C is always a parametric ratio k x V_A, with the optimiser free to
+// pick k in [v_c_k_min, v_c_k_max] (which bounds the cruise lift coefficient
+// CL_max / (k^2 n_max)). A case anchored to one of these speeds
+// (AeroLoadCaseSpec::VnAnchor) rides the moving envelope rather than sitting
+// at a fixed speed.
+
+// One envelope speed: hardcoded (value is m/s EAS) or parametric (value is a
+// multiple of V_A).
+struct VnSpeedDef {
+	bool parametric = true;
+	double value = 1.5;        // ratio of V_A if parametric, else m/s EAS
+	double Resolve(double v_a) const { return parametric ? value * v_a : value; }
+};
+
 struct VnDiagramSpec {
 	double cl_max = 1.4;       // referred to the reference area below
 	double cl_min = -0.8;
-	double v_ne = 60.0;        // m/s (EAS), the typed never-exceed (used when !speeds_from_va)
 	double n_max = 4.0;
 	double n_min = -2.0;
+	VnSpeedDef v_d{true, 1.5};     // the dive speed (the high-speed structural corners)
+	VnSpeedDef v_ne{true, 1.35};   // the never-exceed speed
+	double v_c_k = 1.0;        // the cruise speed as a multiple of V_A (the dialog's; the optimiser overrides it)
+	double v_c_k_min = 0.9;    // the optimiser's cruise band
+	double v_c_k_max = 1.3;
 	bool weight_auto = true;
 	double weight = 0.0;       // N, when not auto
 	bool area_auto = true;
 	double area = 0.0;         // m^2, when not auto (else the largest wing's planform)
-
-	// The parametric speeds as multiples of V_A.
-	bool speeds_from_va = false;
-	double v_d_ratio = 1.5;    // V_D = v_d_ratio x V_A (the structural corners' speed)
-	double v_ne_ratio = 1.35;  // V_ne = v_ne_ratio x V_A (when speeds_from_va)
-	double v_c_k = 1.0;        // the cruise speed as a multiple of V_A (the dialog's; the optimiser overrides it)
-	double v_c_k_min = 0.9;    // the optimiser's cruise band
-	double v_c_k_max = 1.3;
 
 	// The stall boundary's load factor at a speed: q CL S / W (0 without
 	// a weight and area).
@@ -106,8 +109,8 @@ struct VnSpeeds {
 };
 // Resolves the envelope's speeds. `k_override` > 0 sets the cruise ratio
 // (the optimiser's); otherwise the spec's v_c_k is used. Both are clamped to
-// [v_c_k_min, v_c_k_max]. With speeds_from_va false, v_ne is the typed value
-// and v_d is left at v_ne.
+// [v_c_k_min, v_c_k_max]. V_D and V_ne follow their VnSpeedDef (hardcoded or
+// a multiple of V_A); V_C is k x V_A clamped to V_ne.
 VnSpeeds ResolveVnSpeeds(const VnDiagramSpec& vn, double weight, double area, double k_override = 0.0);
 
 struct AeroLoadCaseSpec {

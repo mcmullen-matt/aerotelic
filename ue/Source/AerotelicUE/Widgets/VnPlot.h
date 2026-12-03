@@ -54,6 +54,12 @@ public:
 	double ManoeuvreSpeed() const;
 	double NegativeStallSpeed() const;
 	double NegativeCornerSpeed() const;
+	// The whole envelope resolved (V_A, V_D, V_ne, V_C) for the current weight
+	// and area; the dive and never-exceed speeds follow their VnSpeedDef.
+	aerotelic::VnSpeeds Speeds() const { return aerotelic::ResolveVnSpeeds(Spec, Weight, Area); }
+	// The never-exceed speed for drawing, with a fallback when there is no
+	// weight yet to resolve a parametric V_ne (the envelope is degenerate then).
+	double EffectiveVne() const;
 	// Whether (V, n) lies inside the envelope.
 	bool Inside(double Speed, double LoadFactor) const;
 

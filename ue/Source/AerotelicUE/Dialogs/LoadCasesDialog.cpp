@@ -28,6 +28,20 @@ namespace
 		TMap<FString, TSharedPtr<AerotelicAeroTrim::FRunner>> Runners;   // by case name
 		TMap<FString, FString> AeroStatus;                 // by case name: the last trim's words
 		FDelegateHandle FieldsHandle;
+		// The dropdowns (2026-12-02): V_D/V_ne mode, and a case's speed anchor.
+		TArray<TSharedPtr<FString>> ModeOptions;           // {"Hardcoded (m/s)", "Parametric (x V_A)"}
+		TArray<TSharedPtr<FString>> AnchorOptions;         // {"Custom", "V_A", "V_D", "V_ne", "Cruise", "Negative stall"}
+		// The anchor keys matching AnchorOptions (index-aligned); "" is Custom.
+		static const TCHAR* AnchorKey(int32 Index)
+		{
+			static const TCHAR* Keys[] = { TEXT(""), TEXT("VA"), TEXT("VD"), TEXT("VNE"), TEXT("VC"), TEXT("VAN") };
+			return (Index >= 0 && Index < 6) ? Keys[Index] : TEXT("");
+		}
+		static int32 AnchorIndex(const std::string& Key)
+		{
+			for (int32 i = 0; i < 6; ++i) if (Key == TCHAR_TO_UTF8(AnchorKey(i))) return i;
+			return 0;
+		}
 
 		// ---- structural tab ----
 		TSharedPtr<FState> Fea;
@@ -108,6 +122,27 @@ namespace
 			}
 		}
 
+		// Writes the resolved speed into every ANCHORED case (its velocity
+		// follows the envelope, 2026-12-02), using the current weight and area.
+		// Returns true if any case's speed changed.
+		bool ResolveAnchoredSpeeds(double W, double A)
+		{
+			const aerotelic::VnSpeeds Sp = aerotelic::ResolveVnSpeeds(Spec.vn, W, A);
+			bool bChanged = false;
+			for (aerotelic::AeroLoadCaseSpec& C : Spec.aero)
+			{
+				if (!C.anchor.IsSet()) continue;
+				double V = C.speed;
+				if (C.anchor.speed == "VA") V = Sp.v_a;
+				else if (C.anchor.speed == "VAN") V = Sp.v_a_negative;
+				else if (C.anchor.speed == "VD") V = Sp.v_d;
+				else if (C.anchor.speed == "VNE") V = Sp.v_ne;
+				else if (C.anchor.speed == "VC") V = Sp.v_c;
+				if (V > 0.0 && FMath::Abs(V - C.speed) > 1e-9) { C.speed = V; bChanged = true; }
+			}
+			return bChanged;
+		}
+
 		void RefreshEnvelope()
 		{
 			if (!Plot.IsValid()) return;
@@ -115,10 +150,13 @@ namespace
 			FString Text;
 			WeightAndArea(W, A, Text);
 			Plot->SetEnvelope(Spec.vn, W, A);
+			// The anchored cases ride the envelope: resolve their speeds now.
+			const bool bSpeedsChanged = ResolveAnchoredSpeeds(W, A);
 			const double VS = Plot->StallSpeed(), VA = Plot->ManoeuvreSpeed(), VSn = Plot->NegativeStallSpeed(), VAn = Plot->NegativeCornerSpeed();
-			Text += FString::Printf(TEXT(". Stall boundary n = ½ ρ V² CL S / W: V_S = %.2f m/s (n = 1), V_A = %.2f m/s (n_max); below, %.2f m/s at n = -1 and the corner at %.2f m/s (n_min). q at V_ne: %.4g Pa."),
-				VS, VA, VSn, VAn, aerotelic::aero::DynamicPressure(aerotelic::kSeaLevelDensity, Spec.vn.v_ne));
+			Text += FString::Printf(TEXT(". Stall boundary n = 1/2 rho V^2 CL S / W: V_S = %.2f m/s (n = 1), V_A = %.2f m/s (n_max); below, %.2f m/s at n = -1 and the corner at %.2f m/s (n_min). q at V_ne: %.4g Pa."),
+					VS, VA, VSn, VAn, aerotelic::aero::DynamicPressure(aerotelic::kSeaLevelDensity, Plot->EffectiveVne()));
 			if (LblEnvelope.IsValid()) LblEnvelope->SetText(FText::FromString(Text));
+			if (bSpeedsChanged) { Commit(); RebuildAeroList(); }
 			RefreshAeroPoints();
 		}
 
@@ -151,12 +189,16 @@ namespace
 			}
 		}
 
-		void AddAeroCase(double Speed, double LoadFactor)
+		// Adds a case at an absolute speed (Anchor empty) or anchored to an
+		// envelope reference (Anchor = "VA"/"VD"/"VC"/"VNE"/"VAN"), whose
+		// velocity then follows the diagram.
+		void AddAeroCase(double Speed, double LoadFactor, const char* Anchor = "")
 		{
 			aerotelic::AeroLoadCaseSpec A;
 			A.name = TCHAR_TO_UTF8(*UniqueAeroName());
 			A.speed = FMath::Max(Speed, 0.1);   // EAS
 			A.load_factor = LoadFactor;
+			if (Anchor != nullptr && Anchor[0] != '\0') A.anchor.speed = Anchor;
 			// The bodies: the previous case's, else every body no boolean holds.
 			if (!Spec.aero.empty()) A.bodies = Spec.aero.back().bodies;
 			else for (const FAerotelicBodyChoicePtr& C : DefaultChosen(Choices)) A.bodies.push_back(FState::BodyOf(*C));
@@ -407,14 +449,18 @@ namespace
 			AeroList->ClearChildren();
 			TSharedPtr<FDialog> Self = AsShared();
 			const UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get();
-			auto Num = [Self](int32 Index, double aerotelic::AeroLoadCaseSpec::*Member, double Min, double Max, double Delta, const FText& Suffix)
+			// A plain type-and-enter field for a case's number (2026-12-02).
+			auto Num = [Self](int32 Index, double aerotelic::AeroLoadCaseSpec::*Member)
 			{
-				return SNew(SAerotelicNumericEntry)
-					.Value_Lambda([Self, Index, Member]() { return Index < static_cast<int32>(Self->Spec.aero.size()) ? Self->Spec.aero[Index].*Member : 0.0; })
-					.MinValue(Min).MaxValue(Max).Delta(Delta).Suffix(Suffix).LiveUpdate(false)
-					.OnValueCommitted_Lambda([Self, Index, Member](double V, ETextCommit::Type)
+				const double Init = Index < static_cast<int32>(Self->Spec.aero.size()) ? Self->Spec.aero[Index].*Member : 0.0;
+				return SNew(SEditableTextBox)
+					.Text(FText::FromString(FString::SanitizeFloat(Init)))
+					.MinDesiredWidth(70.0f)
+					.OnTextCommitted_Lambda([Self, Index, Member](const FText& T, ETextCommit::Type Type)
 					{
+						if (Type != ETextCommit::OnEnter && Type != ETextCommit::OnUserMovedFocus) return;
 						if (Index >= static_cast<int32>(Self->Spec.aero.size())) return;
+						const double V = FCString::Atod(*T.ToString());
 						if (Self->Spec.aero[Index].*Member == V) return;
 						Self->Spec.aero[Index].*Member = V;
 						Self->InvalidateAero(Index);
@@ -433,6 +479,7 @@ namespace
 			[
 				SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot().FillWidth(1.6f) [ SNew(STextBlock).Text(LOCTEXT("HName", "Name")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
+				+ SHorizontalBox::Slot().FillWidth(1.3f) [ SNew(STextBlock).Text(LOCTEXT("HAnchor", "Speed")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
 				+ SHorizontalBox::Slot().FillWidth(1.0f) [ SNew(STextBlock).Text(LOCTEXT("HSpeed", "V, m/s (EAS)")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
 				+ SHorizontalBox::Slot().FillWidth(0.8f) [ SNew(STextBlock).Text(LOCTEXT("HN", "n")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
 				+ SHorizontalBox::Slot().FillWidth(1.8f) [ SNew(STextBlock).Text(LOCTEXT("HControl", "Trim control")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
@@ -461,8 +508,33 @@ namespace
 								SNew(SEditableTextBox).Text(FText::FromString(Name))
 								.OnTextCommitted_Lambda([Self, i](const FText& T, ETextCommit::Type) { Self->RenameAeroCase(i, T.ToString().TrimStartAndEnd()); })
 							]
-							+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(0, 0, 4, 0).VAlign(VAlign_Center) [ Num(i, &aerotelic::AeroLoadCaseSpec::speed, 0.1, 1000.0, 1.0, FText::GetEmpty()) ]
-							+ SHorizontalBox::Slot().FillWidth(0.8f).Padding(0, 0, 4, 0).VAlign(VAlign_Center) [ Num(i, &aerotelic::AeroLoadCaseSpec::load_factor, -20.0, 20.0, 0.5, FText::GetEmpty()) ]
+							// The speed anchor: Custom (an editable speed) or an
+							// envelope reference the velocity follows (2026-12-02).
+							+ SHorizontalBox::Slot().FillWidth(1.3f).Padding(0, 0, 4, 0).VAlign(VAlign_Center)
+							[
+								SNew(SComboBox<TSharedPtr<FString>>)
+								.OptionsSource(&Self->AnchorOptions)
+								.InitiallySelectedItem(Self->AnchorOptions[FDialog::AnchorIndex(A.anchor.speed)])
+								.OnGenerateWidget_Lambda([](TSharedPtr<FString> N) { return SNew(STextBlock).Text(FText::FromString(*N)); })
+								.OnSelectionChanged_Lambda([Self, i](TSharedPtr<FString> N, ESelectInfo::Type)
+								{
+									if (!N.IsValid() || i >= static_cast<int32>(Self->Spec.aero.size())) return;
+									const int32 K = Self->AnchorOptions.IndexOfByKey(N);
+									Self->Spec.aero[i].anchor.speed = std::string(TCHAR_TO_UTF8(FDialog::AnchorKey(K)));
+									Self->InvalidateAero(i);
+									Self->Commit();
+									Self->RefreshEnvelope();
+									Self->RebuildAeroList();
+								})
+								[ SNew(STextBlock).Text_Lambda([Self, i]() { return (i < static_cast<int32>(Self->Spec.aero.size())) ? FText::FromString(*Self->AnchorOptions[FDialog::AnchorIndex(Self->Spec.aero[i].anchor.speed)]) : FText::GetEmpty(); }) ]
+							]
+							+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(0, 0, 4, 0).VAlign(VAlign_Center)
+							[
+								A.anchor.IsSet()
+									? StaticCastSharedRef<SWidget>(SNew(STextBlock).Text(FText::FromString(FString::Printf(TEXT("%.2f"), A.speed))).ColorAndOpacity(FSlateColor(FLinearColor(0.72f, 0.78f, 0.9f))))
+									: StaticCastSharedRef<SWidget>(Num(i, &aerotelic::AeroLoadCaseSpec::speed))
+							]
+							+ SHorizontalBox::Slot().FillWidth(0.8f).Padding(0, 0, 4, 0).VAlign(VAlign_Center) [ Num(i, &aerotelic::AeroLoadCaseSpec::load_factor) ]
 							+ SHorizontalBox::Slot().FillWidth(1.8f).Padding(0, 0, 4, 0).VAlign(VAlign_Center)
 							[
 								SNew(SComboBox<TSharedPtr<FString>>)
@@ -754,13 +826,44 @@ void ShowAerotelicLoadCasesDialog(TFunction<void(const FText&)> Status)
 	D->RefreshControls();
 	D->AeroSelected = D->Spec.aero.empty() ? -1 : 0;
 	D->StaticSelected = D->Spec.structural.empty() ? -1 : 0;
+	D->ModeOptions = { MakeShared<FString>(TEXT("Hardcoded (m/s)")), MakeShared<FString>(TEXT("Parametric (x V_A)")) };
+	D->AnchorOptions = { MakeShared<FString>(TEXT("Custom")), MakeShared<FString>(TEXT("V_A")), MakeShared<FString>(TEXT("V_D")), MakeShared<FString>(TEXT("V_ne")), MakeShared<FString>(TEXT("Cruise")), MakeShared<FString>(TEXT("Negative stall")) };
 
-	auto VnSpin = [D](double aerotelic::VnDiagramSpec::*Member, double Min, double Max, double Delta, const FText& Suffix)
+	// Plain type-and-enter numeric field (2026-12-02: no spinner): the box
+	// keeps the initial value, and commits a parsed number on Enter or focus
+	// loss. `Get` is read only to seed the box; `Set`/`After` run on commit.
+	auto NumField = [](TFunction<double()> Get, TFunction<void(double)> Set, TFunction<void()> After, float Width = 90.0f)
 	{
-		return SNew(SAerotelicNumericEntry)
-			.Value_Lambda([D, Member]() { return D->Spec.vn.*Member; })
-			.MinValue(Min).MaxValue(Max).Delta(Delta).Suffix(Suffix).LiveUpdate(false)
-			.OnValueCommitted_Lambda([D, Member](double V, ETextCommit::Type) { D->Spec.vn.*Member = V; D->Commit(); D->RefreshEnvelope(); });
+		return SNew(SEditableTextBox)
+			.Text(FText::FromString(FString::SanitizeFloat(Get())))
+			.MinDesiredWidth(Width)
+			.OnTextCommitted_Lambda([Set, After](const FText& T, ETextCommit::Type Type)
+			{
+				if (Type != ETextCommit::OnEnter && Type != ETextCommit::OnUserMovedFocus) return;
+				Set(FCString::Atod(*T.ToString()));
+				After();
+			});
+	};
+	auto VnNum = [D, NumField](double aerotelic::VnDiagramSpec::*Member)
+	{
+		return NumField([D, Member]() { return D->Spec.vn.*Member; }, [D, Member](double V) { D->Spec.vn.*Member = V; }, [D]() { D->Commit(); D->RefreshEnvelope(); });
+	};
+	// The V_D / V_ne mode dropdown (Hardcoded | Parametric).
+	auto ModeCombo = [D](aerotelic::VnSpeedDef aerotelic::VnDiagramSpec::*Member)
+	{
+		return SNew(SComboBox<TSharedPtr<FString>>)
+			.OptionsSource(&D->ModeOptions)
+			.OnGenerateWidget_Lambda([](TSharedPtr<FString> S) { return SNew(STextBlock).Text(FText::FromString(*S)); })
+			.OnSelectionChanged_Lambda([D, Member](TSharedPtr<FString> S, ESelectInfo::Type) { if (S.IsValid()) { (D->Spec.vn.*Member).parametric = (S == D->ModeOptions[1]); D->Commit(); D->RefreshEnvelope(); } })
+			.InitiallySelectedItem(D->ModeOptions[(D->Spec.vn.*Member).parametric ? 1 : 0])
+			[ SNew(STextBlock).Text_Lambda([D, Member]() { return FText::FromString(*D->ModeOptions[(D->Spec.vn.*Member).parametric ? 1 : 0]); }) ];
+	};
+	auto SpeedRow = [D, NumField, ModeCombo](const FText& Label, aerotelic::VnSpeedDef aerotelic::VnDiagramSpec::*Member)
+	{
+		return SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0) [ SNew(SBox).WidthOverride(60.0f) [ SNew(STextBlock).Text(Label) ] ]
+			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(0, 0, 4, 0) [ ModeCombo(Member) ]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center) [ NumField([D, Member]() { return (D->Spec.vn.*Member).value; }, [D, Member](double V) { (D->Spec.vn.*Member).value = V; }, [D]() { D->Commit(); D->RefreshEnvelope(); }, 70.0f) ];
 	};
 
 	// ---- tab 1: aero ----
@@ -768,35 +871,24 @@ void ShowAerotelicLoadCasesDialog(TFunction<void(const FText&)> Status)
 		SNew(SScrollBox)
 		+ SScrollBox::Slot().Padding(0, 0, 0, 8)
 		[
-			MakeGroup(LOCTEXT("EnvelopeGroup", "Envelope"),
+			MakeGroup(LOCTEXT("EnvelopeGroup", "Envelope (equivalent airspeed)"),
 				SNew(SVerticalBox)
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("ClMax", "CL_max:"), VnSpin(&aerotelic::VnDiagramSpec::cl_max, -5.0, 5.0, 0.1, FText::GetEmpty()), 120.0f) ]
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("ClMin", "CL_min:"), VnSpin(&aerotelic::VnDiagramSpec::cl_min, -5.0, 5.0, 0.1, FText::GetEmpty()), 120.0f) ]
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("Vne", "V_ne:"), VnSpin(&aerotelic::VnDiagramSpec::v_ne, 0.1, 1000.0, 1.0, FText::FromString(TEXT(" m/s"))), 120.0f) ]
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("NMax", "n_max:"), VnSpin(&aerotelic::VnDiagramSpec::n_max, -20.0, 20.0, 0.5, FText::FromString(TEXT(" g"))), 120.0f) ]
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("NMin", "n_min:"), VnSpin(&aerotelic::VnDiagramSpec::n_min, -20.0, 20.0, 0.5, FText::FromString(TEXT(" g"))), 120.0f) ]
-					// No air density: the envelope is in equivalent airspeed, so
-					// the density is standard sea level always (2026-12-02).
-					)
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("ClMax", "CL_max:"), VnNum(&aerotelic::VnDiagramSpec::cl_max), 120.0f) ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("ClMin", "CL_min:"), VnNum(&aerotelic::VnDiagramSpec::cl_min), 120.0f) ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("NMax", "n_max:"), VnNum(&aerotelic::VnDiagramSpec::n_max), 120.0f) ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("NMin", "n_min:"), VnNum(&aerotelic::VnDiagramSpec::n_min), 120.0f) ])
 		]
 		+ SScrollBox::Slot().Padding(0, 0, 0, 8)
 		[
-			// The parametric envelope (2026-12-02): V_D, V_ne and the cruise
-			// band as multiples of V_A, so the cases follow the planform.
-			MakeGroup(LOCTEXT("ParamGroup", "Parametric speeds (multiples of V_A)"),
+			// V_D and V_ne: each hardcoded (m/s) or parametric (x V_A); the
+			// cruise speed is a bounded ratio of V_A (2026-12-02).
+			MakeGroup(LOCTEXT("SpeedsGroup", "Dive, never-exceed and cruise"),
 				SNew(SVerticalBox)
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-				[
-					SNew(SCheckBox)
-					.IsChecked_Lambda([D]() { return D->Spec.vn.speeds_from_va ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-					.OnCheckStateChanged_Lambda([D](ECheckBoxState St) { D->Spec.vn.speeds_from_va = St == ECheckBoxState::Checked; D->Commit(); D->RefreshEnvelope(); })
-					[ SNew(STextBlock).Text(LOCTEXT("SpeedsFromVa", "V_D and V_ne follow V_A; the cruise speed is a bounded ratio of V_A")) ]
-				]
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SNew(SBox).IsEnabled_Lambda([D]() { return D->Spec.vn.speeds_from_va; }) [ FormRow(LOCTEXT("VdRatio", "V_D / V_A:"), VnSpin(&aerotelic::VnDiagramSpec::v_d_ratio, 1.0, 5.0, 0.05, FText::GetEmpty()), 120.0f) ] ]
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SNew(SBox).IsEnabled_Lambda([D]() { return D->Spec.vn.speeds_from_va; }) [ FormRow(LOCTEXT("VneRatio", "V_ne / V_A:"), VnSpin(&aerotelic::VnDiagramSpec::v_ne_ratio, 1.0, 5.0, 0.05, FText::GetEmpty()), 120.0f) ] ]
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SNew(SBox).IsEnabled_Lambda([D]() { return D->Spec.vn.speeds_from_va; }) [ FormRow(LOCTEXT("VcKMin", "Cruise k_min:"), VnSpin(&aerotelic::VnDiagramSpec::v_c_k_min, 0.1, 5.0, 0.05, FText::GetEmpty()), 120.0f) ] ]
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SNew(SBox).IsEnabled_Lambda([D]() { return D->Spec.vn.speeds_from_va; }) [ FormRow(LOCTEXT("VcKMax", "Cruise k_max:"), VnSpin(&aerotelic::VnDiagramSpec::v_c_k_max, 0.1, 5.0, 0.05, FText::GetEmpty()), 120.0f) ] ]
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SNew(SBox).IsEnabled_Lambda([D]() { return D->Spec.vn.speeds_from_va; }) [ FormRow(LOCTEXT("VcK", "Cruise k:"), VnSpin(&aerotelic::VnDiagramSpec::v_c_k, 0.1, 5.0, 0.05, FText::GetEmpty()), 120.0f) ] ])
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SpeedRow(LOCTEXT("Vd", "V_D:"), &aerotelic::VnDiagramSpec::v_d) ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SpeedRow(LOCTEXT("VneRow", "V_ne:"), &aerotelic::VnDiagramSpec::v_ne) ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 2) [ FormRow(LOCTEXT("VcKMin", "Cruise k_min (x V_A):"), VnNum(&aerotelic::VnDiagramSpec::v_c_k_min), 150.0f) ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("VcKMax", "Cruise k_max (x V_A):"), VnNum(&aerotelic::VnDiagramSpec::v_c_k_max), 150.0f) ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("VcK", "Cruise k (x V_A):"), VnNum(&aerotelic::VnDiagramSpec::v_c_k), 150.0f) ])
 		]
 		+ SScrollBox::Slot().Padding(0, 0, 0, 8)
 		[
@@ -810,16 +902,16 @@ void ShowAerotelicLoadCasesDialog(TFunction<void(const FText&)> Status)
 					[ SNew(STextBlock).Text(LOCTEXT("WeightAuto", "Weight from the mass report of the selected case's bodies")) ]
 				]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-				[ SNew(SBox).IsEnabled_Lambda([D]() { return !D->Spec.vn.weight_auto; }) [ FormRow(LOCTEXT("Weight", "Weight:"), VnSpin(&aerotelic::VnDiagramSpec::weight, 0.0, 1e9, 1.0, FText::FromString(TEXT(" N"))), 120.0f) ] ]
+				[ SNew(SBox).IsEnabled_Lambda([D]() { return !D->Spec.vn.weight_auto; }) [ FormRow(LOCTEXT("Weight", "Weight (N):"), VnNum(&aerotelic::VnDiagramSpec::weight), 120.0f) ] ]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 2)
 				[
 					SNew(SCheckBox)
 					.IsChecked_Lambda([D]() { return D->Spec.vn.area_auto ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
 					.OnCheckStateChanged_Lambda([D](ECheckBoxState St) { D->Spec.vn.area_auto = St == ECheckBoxState::Checked; D->Commit(); D->RefreshEnvelope(); })
-					[ SNew(STextBlock).Text(LOCTEXT("AreaAuto", "Area from the chosen wings' planform")) ]
+					[ SNew(STextBlock).Text(LOCTEXT("AreaAuto", "Area from the largest wing's planform")) ]
 				]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-				[ SNew(SBox).IsEnabled_Lambda([D]() { return !D->Spec.vn.area_auto; }) [ FormRow(LOCTEXT("Area", "Area S:"), VnSpin(&aerotelic::VnDiagramSpec::area, 0.0, 1e6, 0.1, FText::FromString(TEXT(" m²"))), 120.0f) ] ]
+				[ SNew(SBox).IsEnabled_Lambda([D]() { return !D->Spec.vn.area_auto; }) [ FormRow(LOCTEXT("Area", "Area S (m2):"), VnNum(&aerotelic::VnDiagramSpec::area), 120.0f) ] ]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 0) [ Stat(D->LblEnvelope) ])
 		]
 		+ SScrollBox::Slot()
@@ -841,9 +933,9 @@ void ShowAerotelicLoadCasesDialog(TFunction<void(const FText&)> Status)
 			[
 				SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 6, 0)
-				[ Button(LOCTEXT("AddAtVA", "Add at V_A, n_max"), [D]() { const double VA = D->Plot.IsValid() ? D->Plot->ManoeuvreSpeed() : 0.0; D->AddAeroCase(VA > 0.0 ? FMath::Min(VA, D->Spec.vn.v_ne) : 0.7 * D->Spec.vn.v_ne, D->Spec.vn.n_max); }) ]
+				[ Button(LOCTEXT("AddAtVA", "Add at V_A, n_max"), [D]() { const double VA = D->Plot.IsValid() ? D->Plot->ManoeuvreSpeed() : 0.0; D->AddAeroCase(VA > 0.0 ? VA : 40.0, D->Spec.vn.n_max, "VA"); }) ]
 				+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 6, 0)
-				[ Button(LOCTEXT("AddCruise", "Add cruise (n = 1)"), [D]() { D->AddAeroCase(0.6 * D->Spec.vn.v_ne, 1.0); }) ]
+				[ Button(LOCTEXT("AddCruise", "Add cruise (n = 1)"), [D]() { const double VC = D->Plot.IsValid() ? D->Plot->Speeds().v_c : 0.0; D->AddAeroCase(VC > 0.0 ? VC : 30.0, 1.0, "VC"); }) ]
 				+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 6, 0)
 				[ Button(LOCTEXT("SolveAll", "Solve every unsolved case"), [D]()
 				{

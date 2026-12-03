@@ -2300,7 +2300,7 @@ int32 UAerotelicDocumentTestCommandlet::Main(const FString& Params)
 	UE_LOG(LogAerotelicDocumentTest, Display, TEXT("step: load cases"));
 	{
 		aerotelic::LoadCasesSpec Spec;
-		Spec.vn.v_ne = 48.0;
+		Spec.vn.v_ne = {false, 48.0};
 		Spec.vn.n_max = 3.5;
 		aerotelic::AeroLoadCaseSpec A;
 		A.name = "Pull-up";
@@ -2445,7 +2445,7 @@ int32 UAerotelicDocumentTestCommandlet::Main(const FString& Params)
 		Check(Saved.Contains(TEXT("masses:")) && Saved.Contains(TEXT("battery")), "mass items: the project file carries them under masses:");
 		// The load cases came back through the file.
 		const aerotelic::LoadCasesSpec& LC = Doc->GetLoadCases();
-		Check(Saved.Contains(TEXT("load_cases:")) && Saved.Contains(TEXT("vn_diagram")) && LC.vn.v_ne == 48.0 && LC.vn.n_max == 3.5
+		Check(Saved.Contains(TEXT("load_cases:")) && Saved.Contains(TEXT("vn_diagram")) && !LC.vn.v_ne.parametric && LC.vn.v_ne.value == 48.0 && LC.vn.n_max == 3.5
 			&& LC.aero.size() == 1 && LC.aero[0].name == "Pull-up" && LC.aero[0].load_factor == 3.5 && LC.aero[0].bodies.size() == 1 && LC.aero[0].bodies[0].body == "Main"
 			&& LC.structural.size() == 1 && LC.structural[0].name == "Bench" && LC.structural[0].load_factor == 2.0 && LC.structural[0].supports.size() == 1
 			&& LC.structural[0].supports[0].axis == 'z' && LC.structural[0].supports[0].at == "min" && LC.structural[0].supports[0].has_of
