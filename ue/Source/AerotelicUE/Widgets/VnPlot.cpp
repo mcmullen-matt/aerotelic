@@ -63,10 +63,10 @@ void SAerotelicVnPlot::SetSelected(int32 Index)
 	Invalidate(EInvalidateWidget::Paint);
 }
 
-double SAerotelicVnPlot::StallSpeed() const { return aerotelic::VnDiagramSpec::StallSpeed(Spec.cl_max, 1.0, Spec.density, Weight, Area); }
-double SAerotelicVnPlot::ManoeuvreSpeed() const { return aerotelic::VnDiagramSpec::StallSpeed(Spec.cl_max, Spec.n_max, Spec.density, Weight, Area); }
-double SAerotelicVnPlot::NegativeStallSpeed() const { return aerotelic::VnDiagramSpec::StallSpeed(Spec.cl_min, -1.0, Spec.density, Weight, Area); }
-double SAerotelicVnPlot::NegativeCornerSpeed() const { return aerotelic::VnDiagramSpec::StallSpeed(Spec.cl_min, Spec.n_min, Spec.density, Weight, Area); }
+double SAerotelicVnPlot::StallSpeed() const { return aerotelic::VnDiagramSpec::StallSpeed(Spec.cl_max, 1.0, aerotelic::kSeaLevelDensity, Weight, Area); }
+double SAerotelicVnPlot::ManoeuvreSpeed() const { return aerotelic::VnDiagramSpec::StallSpeed(Spec.cl_max, Spec.n_max, aerotelic::kSeaLevelDensity, Weight, Area); }
+double SAerotelicVnPlot::NegativeStallSpeed() const { return aerotelic::VnDiagramSpec::StallSpeed(Spec.cl_min, -1.0, aerotelic::kSeaLevelDensity, Weight, Area); }
+double SAerotelicVnPlot::NegativeCornerSpeed() const { return aerotelic::VnDiagramSpec::StallSpeed(Spec.cl_min, Spec.n_min, aerotelic::kSeaLevelDensity, Weight, Area); }
 
 bool SAerotelicVnPlot::Inside(double V, double N) const
 {

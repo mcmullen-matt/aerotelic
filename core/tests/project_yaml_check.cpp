@@ -912,7 +912,7 @@ void CheckLoadCasesRoundTrip() {
 	spec.vn.cl_max = 1.5; spec.vn.cl_min = -0.9; spec.vn.v_ne = 55.0; spec.vn.n_max = 3.8; spec.vn.n_min = -1.5;
 	spec.vn.weight_auto = false; spec.vn.weight = 150.0;
 	AeroLoadCaseSpec a;
-	a.name = "Pull-up"; a.speed = 30.0; a.density = 1.1; a.load_factor = 3.8;
+	a.name = "Pull-up"; a.speed = 30.0; a.load_factor = 3.8;
 	a.control_entity = "HT"; a.control_flap = "Flap 1";
 	a.bodies = {{"Wing", false, "Main"}, {"Wing", true, "Main"}, {"BoolOp 1", false, "Body 1"}};
 	spec.aero.push_back(a);
@@ -948,7 +948,7 @@ void CheckLoadCasesRoundTrip() {
 	// round-trip of the new fields.
 	{
 		LoadCasesSpec p;
-		p.vn.cl_max = 1.2; p.vn.cl_min = -0.7; p.vn.n_max = 4.0; p.vn.n_min = -2.0; p.vn.density = 1.225;
+		p.vn.cl_max = 1.2; p.vn.cl_min = -0.7; p.vn.n_max = 4.0; p.vn.n_min = -2.0;
 		p.vn.speeds_from_va = true; p.vn.v_d_ratio = 1.5; p.vn.v_ne_ratio = 1.35; p.vn.v_c_k = 1.0; p.vn.v_c_k_min = 0.9; p.vn.v_c_k_max = 1.3;
 		AeroLoadCaseSpec c1; c1.name = "Case 1"; c1.anchor.speed = "VA"; c1.anchor.load = "n_max"; p.aero.push_back(c1);
 		AeroLoadCaseSpec c2; c2.name = "Case 2"; c2.anchor.speed = "VD"; c2.anchor.load = "n_max"; p.aero.push_back(c2);
@@ -957,7 +957,7 @@ void CheckLoadCasesRoundTrip() {
 		Check(LoadCasesProblem(p).empty(), "load cases: the parametric envelope is usable");
 
 		const double W = 400.0, S = 1.0;
-		const double VA = VnDiagramSpec::StallSpeed(1.2, 4.0, 1.225, W, S);
+		const double VA = VnDiagramSpec::StallSpeed(1.2, 4.0, aerotelic::kSeaLevelDensity, W, S);   // EAS: sea-level density
 		VnSpeeds sp = ResolveVnSpeeds(p.vn, W, S);          // k defaults to v_c_k = 1.0
 		Check(std::fabs(sp.v_a - VA) < 1e-9 && std::fabs(sp.v_d - 1.5 * VA) < 1e-9 && std::fabs(sp.v_ne - 1.35 * VA) < 1e-9 && std::fabs(sp.v_c - 1.0 * VA) < 1e-9,
 			"load cases: V_D, V_ne and V_C are the right multiples of V_A");

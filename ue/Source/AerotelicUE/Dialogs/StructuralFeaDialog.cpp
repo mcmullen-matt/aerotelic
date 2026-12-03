@@ -92,8 +92,8 @@ namespace
 				const aerotelic::AeroLoadCaseSpec& A = Spec.aero[R->Index];
 				TSharedPtr<FAerotelicAeroLoadCase> Field = Doc->FindAeroLoadCase(UTF8_TO_TCHAR(A.name.c_str()));
 				Missing = S->LoadAero(A, Field);
-				Text = FString::Printf(TEXT("AERO CASE '%s': V = %g m/s, air density %g kg/m³, load factor n = %g%s; %d bod%s. Flown free (inertia relief, gravity at 1 g) under the panel method's pressures trimmed to n W through the mass centre, so the structure feels n at its mass centre. %s"),
-					UTF8_TO_TCHAR(A.name.c_str()), A.speed, A.density, A.load_factor,
+				Text = FString::Printf(TEXT("AERO CASE '%s': V = %g m/s (EAS, sea-level density), load factor n = %g%s; %d bod%s. Flown free (inertia relief, gravity at 1 g) under the panel method's pressures trimmed to n W through the mass centre, so the structure feels n at its mass centre. %s"),
+					UTF8_TO_TCHAR(A.name.c_str()), A.speed, A.load_factor,
 					A.control_entity.empty() ? TEXT(" (the angle of attack alone trims the lift)") : *FString::Printf(TEXT(", trimmed with %s / %s"), UTF8_TO_TCHAR(A.control_entity.c_str()), UTF8_TO_TCHAR(A.control_flap.c_str())),
 					static_cast<int32>(A.bodies.size()), A.bodies.size() == 1 ? TEXT("y") : TEXT("ies"),
 					Field.IsValid() ? *FString::Printf(TEXT("Pressures SOLVED: α = %.3f°%s, q = %.4g Pa, %d body panels."), Field->AlphaDeg, Field->Control.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(", δ = %.3f°"), Field->DeltaDeg), Field->DynamicPressure, Field->BodyPanels())
@@ -157,8 +157,8 @@ namespace
 			AerotelicAeroTrim::FCondition Cond;
 			Cond.Name = UTF8_TO_TCHAR(A.name.c_str());
 			Cond.LoadFactor = A.load_factor;
-			Cond.Speed = A.speed;
-			Cond.Density = A.density;
+			Cond.Speed = A.speed;   // EAS; the density is sea level
+			Cond.Density = aerotelic::kSeaLevelDensity;
 			FString MassText;
 			if (!AerotelicAeroTrim::MassAndCentre(ForMass, S->Units, Cond.MassKg, Cond.MassCentre, MassText))
 			{

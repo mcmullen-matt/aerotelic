@@ -731,7 +731,6 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 		Vn.cl_min = NumberOr(VnJson, TEXT("cl_min"), Vn.cl_min);
 		Vn.n_max = NumberOr(VnJson, TEXT("n_max"), Vn.n_max);
 		Vn.n_min = NumberOr(VnJson, TEXT("n_min"), Vn.n_min);
-		Vn.density = NumberOr(VnJson, TEXT("density"), Vn.density);
 		Vn.v_d_ratio = NumberOr(VnJson, TEXT("v_d_ratio"), Vn.v_d_ratio);
 		Vn.v_ne_ratio = NumberOr(VnJson, TEXT("v_ne_ratio"), Vn.v_ne_ratio);
 		Vn.v_c_k_min = NumberOr(VnJson, TEXT("k_min"), Vn.v_c_k_min);
@@ -775,7 +774,6 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 		{
 			aerotelic::AeroLoadCaseSpec A;
 			A.name = Utf8(D.Name);
-			A.density = Vn.density;
 			A.anchor.speed = D.Speed;
 			A.anchor.load = D.Load;
 			A.control_entity = ControlEntity;
@@ -796,7 +794,7 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 		J->SetNumberField(TEXT("v_d"), Speeds.v_d);
 		J->SetNumberField(TEXT("v_ne"), Speeds.v_ne);
 		J->SetNumberField(TEXT("k_c"), Speeds.k_c);
-		J->SetNumberField(TEXT("v_stall"), aerotelic::VnDiagramSpec::StallSpeed(Vn.cl_max, 1.0, Vn.density, Weight, WingAreaSI));
+		J->SetNumberField(TEXT("v_stall"), aerotelic::VnDiagramSpec::StallSpeed(Vn.cl_max, 1.0, aerotelic::kSeaLevelDensity, Weight, WingAreaSI));
 		J->SetNumberField(TEXT("cruise_cl"), Vn.CruiseLiftCoefficient(Speeds.k_c));
 		J->SetNumberField(TEXT("cl_max"), Vn.cl_max);
 		J->SetNumberField(TEXT("cl_min"), Vn.cl_min);
@@ -829,7 +827,7 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 		Cond.Name = Name;
 		Cond.LoadFactor = N;
 		Cond.Speed = Speed;
-		Cond.Density = Vn.density;
+		Cond.Density = aerotelic::kSeaLevelDensity;   // EAS: the loads are at sea-level dynamic pressure
 		Cond.MassKg = MassKg;
 		Cond.MassCentre = Centre;
 		Cond.Control = Control;

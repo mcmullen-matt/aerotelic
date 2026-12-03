@@ -117,7 +117,7 @@ namespace
 			Plot->SetEnvelope(Spec.vn, W, A);
 			const double VS = Plot->StallSpeed(), VA = Plot->ManoeuvreSpeed(), VSn = Plot->NegativeStallSpeed(), VAn = Plot->NegativeCornerSpeed();
 			Text += FString::Printf(TEXT(". Stall boundary n = ½ ρ V² CL S / W: V_S = %.2f m/s (n = 1), V_A = %.2f m/s (n_max); below, %.2f m/s at n = -1 and the corner at %.2f m/s (n_min). q at V_ne: %.4g Pa."),
-				VS, VA, VSn, VAn, aerotelic::aero::DynamicPressure(Spec.vn.density, Spec.vn.v_ne));
+				VS, VA, VSn, VAn, aerotelic::aero::DynamicPressure(aerotelic::kSeaLevelDensity, Spec.vn.v_ne));
 			if (LblEnvelope.IsValid()) LblEnvelope->SetText(FText::FromString(Text));
 			RefreshAeroPoints();
 		}
@@ -155,8 +155,7 @@ namespace
 		{
 			aerotelic::AeroLoadCaseSpec A;
 			A.name = TCHAR_TO_UTF8(*UniqueAeroName());
-			A.speed = FMath::Max(Speed, 0.1);
-			A.density = Spec.vn.density;
+			A.speed = FMath::Max(Speed, 0.1);   // EAS
 			A.load_factor = LoadFactor;
 			// The bodies: the previous case's, else every body no boolean holds.
 			if (!Spec.aero.empty()) A.bodies = Spec.aero.back().bodies;
@@ -309,8 +308,8 @@ namespace
 			AerotelicAeroTrim::FCondition Cond;
 			Cond.Name = Name;
 			Cond.LoadFactor = A.load_factor;
-			Cond.Speed = A.speed;
-			Cond.Density = A.density;
+			Cond.Speed = A.speed;   // EAS; the density is sea level
+			Cond.Density = aerotelic::kSeaLevelDensity;
 			FString MassText;
 			if (!AerotelicAeroTrim::MassAndCentre(EntitiesOf(A.bodies, false), Units, Cond.MassKg, Cond.MassCentre, MassText))
 			{
@@ -434,8 +433,7 @@ namespace
 			[
 				SNew(SHorizontalBox)
 				+ SHorizontalBox::Slot().FillWidth(1.6f) [ SNew(STextBlock).Text(LOCTEXT("HName", "Name")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
-				+ SHorizontalBox::Slot().FillWidth(1.0f) [ SNew(STextBlock).Text(LOCTEXT("HSpeed", "V, m/s")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
-				+ SHorizontalBox::Slot().FillWidth(1.0f) [ SNew(STextBlock).Text(LOCTEXT("HRho", "ρ, kg/m³")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
+				+ SHorizontalBox::Slot().FillWidth(1.0f) [ SNew(STextBlock).Text(LOCTEXT("HSpeed", "V, m/s (EAS)")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
 				+ SHorizontalBox::Slot().FillWidth(0.8f) [ SNew(STextBlock).Text(LOCTEXT("HN", "n")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
 				+ SHorizontalBox::Slot().FillWidth(1.8f) [ SNew(STextBlock).Text(LOCTEXT("HControl", "Trim control")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
 				+ SHorizontalBox::Slot().FillWidth(1.0f) [ SNew(STextBlock).Text(LOCTEXT("HBodies", "Bodies")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 9)) ]
@@ -464,7 +462,6 @@ namespace
 								.OnTextCommitted_Lambda([Self, i](const FText& T, ETextCommit::Type) { Self->RenameAeroCase(i, T.ToString().TrimStartAndEnd()); })
 							]
 							+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(0, 0, 4, 0).VAlign(VAlign_Center) [ Num(i, &aerotelic::AeroLoadCaseSpec::speed, 0.1, 1000.0, 1.0, FText::GetEmpty()) ]
-							+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(0, 0, 4, 0).VAlign(VAlign_Center) [ Num(i, &aerotelic::AeroLoadCaseSpec::density, 0.001, 10.0, 0.025, FText::GetEmpty()) ]
 							+ SHorizontalBox::Slot().FillWidth(0.8f).Padding(0, 0, 4, 0).VAlign(VAlign_Center) [ Num(i, &aerotelic::AeroLoadCaseSpec::load_factor, -20.0, 20.0, 0.5, FText::GetEmpty()) ]
 							+ SHorizontalBox::Slot().FillWidth(1.8f).Padding(0, 0, 4, 0).VAlign(VAlign_Center)
 							[
@@ -714,7 +711,7 @@ namespace
 		"What the structural analysis (Analysis > Structural) is run for, defined once here and saved with the project (load_cases: in the file). Two kinds, two tabs; the Kratos dialog picks one, renders it on the built model and solves it.\n\n"
 		"AERO: THE V-n DIAGRAM\n"
 		"The flight envelope: the positive stall boundary n = ½ ρ V² CL_max S / W rises from the origin to the structural limit n_max at the manoeuvre speed V_A, the limit runs out to the never-exceed speed V_ne, down the V_ne line to n_min, back along n_min to where the negative stall boundary (CL_min) meets it, and down that boundary to the origin. The stall speed V_S (n = 1) and V_A are marked; the boundaries continue faintly beyond the limits. The weight and the reference area default to the mass report of the selected case's bodies (with the project's point masses) and the chosen wings' planform area, or are typed. "
-		"CLICK inside the plot to add a load case at that speed and load factor; press a point to select it, drag it to move it. Each point is a row of the table: its name, speed, air density and load factor (edit them there), the flap the trim turns (the aftmost by default; none trims the lift alone), the solid bodies it flies (the Bodies button; a boolean result panels its lofted operands and is the structural model), Solve, Delete. "
+		"CLICK inside the plot to add a load case at that speed and load factor; press a point to select it, drag it to move it. Each point is a row of the table: its name, speed (equivalent airspeed) and load factor (edit them there), the flap the trim turns (the aftmost by default; none trims the lift alone), the solid bodies it flies (the Bodies button; a boolean result panels its lofted operands and is the structural model), Solve, Delete. "
 		"SOLVE runs the high order panel method's trim for the case: the configuration at the case's speed and density, trimmed to lift n W through the mass centre and no moment about it by the angle of attack and the flap (three solves for the derivatives, one at the trimmed state), and its surface pressures are stored as the case's field, a filled point on the plot. In the Kratos dialog the case flies free (inertia relief, gravity at 1 g) under those pressures, so the structure feels n at its mass centre. Any edit of a case's speed, density, load factor, control or bodies clears its field; the Kratos dialog's Build Model solves it again when needed. A point outside the envelope is drawn in red and is not refused.\n\n"
 		"STRUCTURAL: BODIES, LOADS AND CONSTRAINTS\n"
 		"The table at the top: one row per case with its name and inertial load factor (both editable), what it carries, Select and Delete; Add makes a new one with the scene's bodies and a y = 0 support. Below, the selected case's editors on four tabs: Bodies (the picker of solid bodies), Loads (the load factor, a uniform pressure and the point forces, with the picture of them on the built model), Masses (the project's point masses, read-only) and Support (clamped at support planes and patches, or free flight with a reference point, with the picture of the fixed nodes; drag a patch's handles there). "
@@ -778,7 +775,9 @@ void ShowAerotelicLoadCasesDialog(TFunction<void(const FText&)> Status)
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("Vne", "V_ne:"), VnSpin(&aerotelic::VnDiagramSpec::v_ne, 0.1, 1000.0, 1.0, FText::FromString(TEXT(" m/s"))), 120.0f) ]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("NMax", "n_max:"), VnSpin(&aerotelic::VnDiagramSpec::n_max, -20.0, 20.0, 0.5, FText::FromString(TEXT(" g"))), 120.0f) ]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("NMin", "n_min:"), VnSpin(&aerotelic::VnDiagramSpec::n_min, -20.0, 20.0, 0.5, FText::FromString(TEXT(" g"))), 120.0f) ]
-				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ FormRow(LOCTEXT("Density", "Air density:"), VnSpin(&aerotelic::VnDiagramSpec::density, 0.001, 10.0, 0.025, FText::FromString(TEXT(" kg/m³"))), 120.0f) ])
+					// No air density: the envelope is in equivalent airspeed, so
+					// the density is standard sea level always (2026-12-02).
+					)
 		]
 		+ SScrollBox::Slot().Padding(0, 0, 0, 8)
 		[

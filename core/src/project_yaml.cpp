@@ -934,7 +934,6 @@ YAML::Node EncodeLoadCases(const LoadCasesSpec& spec) {
 		n["v_ne"] = vn.v_ne;
 		n["n_max"] = vn.n_max;
 		n["n_min"] = vn.n_min;
-		n["density"] = vn.density;
 		if (vn.weight_auto) n["weight"] = std::string("auto"); else n["weight"] = vn.weight;
 		if (vn.area_auto) n["area"] = std::string("auto"); else n["area"] = vn.area;
 		// The parametric envelope (2026-12-02): written only when on, so old
@@ -955,7 +954,6 @@ YAML::Node EncodeLoadCases(const LoadCasesSpec& spec) {
 		YAML::Node n;
 		n["name"] = c.name;
 		n["speed"] = c.speed;
-		n["density"] = c.density;
 		n["load_factor"] = c.load_factor;
 		if (c.anchor.IsSet()) {
 			YAML::Node a;
@@ -1033,7 +1031,8 @@ LoadCasesSpec DecodeLoadCases(const YAML::Node& node) {
 		if (vn["v_ne"]) d.v_ne = vn["v_ne"].as<double>();
 		if (vn["n_max"]) d.n_max = vn["n_max"].as<double>();
 		if (vn["n_min"]) d.n_min = vn["n_min"].as<double>();
-		if (vn["density"]) d.density = vn["density"].as<double>();
+		// `density` is no longer part of the V-n diagram (it is in equivalent
+		// airspeed at sea level); an old file's key is ignored.
 		if (const YAML::Node w = vn["weight"]) {
 			if (w.IsScalar() && w.as<std::string>() == "auto") d.weight_auto = true;
 			else { d.weight_auto = false; d.weight = w.as<double>(); }
@@ -1057,8 +1056,7 @@ LoadCasesSpec DecodeLoadCases(const YAML::Node& node) {
 			if (n["name"]) c.name = n["name"].as<std::string>();
 			const std::string what = "aero load case '" + c.name + "'";
 			if (n["speed"]) c.speed = n["speed"].as<double>();
-			if (n["density"]) c.density = n["density"].as<double>();
-			if (n["load_factor"]) c.load_factor = n["load_factor"].as<double>();
+			if (n["load_factor"]) c.load_factor = n["load_factor"].as<double>();   // an old file's `density` key is ignored (EAS, sea level)
 			if (const YAML::Node a = n["anchor"]) {
 				if (!a.IsMap()) throw std::invalid_argument(what + ": anchor must be {speed, load}");
 				if (a["speed"]) c.anchor.speed = a["speed"].as<std::string>();

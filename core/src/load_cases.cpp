@@ -15,9 +15,10 @@ double VnDiagramSpec::StallSpeed(double cl, double n, double density, double wei
 
 VnSpeeds ResolveVnSpeeds(const VnDiagramSpec& vn, double weight, double area, double k_override) {
 	VnSpeeds s;
-	s.v_a = VnDiagramSpec::StallSpeed(vn.cl_max, vn.n_max, vn.density, weight, area);
+	// Equivalent airspeed: the envelope uses the sea-level density always.
+	s.v_a = VnDiagramSpec::StallSpeed(vn.cl_max, vn.n_max, kSeaLevelDensity, weight, area);
 	// The negative stall boundary: n_min < 0 and cl_min < 0, so n/cl > 0.
-	s.v_a_negative = VnDiagramSpec::StallSpeed(vn.cl_min, vn.n_min, vn.density, weight, area);
+	s.v_a_negative = VnDiagramSpec::StallSpeed(vn.cl_min, vn.n_min, kSeaLevelDensity, weight, area);
 	s.v_ne = vn.speeds_from_va ? vn.v_ne_ratio * s.v_a : vn.v_ne;
 	s.v_d = vn.speeds_from_va ? vn.v_d_ratio * s.v_a : s.v_ne;
 	double k = k_override > 0.0 ? k_override : vn.v_c_k;
@@ -58,7 +59,6 @@ std::string LoadCasesProblem(const LoadCasesSpec& spec) {
 	if (!(vn.cl_max > vn.cl_min)) return "the V-n diagram's CL_max must exceed CL_min";
 	if (!(vn.n_max > vn.n_min)) return "the V-n diagram's n_max must exceed n_min";
 	if (!vn.speeds_from_va && !(vn.v_ne > 0.0)) return "the V-n diagram's never-exceed speed must be positive";
-	if (!(vn.density > 0.0)) return "the V-n diagram's air density must be positive";
 	if (vn.speeds_from_va) {
 		if (!(vn.v_c_k_max >= vn.v_c_k_min) || !(vn.v_c_k_min > 0.0)) return "the V-n diagram's cruise band must have 0 < k_min <= k_max";
 		if (!(vn.v_d_ratio > 0.0) || !(vn.v_ne_ratio > 0.0)) return "the V-n diagram's V_D and V_ne ratios must be positive";
@@ -70,7 +70,6 @@ std::string LoadCasesProblem(const LoadCasesSpec& spec) {
 		if (c.name.empty()) return "an aero load case has no name";
 		if (!names.insert(c.name).second) return "two aero load cases are named '" + c.name + "'";
 		if (!(c.speed > 0.0)) return "aero load case '" + c.name + "': the speed must be positive";
-		if (!(c.density > 0.0)) return "aero load case '" + c.name + "': the air density must be positive";
 		if (!std::isfinite(c.load_factor)) return "aero load case '" + c.name + "': the load factor is not a number";
 	}
 	names.clear();

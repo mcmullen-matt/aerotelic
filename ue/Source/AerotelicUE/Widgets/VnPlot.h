@@ -85,5 +85,5 @@ private:
 	};
 	FFrame Frame(const FVector2D& LocalSize) const;
 	int32 PointAt(const FGeometry& Geometry, const FVector2D& Pixel) const;
-	double StallN(double CL, double V) const { return aerotelic::VnDiagramSpec::StallLoadFactor(CL, V, Spec.density, Weight, Area); }
+	double StallN(double CL, double V) const { return aerotelic::VnDiagramSpec::StallLoadFactor(CL, V, aerotelic::kSeaLevelDensity, Weight, Area); }
 };

@@ -28,6 +28,13 @@
 
 namespace aerotelic {
 
+// The V-n diagram and its load cases are in EQUIVALENT AIRSPEED (2026-12-02,
+// Matt): the envelope does not depend on altitude, so the density is fixed
+// at the standard sea-level value and never an input. A load flown at an
+// equivalent airspeed has the sea-level dynamic pressure 1/2 rho0 V_EAS^2,
+// which is exactly what the panel method and the structural analysis use.
+inline constexpr double kSeaLevelDensity = 1.225;   // kg/m^3, ISA sea level
+
 // A solid body a case involves: the scene name of its entity (or boolean
 // result), the mirrored half or not, and the body's role ("Main", "Flap 1",
 // "Body 2"; empty: the entity's every body).
@@ -56,10 +63,9 @@ struct LoadCaseBody {
 struct VnDiagramSpec {
 	double cl_max = 1.4;       // referred to the reference area below
 	double cl_min = -0.8;
-	double v_ne = 60.0;        // m/s, the typed never-exceed (used when !speeds_from_va)
+	double v_ne = 60.0;        // m/s (EAS), the typed never-exceed (used when !speeds_from_va)
 	double n_max = 4.0;
 	double n_min = -2.0;
-	double density = 1.225;    // kg/m^3
 	bool weight_auto = true;
 	double weight = 0.0;       // N, when not auto
 	bool area_auto = true;
@@ -106,8 +112,7 @@ VnSpeeds ResolveVnSpeeds(const VnDiagramSpec& vn, double weight, double area, do
 
 struct AeroLoadCaseSpec {
 	std::string name = "Case";
-	double speed = 20.0;       // m/s (used when the anchor is not set)
-	double density = 1.225;    // kg/m^3
+	double speed = 20.0;       // m/s EAS (used when the anchor is not set)
 	double load_factor = 1.0;  // used when the anchor is not set
 	// The flap the trim turns ("<entity>", "<flap name>"); empty: the angle
 	// of attack alone, the moment untrimmed.

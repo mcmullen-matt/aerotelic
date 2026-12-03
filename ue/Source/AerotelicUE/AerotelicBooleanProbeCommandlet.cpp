@@ -437,8 +437,8 @@ namespace
 		AerotelicAeroTrim::FCondition Cond;   // its defaults ARE the trim's
 		Cond.Name = CaseName;
 		Cond.LoadFactor = Spec->load_factor;
-		Cond.Speed = Spec->speed;
-		Cond.Density = Spec->density;
+		Cond.Speed = Spec->speed;   // EAS; the loads are at sea-level dynamic pressure
+		Cond.Density = aerotelic::kSeaLevelDensity;
 		FString MassText;
 		if (!AerotelicAeroTrim::MassAndCentre(ForMass, Doc->GetUnits(), Cond.MassKg, Cond.MassCentre, MassText))
 		{
