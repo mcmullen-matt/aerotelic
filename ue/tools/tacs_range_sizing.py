@@ -5,7 +5,11 @@ is tacs_thickness_opt.py, whose scheme this keeps).
     python tacs_range_sizing.py --jobs <dir> [<dir> ...] --groups <groups.json> --out <dir>
                                 [--start <thicknesses.json>] [--ks-limit 1.0] [--f-min 6.0]
                                 [--modes-job 0] [--modes 3] [--t-min 0.0003] [--t-max 0.01]
-                                [--max-iter 15] [--ftol 1e-4]
+                                [--max-iter 15] [--ftol 1e-4] [--workers N]
+
+The jobs of each evaluation are independent and run in PARALLEL, one worker
+process per job by default (--workers caps it; --workers 1 forces serial),
+so an evaluation costs about the longest single job rather than their sum.
 
 Each job directory is one the application wrote for a trimmed aero load
 case (AerotelicRangeEval keeps them: nodes/faces/ribs/pressure .bin and
@@ -38,7 +42,9 @@ job's worst KS, the frequencies, the history; and <out>/work/<job>/ working
 copies.
 """
 
+import concurrent.futures
 import json
+import multiprocessing as mp
 import os
 import re
 import shutil
@@ -60,8 +66,17 @@ def _log(msg):
     print(msg, flush=True)
 
 
+# One job solved in a worker process (2026-12-02: the jobs of an evaluation
+# are independent, so they run in parallel -- each a near-single-threaded
+# TACS solve, and there are many cores). A top-level function so a spawned
+# process can pickle it. run_job reads job.json from the directory, solves,
+# and returns the (JSON-serialisable) result dict.
+def _run_one(work_dir):
+    return st.run_job(work_dir)
+
+
 class MultiCaseSizing:
-    def __init__(self, jobs, groups, out_dir, ks_limit, f_min, modes_job, n_modes, t_min, t_max, start):
+    def __init__(self, jobs, groups, out_dir, ks_limit, f_min, modes_job, n_modes, t_min, t_max, start, workers=0):
         self.jobs = [os.path.abspath(j) for j in jobs]
         self.groups = groups
         self.group_names = list(groups.keys())
@@ -80,9 +95,30 @@ class MultiCaseSizing:
             with open(os.path.join(w, "job.json"), "r", encoding="utf-8-sig") as f:
                 job = json.load(f)
             job["solver"] = dict(job.get("solver") or {}, backend="tacs", modes=(n_modes if k == modes_job else 0))
-            job["outputs"] = {"vtk": os.path.join(w, "iterate.vtk"), "result": "result.json"}
+            # An ABSOLUTE result path so parallel workers never collide on one file.
+            job["outputs"] = {"vtk": os.path.join(w, "iterate.vtk"), "result": os.path.join(w, "result.json")}
             self.work.append(w)
             self.job_json.append(job)
+        # The process pool that solves an evaluation's jobs in parallel (spawn,
+        # so each worker imports TACS fresh and has its own MPI world; reused
+        # across evaluations so the import cost is paid once per worker).
+        self.pool = None
+        n_workers = workers if workers > 0 else min(len(self.work), os.cpu_count() or 4)
+        if n_workers > 1 and len(self.work) > 1:
+            # TACS's dense kernels (the factorisation, the eigensolve) are
+            # BLAS-multithreaded, so one job already spreads over several
+            # cores; running N jobs at once would oversubscribe and each
+            # would slow down. Cap each worker's thread pools to cores/N so
+            # the jobs truly run side by side (spawned workers inherit these).
+            per = max(1, (os.cpu_count() or n_workers) // n_workers)
+            for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+                os.environ.setdefault(var, str(per))
+            try:
+                self.pool = concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("spawn"))
+                _log("  solving the %d jobs of each evaluation in parallel (%d worker process(es), %s threads each)" % (len(self.work), n_workers, os.environ.get("OMP_NUM_THREADS")))
+            except Exception as exc:  # noqa: BLE001 -- fall back to serial
+                _log("  parallel pool unavailable (%s: %s); jobs will run serially" % (type(exc).__name__, exc))
+                self.pool = None
         self.history = []
         self.cache = {}
         self.best = None
@@ -153,11 +189,25 @@ class MultiCaseSizing:
         if t is not None:
             self._set_thicknesses(t)
         t_start = time.time()
-        results = []
+        # Write every job's thicknesses, then solve them -- in parallel when a
+        # pool is up, else serially (also the fallback if a worker dies).
         for k, w in enumerate(self.work):
             with open(os.path.join(w, "job.json"), "w", encoding="utf-8") as f:
                 json.dump(self.job_json[k], f, indent=1)
-            results.append(st.run_job(w))
+        results = None
+        if self.pool is not None:
+            try:
+                results = list(self.pool.map(_run_one, self.work))
+            except Exception as exc:  # noqa: BLE001 -- a broken pool: finish this eval serially and stop using it
+                _log("  a parallel worker failed (%s: %s); running serially from here" % (type(exc).__name__, exc))
+                try:
+                    self.pool.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+                self.pool = None
+                results = None
+        if results is None:
+            results = [st.run_job(w) for w in self.work]
         unmatched = []
         if self.members is None:
             unmatched = self._resolve([(r.get("sensitivities") or {}).get("design_variables") or [] for r in results])
@@ -311,7 +361,7 @@ def main(argv):
         print(__doc__)
         return 2
     jobs, groups_path, out_dir, start_path = [], None, None, None
-    ks_limit, f_min, modes_job, n_modes, t_min, t_max, max_iter, ftol = 1.0, 6.0, 0, 3, 0.0003, 0.01, 15, 1e-4
+    ks_limit, f_min, modes_job, n_modes, t_min, t_max, max_iter, ftol, workers = 1.0, 6.0, 0, 3, 0.0003, 0.01, 15, 1e-4, 0
     while args:
         a = args.pop(0)
         if a == "--jobs":
@@ -339,6 +389,8 @@ def main(argv):
             max_iter = int(args.pop(0))
         elif a == "--ftol":
             ftol = float(args.pop(0))
+        elif a == "--workers":
+            workers = int(args.pop(0))   # 0: one per job, capped at the core count; 1: serial
         else:
             raise SystemExit("unknown option %s" % a)
     if not jobs or not groups_path or not out_dir:
@@ -349,9 +401,13 @@ def main(argv):
     if start_path:
         with open(start_path, "r", encoding="utf-8-sig") as f:
             start = json.load(f)
-    s = MultiCaseSizing(jobs, groups, out_dir, ks_limit, f_min, modes_job, n_modes, t_min, t_max, start)
-    res, final = s.run(max_iter, ftol)
-    s.write(res, final)
+    s = MultiCaseSizing(jobs, groups, out_dir, ks_limit, f_min, modes_job, n_modes, t_min, t_max, start, workers=workers)
+    try:
+        res, final = s.run(max_iter, ftol)
+        s.write(res, final)
+    finally:
+        if s.pool is not None:
+            s.pool.shutdown(wait=True, cancel_futures=True)
     return 0
 
 
