@@ -82,9 +82,11 @@ VARIABLES = [
     ("twist_add_mid", -8.0, 8.0, 2.0, 0.0),
     ("twist_add_tip", -8.0, 8.0, 2.0, 0.0),
     ("ht_chord_scale", 0.60, 1.40, 0.15, 1.0),
-    # my_drone stalls at ~20 m/s (W 390 N on 1.34 m^2 at CL_max 1.2); the best
-    # L/D sits where the induced drag equals the friction, ~30-35 m/s.
-    ("v_cruise", 22.0, 50.0, 4.0, 32.0),
+    # The cruise speed as a ratio k = V_C / V_A (2026-12-02): bounded to the
+    # V-n diagram's cruise band, it sets the cruise lift coefficient
+    # CL_max/(k^2 n_max), so the optimiser flies each design within a
+    # sensible operating-CL window rather than at an absolute speed.
+    ("v_c_k", 0.75, 1.30, 0.12, 1.0),
 ]
 G0 = 9.80665
 
@@ -175,7 +177,7 @@ class Evaluator:
             "wing": {"entity": "Wing", "span_scale": v["span_scale"], "chord_scale_root": v["chord_scale_root"], "chord_scale_tip": v["chord_scale_tip"],
                      "twist_add_mid": v["twist_add_mid"], "twist_add_tip": v["twist_add_tip"]},
             "ht": {"entity": "HT", "chord_scale": v["ht_chord_scale"]},
-            "cruise": {"speed": v["v_cruise"]},
+            "cruise": {"k": v["v_c_k"], "bins": 40},
             "tolerances": {"cm": 0.05},
             "skins": {}, "wing_structures": {}, "frame_structures": {},
         }
@@ -381,10 +383,16 @@ class Evaluator:
                 record["passes"].append({"pass": p + 1, "ok": False, "error": err, "seconds_ue": t_ue})
                 measure = {"penalty": 10.0, "notes": ["design not buildable: " + str(err)[:200]], "mass": float("nan"), "l_over_d": float("nan"), "feasible": False, "cases": [], "cruise": {}}
                 break
-            jobs = [((c.get("fea") or {}).get("job_dir")) for c in ue.get("cases") or []]
+            cases = ue.get("cases") or []
+            jobs = [((c.get("fea") or {}).get("job_dir")) for c in cases]
+            # the cruise FEA is a required constraint too (2026-12-02): size on it as well
+            cruise_job = ((ue.get("cruise") or {}).get("fea") or {}).get("job_dir")
+            if cruise_job:
+                jobs.append(cruise_job)
             jobs = [j for j in jobs if j and os.path.isfile(os.path.join(j, "job.json"))]
+            expected = len(cases) + (1 if cruise_job else 0)
             sizing, t_sz = (None, 0.0)
-            if not self.args.no_sizing and len(jobs) == len(ue.get("cases") or []) and jobs:
+            if not self.args.no_sizing and jobs and len(jobs) == expected:
                 sizing, t_sz = self.run_sizing(jobs, pass_dir, thicknesses)
             measure = self.measure(ue, sizing)
             measure["seconds_ue"], measure["seconds_sizing"] = t_ue, t_sz

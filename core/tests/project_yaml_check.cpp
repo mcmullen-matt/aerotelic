@@ -943,6 +943,47 @@ void CheckLoadCasesRoundTrip() {
 		&& std::fabs(VnDiagramSpec::StallSpeed(1.5, VnDiagramSpec::StallLoadFactor(1.5, 20.0, 1.225, 150.0, 0.5), 1.225, 150.0, 0.5) - 20.0) < 1e-9,
 		"load cases: the stall boundary and its inverse agree (n = q CL S / W)");
 
+	// The parametric V-n (2026-12-02): speeds from V_A, anchored cases that
+	// follow the envelope, the cruise ratio clamped to its band, and the
+	// round-trip of the new fields.
+	{
+		LoadCasesSpec p;
+		p.vn.cl_max = 1.2; p.vn.cl_min = -0.7; p.vn.n_max = 4.0; p.vn.n_min = -2.0; p.vn.density = 1.225;
+		p.vn.speeds_from_va = true; p.vn.v_d_ratio = 1.5; p.vn.v_ne_ratio = 1.35; p.vn.v_c_k = 1.0; p.vn.v_c_k_min = 0.9; p.vn.v_c_k_max = 1.3;
+		AeroLoadCaseSpec c1; c1.name = "Case 1"; c1.anchor.speed = "VA"; c1.anchor.load = "n_max"; p.aero.push_back(c1);
+		AeroLoadCaseSpec c2; c2.name = "Case 2"; c2.anchor.speed = "VD"; c2.anchor.load = "n_max"; p.aero.push_back(c2);
+		AeroLoadCaseSpec c4; c4.name = "Case 4"; c4.anchor.speed = "VAN"; c4.anchor.load = "n_min"; p.aero.push_back(c4);
+		AeroLoadCaseSpec cr; cr.name = "Cruise"; cr.anchor.speed = "VC"; cr.anchor.load = "one"; p.aero.push_back(cr);
+		Check(LoadCasesProblem(p).empty(), "load cases: the parametric envelope is usable");
+
+		const double W = 400.0, S = 1.0;
+		const double VA = VnDiagramSpec::StallSpeed(1.2, 4.0, 1.225, W, S);
+		VnSpeeds sp = ResolveVnSpeeds(p.vn, W, S);          // k defaults to v_c_k = 1.0
+		Check(std::fabs(sp.v_a - VA) < 1e-9 && std::fabs(sp.v_d - 1.5 * VA) < 1e-9 && std::fabs(sp.v_ne - 1.35 * VA) < 1e-9 && std::fabs(sp.v_c - 1.0 * VA) < 1e-9,
+			"load cases: V_D, V_ne and V_C are the right multiples of V_A");
+		VnSpeeds spHi = ResolveVnSpeeds(p.vn, W, S, 2.0);    // past the band, clamped to k_max
+		Check(std::fabs(spHi.k_c - 1.3) < 1e-9 && std::fabs(spHi.v_c - 1.3 * VA) < 1e-9, "load cases: the cruise ratio is clamped to the band");
+		ResolvedAeroCase r1 = ResolveAeroCase(p.aero[0], p.vn, sp);
+		ResolvedAeroCase r2 = ResolveAeroCase(p.aero[1], p.vn, sp);
+		ResolvedAeroCase r4 = ResolveAeroCase(p.aero[2], p.vn, sp);
+		ResolvedAeroCase rc = ResolveAeroCase(p.aero[3], p.vn, sp);
+		Check(r1.parametric && std::fabs(r1.speed - VA) < 1e-9 && r1.load_factor == 4.0, "load cases: Case 1 is V_A at n_max");
+		Check(std::fabs(r2.speed - 1.5 * VA) < 1e-9 && r2.load_factor == 4.0, "load cases: Case 2 is V_D at n_max");
+		Check(std::fabs(r4.speed - sp.v_a_negative) < 1e-9 && r4.load_factor == -2.0, "load cases: Case 4 is the negative stall corner at n_min");
+		Check(std::fabs(rc.speed - VA) < 1e-9 && rc.load_factor == 1.0 && std::fabs(p.vn.CruiseLiftCoefficient(1.0) - 1.2 / 4.0) < 1e-12, "load cases: the cruise case is V_C at n = 1 and its CL is CL_max/(k^2 n_max)");
+		// The weight that halves the wing loading raises V_A by sqrt(2) and the anchored speeds move with it.
+		VnSpeeds sp2 = ResolveVnSpeeds(p.vn, 2.0 * W, S);
+		Check(std::fabs(sp2.v_a - VA * std::sqrt(2.0)) < 1e-6, "load cases: the envelope follows the weight (V_A ~ sqrt(W))");
+
+		const LoadCasesSpec pb = DecodeLoadCases(EncodeLoadCases(p));
+		Check(pb.vn.speeds_from_va && pb.vn.v_d_ratio == 1.5 && pb.vn.v_c_k_max == 1.3
+			&& pb.aero.size() == 4 && pb.aero[0].anchor.speed == "VA" && pb.aero[0].anchor.load == "n_max" && pb.aero[3].anchor.speed == "VC",
+			"load cases: the parametric envelope and the anchors round-trip");
+
+		LoadCasesSpec pbad = p; pbad.vn.v_c_k_max = 2.0;   // cruise past the dive speed
+		Check(!LoadCasesProblem(pbad).empty(), "load cases: a cruise band reaching past V_D is a problem");
+	}
+
 	LoadCasesSpec bad = spec;
 	bad.structural.push_back(s);   // a second "Bench"
 	Check(!LoadCasesProblem(bad).empty(), "load cases: two structural cases with one name are a problem");

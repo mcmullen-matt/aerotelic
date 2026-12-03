@@ -937,6 +937,16 @@ YAML::Node EncodeLoadCases(const LoadCasesSpec& spec) {
 		n["density"] = vn.density;
 		if (vn.weight_auto) n["weight"] = std::string("auto"); else n["weight"] = vn.weight;
 		if (vn.area_auto) n["area"] = std::string("auto"); else n["area"] = vn.area;
+		// The parametric envelope (2026-12-02): written only when on, so old
+		// files are untouched and a file without the keys reads as off.
+		if (vn.speeds_from_va) {
+			n["speeds_from_va"] = true;
+			n["v_d_ratio"] = vn.v_d_ratio;
+			n["v_ne_ratio"] = vn.v_ne_ratio;
+			n["v_c_k"] = vn.v_c_k;
+			n["v_c_k_min"] = vn.v_c_k_min;
+			n["v_c_k_max"] = vn.v_c_k_max;
+		}
 		n.SetStyle(YAML::EmitterStyle::Flow);
 		root["vn_diagram"] = n;
 	}
@@ -947,6 +957,14 @@ YAML::Node EncodeLoadCases(const LoadCasesSpec& spec) {
 		n["speed"] = c.speed;
 		n["density"] = c.density;
 		n["load_factor"] = c.load_factor;
+		if (c.anchor.IsSet()) {
+			YAML::Node a;
+			a["speed"] = c.anchor.speed;
+			a["load"] = c.anchor.load;
+			if (c.anchor.load == "value") a["load_value"] = c.anchor.load_value;
+			a.SetStyle(YAML::EmitterStyle::Flow);
+			n["anchor"] = a;
+		}
 		if (!c.control_entity.empty()) {
 			YAML::Node ctl;
 			ctl["entity"] = c.control_entity;
@@ -1024,6 +1042,12 @@ LoadCasesSpec DecodeLoadCases(const YAML::Node& node) {
 			if (a.IsScalar() && a.as<std::string>() == "auto") d.area_auto = true;
 			else { d.area_auto = false; d.area = a.as<double>(); }
 		}
+		if (vn["speeds_from_va"]) d.speeds_from_va = vn["speeds_from_va"].as<bool>();
+		if (vn["v_d_ratio"]) d.v_d_ratio = vn["v_d_ratio"].as<double>();
+		if (vn["v_ne_ratio"]) d.v_ne_ratio = vn["v_ne_ratio"].as<double>();
+		if (vn["v_c_k"]) d.v_c_k = vn["v_c_k"].as<double>();
+		if (vn["v_c_k_min"]) d.v_c_k_min = vn["v_c_k_min"].as<double>();
+		if (vn["v_c_k_max"]) d.v_c_k_max = vn["v_c_k_max"].as<double>();
 	}
 	if (const YAML::Node aero = node["aero"]) {
 		if (!aero.IsSequence()) throw std::invalid_argument("load_cases.aero must be a sequence");
@@ -1035,6 +1059,12 @@ LoadCasesSpec DecodeLoadCases(const YAML::Node& node) {
 			if (n["speed"]) c.speed = n["speed"].as<double>();
 			if (n["density"]) c.density = n["density"].as<double>();
 			if (n["load_factor"]) c.load_factor = n["load_factor"].as<double>();
+			if (const YAML::Node a = n["anchor"]) {
+				if (!a.IsMap()) throw std::invalid_argument(what + ": anchor must be {speed, load}");
+				if (a["speed"]) c.anchor.speed = a["speed"].as<std::string>();
+				if (a["load"]) c.anchor.load = a["load"].as<std::string>();
+				if (a["load_value"]) c.anchor.load_value = a["load_value"].as<double>();
+			}
 			if (const YAML::Node ctl = n["control"]) {
 				if (!ctl.IsMap()) throw std::invalid_argument(what + ": control must be {entity, flap}");
 				if (ctl["entity"]) c.control_entity = ctl["entity"].as<std::string>();

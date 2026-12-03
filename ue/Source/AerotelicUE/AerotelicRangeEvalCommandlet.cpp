@@ -101,6 +101,23 @@ namespace
 
 	std::string Utf8(const FString& S) { return std::string(TCHAR_TO_UTF8(*S)); }
 
+	// The largest wing's planform area (both halves) in SI -- the V-n
+	// diagram's reference area (Matt, 2026-12-02), distinct from the sum of
+	// all lifting surfaces that the aero coefficients use.
+	double LargestWingAreaSI(const TArray<AAerotelicEntityActor*>& Entities, const aerotelic::UnitSystem& Units)
+	{
+		const double Scale = AAerotelicEntityActor::GetModelScale();
+		double Largest = 0.0;
+		for (AAerotelicEntityActor* E : Entities)
+		{
+			if (E == nullptr || E->GetEntityType() != EntityType::Wing) continue;
+			const aerotelic::WingModel* W = E->GetModelAs<aerotelic::WingModel>();
+			if (W == nullptr) continue;
+			Largest = std::max(Largest, W->planform().PlanformArea() * Scale * Scale);
+		}
+		return Largest * Units.AreaToSI();
+	}
+
 	// ---- the design: the wing's planform anchored on its quarter-chord line ----
 
 	aerotelic::NurbsSpec PolylineCurve(const std::vector<double>& Etas, const std::vector<double>& Values)
@@ -704,19 +721,36 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 		Result->SetObjectField(TEXT("airframe"), J);
 	}
 
-	// ---- 3. the V-n cases for this weight ----
+	// ---- 3. the parametric V-n envelope (2026-12-02: follows the weight) ----
 	aerotelic::LoadCasesSpec LC = Doc->GetLoadCases();
-	const aerotelic::VnDiagramSpec& Vn = LC.vn;
-	const double VA = aerotelic::VnDiagramSpec::StallSpeed(Vn.cl_max, Vn.n_max, Vn.density, Weight, AreaSI);
-	const double VNeg = aerotelic::VnDiagramSpec::StallSpeed(Vn.cl_min, Vn.n_min, Vn.density, Weight, AreaSI);
-	const double Factor = NumberOr(ObjectOr(Design, TEXT("cases")), TEXT("speed_factor"), 1.5);
-	if (!(VA > 0.0) || !(VNeg > 0.0)) return Finish(1, FString::Printf(TEXT("the V-n stall speeds could not be computed (V_A %.3f, negative %.3f)"), VA, VNeg));
-	struct FVnCase { FString Name; double Speed, N; };
-	const TArray<FVnCase> VnCases{ { TEXT("Case 1"), VA, Vn.n_max }, { TEXT("Case 2"), Factor * VA, Vn.n_max }, { TEXT("Case 3"), Factor * VA, Vn.n_min }, { TEXT("Case 4"), VNeg, Vn.n_min } };
-	UE_LOG(LogAerotelicRangeEval, Display, TEXT("V-n for W = %.2f N, S = %.4f m2: V_A %.3f m/s (CL_max %.3g, n %.3g), negative stall at n_min %.3f m/s (CL_min %.3g, n %.3g); V_ne %.3g"),
-		Weight, AreaSI, VA, Vn.cl_max, Vn.n_max, VNeg, Vn.cl_min, Vn.n_min, Vn.v_ne);
-	// The control and the names: the file's first aero case, else the
-	// design's "control".
+	aerotelic::VnDiagramSpec& Vn = LC.vn;
+	Vn.speeds_from_va = true;   // the optimisation always drives the parametric envelope
+	if (const TSharedPtr<FJsonObject> VnJson = ObjectOr(Design, TEXT("vn")))
+	{
+		Vn.cl_max = NumberOr(VnJson, TEXT("cl_max"), Vn.cl_max);
+		Vn.cl_min = NumberOr(VnJson, TEXT("cl_min"), Vn.cl_min);
+		Vn.n_max = NumberOr(VnJson, TEXT("n_max"), Vn.n_max);
+		Vn.n_min = NumberOr(VnJson, TEXT("n_min"), Vn.n_min);
+		Vn.density = NumberOr(VnJson, TEXT("density"), Vn.density);
+		Vn.v_d_ratio = NumberOr(VnJson, TEXT("v_d_ratio"), Vn.v_d_ratio);
+		Vn.v_ne_ratio = NumberOr(VnJson, TEXT("v_ne_ratio"), Vn.v_ne_ratio);
+		Vn.v_c_k_min = NumberOr(VnJson, TEXT("k_min"), Vn.v_c_k_min);
+		Vn.v_c_k_max = NumberOr(VnJson, TEXT("k_max"), Vn.v_c_k_max);
+	}
+	// The cruise ratio k = V_C / V_A: the optimiser's variable, clamped to the band.
+	Vn.v_c_k = FMath::Clamp(NumberOr(ObjectOr(Design, TEXT("cruise")), TEXT("k"), Vn.v_c_k), Vn.v_c_k_min, Vn.v_c_k_max);
+	// The reference area for CL_max, and therefore the whole envelope: the
+	// LARGEST wing's planform (Matt, 2026-12-02), not the sum of lifting
+	// surfaces the aero coefficients use.
+	double WingAreaSI = LargestWingAreaSI(Panelable, Doc->GetUnits());
+	if (!(WingAreaSI > 0.0)) WingAreaSI = AreaSI;
+	const aerotelic::VnSpeeds Speeds = aerotelic::ResolveVnSpeeds(Vn, Weight, WingAreaSI);
+	if (!(Speeds.v_a > 0.0) || !(Speeds.v_a_negative > 0.0))
+		return Finish(1, FString::Printf(TEXT("the V-n stall speeds could not be computed (V_A %.3f, negative %.3f)"), Speeds.v_a, Speeds.v_a_negative));
+	UE_LOG(LogAerotelicRangeEval, Display, TEXT("V-n for W = %.2f N, wing S = %.4f m2: V_A %.3f, V_D %.3f, V_ne %.3f, V_C %.3f (k %.3f, cruise C_L %.4f); negative stall %.3f m/s"),
+		Weight, WingAreaSI, Speeds.v_a, Speeds.v_d, Speeds.v_ne, Speeds.v_c, Speeds.k_c, Vn.CruiseLiftCoefficient(Speeds.k_c), Speeds.v_a_negative);
+
+	// The control, from the file's first aero case or the design.
 	std::string ControlEntity, ControlFlap;
 	if (!LC.aero.empty()) { ControlEntity = LC.aero[0].control_entity; ControlFlap = LC.aero[0].control_flap; }
 	if (const TSharedPtr<FJsonObject> Ctl = ObjectOr(Design, TEXT("control")))
@@ -724,39 +758,55 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 		ControlEntity = Utf8(StringOr(Ctl, TEXT("entity"), UTF8_TO_TCHAR(ControlEntity.c_str())));
 		ControlFlap = Utf8(StringOr(Ctl, TEXT("flap"), UTF8_TO_TCHAR(ControlFlap.c_str())));
 	}
+	// The five cases: four structural corners anchored to V_A and V_D, and the
+	// cruise at V_C (n = 1) -- the aero operating point AND a required FEA
+	// constraint (Matt, 2026-12-02).
+	struct FAnchorDef { FString Name; const char* Speed; const char* Load; bool bCruise; };
+	const TArray<FAnchorDef> Defs{
+		{ TEXT("Case 1"), "VA", "n_max", false },
+		{ TEXT("Case 2"), "VD", "n_max", false },
+		{ TEXT("Case 3"), "VD", "n_min", false },
+		{ TEXT("Case 4"), "VAN", "n_min", false },
+		{ TEXT("Cruise"), "VC", "one", true },
+	};
 	{
 		std::vector<aerotelic::AeroLoadCaseSpec> Aero;
-		for (int32 i = 0; i < VnCases.Num(); ++i)
+		for (const FAnchorDef& D : Defs)
 		{
 			aerotelic::AeroLoadCaseSpec A;
-			if (i < (int32)LC.aero.size()) A = LC.aero[i];
-			A.name = i < (int32)LC.aero.size() ? LC.aero[i].name : Utf8(VnCases[i].Name);
-			A.speed = VnCases[i].Speed;
+			A.name = Utf8(D.Name);
 			A.density = Vn.density;
-			A.load_factor = VnCases[i].N;
+			A.anchor.speed = D.Speed;
+			A.anchor.load = D.Load;
 			A.control_entity = ControlEntity;
 			A.control_flap = ControlFlap;
-			A.bodies.clear();
 			for (const FString& B : BodyNames) { aerotelic::LoadCaseBody LB; LB.entity = Utf8(BoolName); LB.body = Utf8(B); A.bodies.push_back(LB); }
 			Aero.push_back(A);
 		}
 		LC.aero = Aero;
-		Doc->SetLoadCases(LC);
+		Doc->SetLoadCases(LC);   // design.yaml then carries the parametric envelope
 	}
+	TArray<aerotelic::ResolvedAeroCase> Resolved;
+	for (const aerotelic::AeroLoadCaseSpec& A : LC.aero) Resolved.Add(aerotelic::ResolveAeroCase(A, Vn, Speeds));
 	{
 		TSharedPtr<FJsonObject> J = MakeShared<FJsonObject>();
-		J->SetNumberField(TEXT("v_a"), VA);
-		J->SetNumberField(TEXT("v_stall_negative"), VNeg);
-		J->SetNumberField(TEXT("v_stall"), aerotelic::VnDiagramSpec::StallSpeed(Vn.cl_max, 1.0, Vn.density, Weight, AreaSI));
+		J->SetNumberField(TEXT("v_a"), Speeds.v_a);
+		J->SetNumberField(TEXT("v_a_negative"), Speeds.v_a_negative);
+		J->SetNumberField(TEXT("v_c"), Speeds.v_c);
+		J->SetNumberField(TEXT("v_d"), Speeds.v_d);
+		J->SetNumberField(TEXT("v_ne"), Speeds.v_ne);
+		J->SetNumberField(TEXT("k_c"), Speeds.k_c);
+		J->SetNumberField(TEXT("v_stall"), aerotelic::VnDiagramSpec::StallSpeed(Vn.cl_max, 1.0, Vn.density, Weight, WingAreaSI));
+		J->SetNumberField(TEXT("cruise_cl"), Vn.CruiseLiftCoefficient(Speeds.k_c));
 		J->SetNumberField(TEXT("cl_max"), Vn.cl_max);
 		J->SetNumberField(TEXT("cl_min"), Vn.cl_min);
 		J->SetNumberField(TEXT("n_max"), Vn.n_max);
 		J->SetNumberField(TEXT("n_min"), Vn.n_min);
-		J->SetNumberField(TEXT("v_ne"), Vn.v_ne);
+		J->SetNumberField(TEXT("wing_area_si"), WingAreaSI);
 		Result->SetObjectField(TEXT("vn"), J);
 	}
 
-	// ---- 4. the trims ----
+	// ---- 4-6. trim and FEA each case; the cruise also gives the span loading ----
 	const TSharedPtr<FJsonObject> Tolerances = ObjectOr(Design, TEXT("tolerances"));
 	const TSharedPtr<FJsonObject> TrimStart = ObjectOr(Design, TEXT("trim_start"));
 	AerotelicAeroTrim::FControl Control;
@@ -801,68 +851,68 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 		return Cond;
 	};
 
-	TArray<TSharedPtr<FJsonValue>> CasesJson;
-	TArray<TSharedPtr<FAerotelicAeroLoadCase>> Fields;
-	TArray<FTrimOut> Trims;
-	for (int32 i = 0; i < VnCases.Num(); ++i)
+	// TACS availability, once.
+	TSharedPtr<AerotelicFeaCase::FState> S;
+	FString FeaWhy;
+	if (!bNoFea)
 	{
-		const FString Name = UTF8_TO_TCHAR(LC.aero[i].name.c_str());
-		AerotelicAeroTrim::FCondition Cond = MakeCondition(Name, VnCases[i].Speed, VnCases[i].N);
+		if (!AerotelicStructuralFea::IsAvailable(AerotelicStructuralFea::EBackend::Tacs, FeaWhy))
+		{
+			UE_LOG(LogAerotelicRangeEval, Error, TEXT("TACS is not available: %s"), *FeaWhy);
+			Result->SetStringField(TEXT("fea_unavailable"), FeaWhy);
+		}
+		else
+		{
+			S = MakeShared<AerotelicFeaCase::FState>();
+			S->Status = [](const FText& T) { UE_LOG(LogAerotelicRangeEval, Display, TEXT("  fea: %s"), *T.ToString()); };
+			S->Units = Doc->GetUnits();
+			S->Backend = AerotelicStructuralFea::EBackend::Tacs;
+			S->bSmoke = true;
+			AerotelicFeaCase::FillOptions(S.ToSharedRef(), AerotelicFeaCase::AnalysableChoices());
+		}
+	}
+
+	TArray<TSharedPtr<FJsonValue>> CasesJson;   // the four structural corners (the cruise goes under "cruise")
+	for (int32 i = 0; i < Defs.Num(); ++i)
+	{
+		const FString Name = Defs[i].Name;
+		const bool bCruise = Defs[i].bCruise;
+		if (bCruise && bNoCruise) continue;
+		AerotelicAeroTrim::FCondition Cond = MakeCondition(Name, Resolved[i].speed, Resolved[i].load_factor);
 		Setup.ReynoldsPerLength = Cond.Speed / Nu * Doc->GetUnits().LengthToSI();
 		FTrimOut T = RunTrim(Setup, Cond, Doc->GetUnits());
 		TSharedPtr<FJsonObject> J = TrimJson(T);
 		J->SetStringField(TEXT("name"), Name);
 		J->SetNumberField(TEXT("speed"), Cond.Speed);
 		J->SetNumberField(TEXT("load_factor"), Cond.LoadFactor);
+		if (bCruise)
+		{
+			J->SetNumberField(TEXT("reynolds_per_length"), Setup.ReynoldsPerLength);
+			J->SetNumberField(TEXT("nu"), Nu);
+			J->SetNumberField(TEXT("k_c"), Speeds.k_c);
+			if (T.bOk) SpanLoadingJson(*T.Best, (int32)NumberOr(ObjectOr(Design, TEXT("cruise")), TEXT("bins"), 40.0), J);
+		}
 		TSharedPtr<FAerotelicAeroLoadCase> Field;
 		if (T.bOk)
 		{
 			AerotelicAeroTrim::FOutcome O;
-			O.bOk = true;
-			O.bConverged = T.bConverged;
-			O.Weight = T.Weight;
-			O.CLRequired = T.CLRequired;
-			O.DynamicPressure = T.Q;
-			O.ReferenceAreaSI = T.AreaSI;
-			O.LiftErrorFraction = T.LiftError;
+			O.bOk = true; O.bConverged = T.bConverged; O.Weight = T.Weight; O.CLRequired = T.CLRequired;
+			O.DynamicPressure = T.Q; O.ReferenceAreaSI = T.AreaSI; O.LiftErrorFraction = T.LiftError;
 			Field = AerotelicAeroTrim::MakeLoadCase(*T.Best, Setup, Name, T.Q, &Cond, &O);
 			Doc->SetAeroLoadCase(Field);
 		}
-		Fields.Add(Field);
-		Trims.Add(T);
-		CasesJson.Add(MakeShared<FJsonValueObject>(J));
-	}
-
-	// ---- 5. the structure under each case, on TACS ----
-	if (!bNoFea)
-	{
-		FString Why;
-		if (!AerotelicStructuralFea::IsAvailable(AerotelicStructuralFea::EBackend::Tacs, Why))
+		if (S.IsValid())
 		{
-			UE_LOG(LogAerotelicRangeEval, Error, TEXT("TACS is not available: %s"), *Why);
-			Result->SetStringField(TEXT("fea_unavailable"), Why);
-		}
-		else
-		{
-			TSharedRef<AerotelicFeaCase::FState> S = MakeShared<AerotelicFeaCase::FState>();
-			S->Status = [](const FText& T) { UE_LOG(LogAerotelicRangeEval, Display, TEXT("  fea: %s"), *T.ToString()); };
-			S->Units = Doc->GetUnits();
-			S->Backend = AerotelicStructuralFea::EBackend::Tacs;
-			S->bSmoke = true;
-			AerotelicFeaCase::FillOptions(S, AerotelicFeaCase::AnalysableChoices());
-			for (int32 i = 0; i < VnCases.Num(); ++i)
+			const FString Tag = bCruise ? FString(TEXT("cruise")) : FString::Printf(TEXT("case%d"), i + 1);
+			if (!Field.IsValid())
 			{
-				TSharedPtr<FJsonObject> J = CasesJson[i]->AsObject();
-				const FString Name = UTF8_TO_TCHAR(LC.aero[i].name.c_str());
-				const FString Tag = FString::Printf(TEXT("case%d"), i + 1);
-				if (!Fields[i].IsValid())
-				{
-					J->SetObjectField(TEXT("fea"), FeaJson(AerotelicStructuralFea::FResult(), FString(), TEXT("no trimmed state to load the structure with"), 0.0));
-					continue;
-				}
+				J->SetObjectField(TEXT("fea"), FeaJson(AerotelicStructuralFea::FResult(), FString(), TEXT("no trimmed state to load the structure with"), 0.0));
+			}
+			else
+			{
 				const double T0 = FPlatformTime::Seconds();
-				S->Modes = i == 0 ? static_cast<double>(Modes) : 0.0;
-				const TArray<FString> Missing = S->LoadAero(LC.aero[i], Fields[i]);
+				S->Modes = i == 0 ? static_cast<double>(Modes) : 0.0;   // the frequencies on Case 1 only (a property of mass and stiffness)
+				const TArray<FString> Missing = S->LoadAero(LC.aero[i], Field);
 				for (const FString& M : Missing) UE_LOG(LogAerotelicRangeEval, Warning, TEXT("  %s: body not found: %s"), *Name, *M);
 				FString Error;
 				AerotelicStructuralFea::FResult R;
@@ -881,7 +931,7 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 					for (const FString& N : S->Built->AeroNotes) UE_LOG(LogAerotelicRangeEval, Display, TEXT("  %s aero: %s"), *Name, *N);
 					UE_LOG(LogAerotelicRangeEval, Display, TEXT("  %s: %d nodes, %d skin faces, %d rib faces, %d regions, %d masses, %d ties, %d bars; mapped resultant (%.1f, %.1f, %.1f) N against n W %.1f N; solving on TACS..."),
 						*Name, (int32)S->Built->Nodes.size(), Req.ShellFaces.Num(), Req.RibFaces.Num(), Req.Regions.Num(), Req.Masses.Num(), Req.Ties.Num(), Req.Bars.Num(),
-						S->Built->AeroMap.Resultant.X, S->Built->AeroMap.Resultant.Y, S->Built->AeroMap.Resultant.Z, VnCases[i].N * Weight);
+						S->Built->AeroMap.Resultant.X, S->Built->AeroMap.Resultant.Y, S->Built->AeroMap.Resultant.Z, Resolved[i].load_factor * Weight);
 					if (!AerotelicStructuralFea::Run(Req, R, Error))
 					{
 						UE_LOG(LogAerotelicRangeEval, Error, TEXT("  %s: TACS failed: %s"), *Name, *Error);
@@ -905,24 +955,10 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 				J->SetObjectField(TEXT("fea"), F);
 			}
 		}
+		if (bCruise) Result->SetObjectField(TEXT("cruise"), J);
+		else CasesJson.Add(MakeShared<FJsonValueObject>(J));
 	}
 	Result->SetArrayField(TEXT("cases"), CasesJson);
-
-	// ---- 6. cruise ----
-	if (!bNoCruise)
-	{
-		const TSharedPtr<FJsonObject> Cruise = ObjectOr(Design, TEXT("cruise"));
-		const double VCruise = NumberOr(Cruise, TEXT("speed"), 20.0);
-		AerotelicAeroTrim::FCondition Cond = MakeCondition(TEXT("Cruise"), VCruise, 1.0);
-		Setup.ReynoldsPerLength = VCruise / Nu * Doc->GetUnits().LengthToSI();
-		FTrimOut T = RunTrim(Setup, Cond, Doc->GetUnits());
-		TSharedPtr<FJsonObject> J = TrimJson(T);
-		J->SetNumberField(TEXT("speed"), VCruise);
-		J->SetNumberField(TEXT("reynolds_per_length"), Setup.ReynoldsPerLength);
-		J->SetNumberField(TEXT("nu"), Nu);
-		if (T.bOk) SpanLoadingJson(*T.Best, (int32)NumberOr(Cruise, TEXT("bins"), 40.0), J);
-		Result->SetObjectField(TEXT("cruise"), J);
-	}
 
 	// ---- 7. the design as a project file ----
 	const FString Saved = FPaths::Combine(OutDir, TEXT("design.yaml"));

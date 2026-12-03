@@ -782,6 +782,25 @@ void ShowAerotelicLoadCasesDialog(TFunction<void(const FText&)> Status)
 		]
 		+ SScrollBox::Slot().Padding(0, 0, 0, 8)
 		[
+			// The parametric envelope (2026-12-02): V_D, V_ne and the cruise
+			// band as multiples of V_A, so the cases follow the planform.
+			MakeGroup(LOCTEXT("ParamGroup", "Parametric speeds (multiples of V_A)"),
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
+				[
+					SNew(SCheckBox)
+					.IsChecked_Lambda([D]() { return D->Spec.vn.speeds_from_va ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+					.OnCheckStateChanged_Lambda([D](ECheckBoxState St) { D->Spec.vn.speeds_from_va = St == ECheckBoxState::Checked; D->Commit(); D->RefreshEnvelope(); })
+					[ SNew(STextBlock).Text(LOCTEXT("SpeedsFromVa", "V_D and V_ne follow V_A; the cruise speed is a bounded ratio of V_A")) ]
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SNew(SBox).IsEnabled_Lambda([D]() { return D->Spec.vn.speeds_from_va; }) [ FormRow(LOCTEXT("VdRatio", "V_D / V_A:"), VnSpin(&aerotelic::VnDiagramSpec::v_d_ratio, 1.0, 5.0, 0.05, FText::GetEmpty()), 120.0f) ] ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SNew(SBox).IsEnabled_Lambda([D]() { return D->Spec.vn.speeds_from_va; }) [ FormRow(LOCTEXT("VneRatio", "V_ne / V_A:"), VnSpin(&aerotelic::VnDiagramSpec::v_ne_ratio, 1.0, 5.0, 0.05, FText::GetEmpty()), 120.0f) ] ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SNew(SBox).IsEnabled_Lambda([D]() { return D->Spec.vn.speeds_from_va; }) [ FormRow(LOCTEXT("VcKMin", "Cruise k_min:"), VnSpin(&aerotelic::VnDiagramSpec::v_c_k_min, 0.1, 5.0, 0.05, FText::GetEmpty()), 120.0f) ] ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SNew(SBox).IsEnabled_Lambda([D]() { return D->Spec.vn.speeds_from_va; }) [ FormRow(LOCTEXT("VcKMax", "Cruise k_max:"), VnSpin(&aerotelic::VnDiagramSpec::v_c_k_max, 0.1, 5.0, 0.05, FText::GetEmpty()), 120.0f) ] ]
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2) [ SNew(SBox).IsEnabled_Lambda([D]() { return D->Spec.vn.speeds_from_va; }) [ FormRow(LOCTEXT("VcK", "Cruise k:"), VnSpin(&aerotelic::VnDiagramSpec::v_c_k, 0.1, 5.0, 0.05, FText::GetEmpty()), 120.0f) ] ])
+		]
+		+ SScrollBox::Slot().Padding(0, 0, 0, 8)
+		[
 			MakeGroup(LOCTEXT("WeightGroup", "Weight and reference area"),
 				SNew(SVerticalBox)
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
