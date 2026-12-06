@@ -1,0 +1,14 @@
+{
+ "_comment": "Fixed entries every design carries for the range optimisation of my_drone. ONLY the boom/cowling skins (those bodies carry no material in the project) and the trim warm-starts (keyed to the project's own aero case names). Deliberately NO 'vn' or 'tolerances' block, so the run uses the project's own V-n envelope and trim settings from the Load Cases dialog.",
+ "skins": {
+  "Aft Boom/Main": {"thickness": 0.001, "like": "Wing/Main"},
+  "Front Boom/Main": {"thickness": 0.001, "like": "Wing/Main"},
+  "Front Motor Cowling/Main": {"thickness": 0.001, "like": "Wing/Main"},
+  "Aft Motor Cowling/Main": {"thickness": 0.001, "like": "Wing/Main"}
+ },
+ "trim_start": {
+  "Pull Up": {"alpha": 3.0, "delta": 0.0},
+  "Push Over": {"alpha": -3.0, "delta": 0.0},
+  "Cruise": {"alpha": 3.0, "delta": 0.0}
+ }
+}

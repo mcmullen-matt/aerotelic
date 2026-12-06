@@ -33,6 +33,9 @@ public:
 	TSharedPtr<FUICommandInfo> Airfoils;
 	TSharedPtr<FUICommandInfo> BooleanOperation;
 	TSharedPtr<FUICommandInfo> MaterialLibrary;
+	// Model > Optimization (2026-12-03): which design variables the range
+	// optimiser may change, and each one's min/max/baseline.
+	TSharedPtr<FUICommandInfo> Optimization;
 
 	// Analysis
 	TSharedPtr<FUICommandInfo> MassProperties;

@@ -1439,6 +1439,18 @@ YAML::Node EncodeEntity(const ProjectEntity& e) {
 		n["mirror_plane"] = plane;
 	}
 	n["placement"] = Encode(e.placement);
+	if (e.placement_anchor) {
+		YAML::Node a;
+		a["entity"] = e.placement_anchor->entity;
+		if (!e.placement_anchor->body.empty()) a["body"] = e.placement_anchor->body;
+		a["u"] = e.placement_anchor->u;
+		a["v"] = e.placement_anchor->v;
+		YAML::Node axes;
+		for (bool on : e.placement_anchor->axes) axes.push_back(on);
+		axes.SetStyle(YAML::EmitterStyle::Flow);
+		a["axes"] = axes;
+		n["placement"]["anchor"] = a;
+	}
 	YAML::Node model_node;
 	std::visit([&](const auto& spec) { model_node = Encode(spec); }, e.model);
 	n["model"] = model_node;
@@ -1477,6 +1489,20 @@ ProjectEntity DecodeEntity(const YAML::Node& node, std::vector<std::string>* ign
 		}
 	}
 	e.placement = DecodePlacement(node["placement"]);
+	if (const YAML::Node pl = node["placement"]) {
+		if (const YAML::Node a = pl["anchor"]) {
+			PlacementAnchor pa;
+			if (a["entity"]) pa.entity = a["entity"].as<std::string>();
+			if (a["body"]) pa.body = a["body"].as<std::string>();
+			if (a["u"]) pa.u = a["u"].as<double>();
+			if (a["v"]) pa.v = a["v"].as<double>();
+			if (a["axes"]) {
+				int i = 0;
+				for (const auto& ax : a["axes"]) { if (i < 3) pa.axes[i++] = ax.as<bool>(); }
+			}
+			if (!pa.entity.empty()) e.placement_anchor = pa;
+		}
+	}
 	const YAML::Node& model_node = node["model"];
 	switch (e.type) {
 		case EntityType::Wing: e.model = DecodeWingModelSpec(model_node); break;

@@ -124,6 +124,28 @@ struct ProjectBody {
 };
 using ProjectBooleanBody = ProjectBody;
 
+// A placement anchored to a point on another entity's surface (Transform
+// dialog, 2026-12-03). When set, the entity's translation is DERIVED from the
+// point at parametric surface coordinates (u, v) on `entity`'s body `body`, so
+// the body follows that point as the source reshapes. (u, v) are the loft's own
+// coordinates -- for a wing (span fraction, chord-curve parameter), for a
+// fuselage (length fraction, around) -- so they are scale-invariant and survive
+// a remesh; they are picked on the 3D view or typed. Serialised under
+// `placement: {anchor: {entity, body, u, v}}`; absent means the translation is
+// the authored absolute. The anchor is resolved to a translation at load and
+// whenever the dialog or the optimiser re-opens the project.
+struct PlacementAnchor {
+	std::string entity;   // the source entity, by scene name
+	std::string body;     // its body role name (empty = the first/only body)
+	double u = 0.0, v = 0.0;
+	// Which translation components the surface point drives (2026-12-03): a
+	// per-axis choice, so e.g. only Z follows the surface while X and Y stay
+	// the authored translation. Default all three (an older file with no
+	// `axes` key anchors every component, as the first version did).
+	std::array<bool, 3> axes{ {true, true, true} };
+	bool AnyAxis() const { return axes[0] || axes[1] || axes[2]; }
+};
+
 struct ProjectEntity {
 	std::string name;
 	EntityType type;
@@ -136,6 +158,9 @@ struct ProjectEntity {
 	std::array<double, 3> mirror_normal{0.0, 1.0, 0.0};
 	double mirror_offset = 0.0;
 	Placement placement{{0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, 0.0};
+	// When set, `placement.translation` is derived from this surface anchor on
+	// another entity (see PlacementAnchor); written under `placement.anchor`.
+	std::optional<PlacementAnchor> placement_anchor;
 	EntityModelSpec model;
 	// Display state, written only when it differs from how the entity was
 	// made (the Python app's rule: defaults and inherited values never

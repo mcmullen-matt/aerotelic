@@ -99,6 +99,23 @@ struct FAerotelicLayerView
 	int32 Section = INDEX_NONE;
 };
 
+// A surface anchor on the actor (Transform dialog, 2026-12-03): the UE mirror
+// of aerotelic::PlacementAnchor, carried here so it round-trips through
+// save/load and the dialog edits it without the actor header pulling in
+// project_yaml.hpp. When set, the document derives this entity's translation
+// from the point at (U, V) on `Entity`'s body `Body`.
+struct FAerotelicPlacementAnchor
+{
+	FString Entity;
+	FString Body;
+	double U = 0.0;
+	double V = 0.0;
+	// Which translation components (X, Y, Z) the surface point drives; the
+	// rest keep the authored translation. Default all three.
+	bool Axis[3] = { true, true, true };
+	bool AnyAxis() const { return Axis[0] || Axis[1] || Axis[2]; }
+};
+
 // One scene entity: a live aerotelic model (WingModel/FuselageModel/...)
 // rendered as a real tessellated mesh (BRepMesh_IncrementalMesh ->
 // UProceduralMeshComponent), with a wireframe-box fallback for the rare
@@ -391,6 +408,12 @@ public:
 	// of one overwrote them -- see the comment on Placement in ApplyPlacement.
 	aerotelic::Placement GetPlacement() const { return Placement; }
 
+	// The optional surface anchor (Transform dialog). The document resolves it
+	// to Placement.translation (ResolveSurfaceAnchors); the actor only stores it
+	// so it round-trips and the dialog can edit it. Unset = a plain translation.
+	const TOptional<FAerotelicPlacementAnchor>& GetPlacementAnchor() const { return PlacementAnchor; }
+	void SetPlacementAnchor(const TOptional<FAerotelicPlacementAnchor>& InAnchor) { PlacementAnchor = InAnchor; }
+
 	UPROPERTY(VisibleAnywhere, Category = "Aerotelic")
 	FString EntityName;
 
@@ -399,6 +422,9 @@ private:
 	// derived from it (ApplyPlacement) for the viewport's benefit and is
 	// never read back as the placement: that round-trip is lossy.
 	aerotelic::Placement Placement{{0.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, 0.0};
+	// The authored surface anchor, when the translation above is derived from
+	// another entity's surface rather than typed (see FAerotelicPlacementAnchor).
+	TOptional<FAerotelicPlacementAnchor> PlacementAnchor;
 
 	UPROPERTY(VisibleAnywhere, Category = "Aerotelic")
 	TObjectPtr<USceneComponent> ProxyRoot;

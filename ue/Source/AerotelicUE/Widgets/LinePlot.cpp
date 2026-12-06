@@ -90,6 +90,27 @@ void SAerotelicLinePlot::SetMessage(const FText& InMessage)
 	Invalidate(EInvalidateWidget::Paint);
 }
 
+void SAerotelicLinePlot::SetForcedRanges(TOptional<double> XMin, TOptional<double> XMax, TOptional<double> YMin, TOptional<double> YMax)
+{
+	ForcedXMin = XMin; ForcedXMax = XMax; ForcedYMin = YMin; ForcedYMax = YMax;
+	Invalidate(EInvalidateWidget::Paint);
+}
+
+FReply SAerotelicLinePlot::OnMouseButtonDown(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent)
+{
+	if (MouseEvent.GetEffectingButton() == EKeys::LeftMouseButton && OnClicked.IsBound() && LastPlotW > 1.0f)
+	{
+		const float LocalX = (float)MyGeometry.AbsoluteToLocal(MouseEvent.GetScreenSpacePosition()).X;
+		if (LocalX >= LastLeft && LocalX <= LastLeft + LastPlotW)
+		{
+			const double DataX = LastX0 + (LocalX - LastLeft) / LastPlotW * (LastX1 - LastX0);
+			OnClicked.Execute(DataX);
+			return FReply::Handled();
+		}
+	}
+	return FReply::Unhandled();
+}
+
 int32 SAerotelicLinePlot::OnPaint(const FPaintArgs& Args, const FGeometry& Geometry, const FSlateRect& MyCullingRect,
 	FSlateWindowElementList& Out, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const
 {
@@ -160,6 +181,9 @@ int32 SAerotelicLinePlot::OnPaint(const FPaintArgs& Args, const FGeometry& Geome
 	};
 	double X0 = Range.Min.X, X1 = Range.Max.X, Y0 = Range.Min.Y, Y1 = Range.Max.Y, YStep = 1.0;
 	if (X1 - X0 < 1e-12) { const double D = FMath::Max(FMath::Abs(X0) * 0.1, 0.5); X0 -= D; X1 += D; }
+	if (ForcedXMin.IsSet()) X0 = ForcedXMin.GetValue();
+	if (ForcedXMax.IsSet()) X1 = ForcedXMax.GetValue();
+	if (X1 - X0 < 1e-9) X1 = X0 + 1.0;
 	const double XStep = NiceStep(X1 - X0, TargetTicks);
 	double R0 = 0.0, R1 = 1.0, RStep = 1.0;
 	if (bRight && bIndependentRight)
@@ -201,6 +225,10 @@ int32 SAerotelicLinePlot::OnPaint(const FPaintArgs& Args, const FGeometry& Geome
 	else
 	{
 		NiceRange(Y0, Y1, YStep);
+		if (ForcedYMin.IsSet()) Y0 = ForcedYMin.GetValue();
+		if (ForcedYMax.IsSet()) Y1 = ForcedYMax.GetValue();
+		if (Y1 - Y0 < 1e-9) Y1 = Y0 + 1.0;
+		YStep = NiceStep(Y1 - Y0, TargetTicks);
 	}
 	// The first tick at or above the bottom of each range (the bottom
 	// itself when the range is snapped to its ticks).
@@ -217,6 +245,8 @@ int32 SAerotelicLinePlot::OnPaint(const FPaintArgs& Args, const FGeometry& Geome
 	const double Top = (Title.IsEmpty() ? 6.0 : LineH + 10.0) + ((YLabel.IsEmpty() && (!bRight || YRightLabel.IsEmpty())) ? 0.0 : LineH + 2.0);
 	const double Bottom = LineH + 6.0 + (XLabel.IsEmpty() ? 0.0 : LineH + 2.0);
 	const double PlotW = FMath::Max(Size.X - Left - Right, 10.0), PlotH = FMath::Max(Size.Y - Top - Bottom, 10.0);
+	// Remember the x mapping so a click can be turned back into a data x.
+	LastX0 = X0; LastX1 = X1; LastLeft = static_cast<float>(Left); LastPlotW = static_cast<float>(PlotW);
 	// Inverted: the axis's top is its minimum (a Cp plot's suction peak up).
 	auto Map = [&](double X, double Y)
 	{

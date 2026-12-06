@@ -1,0 +1,112 @@
+{
+	"variables": [
+		{
+			"path": "entities[name=Wing].placement.anchor.u"
+		},
+		{
+			"path": "entities[name=Wing].placement.anchor.v"
+		},
+		{
+			"path": "entities[name=Wing].bodies[name=Main].skin_thickness"
+		},
+		{
+			"path": "entities[name=Wing].bodies[name=Flap 2].skin_thickness"
+		},
+		{
+			"path": "entities[name=Wing].bodies[name=Flap 2 (port)].skin_thickness"
+		},
+		{
+			"path": "entities[name=Fuselage].model.length"
+		},
+		{
+			"path": "entities[name=Fuselage].bodies[name=Main].skin_thickness"
+		},
+		{
+			"path": "entities[name=VT].bodies[name=Flap 1].skin_thickness"
+		},
+		{
+			"path": "entities[name=HT].bodies[name=Flap 1 (port)].skin_thickness"
+		},
+		{
+			"path": "entities[name=HT].bodies[name=Flap 1].skin_thickness"
+		},
+		{
+			"path": "entities[name=HT].bodies[name=Main].skin_thickness"
+		},
+		{
+			"path": "entities[name=HT].model.planform.semi_span"
+		},
+		{
+			"path": "entities[name=HT].model.planform.le_curve.poles[0][1]"
+		},
+		{
+			"path": "entities[name=HT].model.planform.le_curve.poles[1][1]"
+		},
+		{
+			"path": "entities[name=HT].model.planform.te_curve.poles[0][1]"
+		},
+		{
+			"path": "entities[name=HT].model.planform.te_curve.poles[1][1]"
+		},
+		{
+			"path": "entities[name=HT].model.planform.twist_curve.poles[1][1]"
+		},
+		{
+			"path": "entities[name=HT].model.planform.twist_curve.poles[0][1]"
+		},
+		{
+			"path": "entities[name=Wing].model.planform.semi_span"
+		},
+		{
+			"path": "entities[name=Wing].model.planform.le_curve.poles[1][1]"
+		},
+		{
+			"path": "entities[name=Wing].model.planform.le_curve.poles[0][1]"
+		},
+		{
+			"path": "entities[name=Wing].model.planform.te_curve.poles[0][1]"
+		},
+		{
+			"path": "entities[name=Wing].model.planform.te_curve.poles[1][1]"
+		},
+		{
+			"path": "entities[name=Wing].model.planform.te_curve.poles[2][1]"
+		},
+		{
+			"path": "entities[name=Wing].model.planform.twist_curve.poles[0][1]"
+		},
+		{
+			"path": "entities[name=Wing].model.planform.twist_curve.poles[1][1]"
+		},
+		{
+			"path": "entities[name=Wing].model.planform.twist_curve.poles[2][1]"
+		},
+		{
+			"path": "entities[name=Wing].model.structure.ribs.thickness"
+		},
+		{
+			"path": "entities[name=Wing].model.structure.spars[name=Front spar].eta_root"
+		},
+		{
+			"path": "entities[name=Wing].model.structure.spars[name=Front spar].eta_tip"
+		},
+		{
+			"path": "entities[name=Wing].model.structure.spars[name=Rear spar].eta_tip"
+		},
+		{
+			"path": "entities[name=Wing].model.structure.spars[name=Rear spar].thickness"
+		}
+	],
+	"constraints": [
+		{
+			"function": "ht_volume",
+			"min": 0.71999999999999997,
+			"max": 1.0800000000000001
+		},
+		{
+			"function": "vt_volume",
+			"min": 0.064000000000000001,
+			"max": 0.096000000000000002
+		}
+	]
+}

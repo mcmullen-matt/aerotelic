@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Subsystems/EngineSubsystem.h"
 #include "Containers/Ticker.h"
+#include "HAL/PlatformProcess.h"
 #include <memory>
 
 #include "aerotelic/project_yaml.hpp"
@@ -59,8 +60,37 @@ public:
 	// Save/Open without a native file picker in the loop.
 	bool SaveProjectToPath(const FString& Path);
 
+	// ---- surface anchors (Transform dialog, 2026-12-03) ----
+	// A placement anchored to a point on another entity's surface. (u, v) are
+	// the source loft's own coordinates (a wing's span fraction and chord-curve
+	// parameter), picked on the 3D view or typed; the driven entity's
+	// translation is set to the full-scale point they name. Wing sources only
+	// for now (they carry the per-vertex (u, v) these need); false otherwise.
+
+	// The full-scale world-over-scale point at (U, V) on Source's body Body
+	// (empty = the first body). The point an anchor resolves to.
+	bool SurfaceAnchorPoint(const AAerotelicEntityActor* Source, const FString& Body, double U, double V, FVector& OutPoint) const;
+	// Invert a world-space view ray to the (Body, U, V) of the nearest surface
+	// hit on Source (for the dialog's mouse pick). False if the ray misses.
+	bool PickSurfaceUV(const AAerotelicEntityActor* Source, const FVector& RayOrigin, const FVector& RayDir, FString& OutBody, double& OutU, double& OutV) const;
+	// Resolve Driven's PlacementAnchor to a translation and apply it. False (with
+	// OutError) if the source is missing or the (u, v) cannot be resolved.
+	bool ResolveSurfaceAnchor(AAerotelicEntityActor* Driven, FString& OutError);
+	// Whether an entity can be an anchor SOURCE (a built wing with surface params).
+	static bool CanAnchorToSource(const AAerotelicEntityActor* Source);
+
 	bool HasCurrentPath() const { return !CurrentPath.IsEmpty(); }
 	FString GetCurrentPath() const { return CurrentPath; }
+
+	// ---- the range optimisation run (Model > Optimization, 2026-12-04) ----
+	// The driver (ue/tools/range_opt.py) runs for hours as a detached child; the
+	// handle lives here, not on the dialog, so the run survives the dialog being
+	// closed and a re-opened dialog reconnects to it. Launch builds the command;
+	// IsOptimizationRunning polls (and tidies the handle when the run ends).
+	bool StartOptimization(const FString& Exe, const FString& Params, const FString& WorkingDir, const FString& OutDir, FString& OutError);
+	bool IsOptimizationRunning();
+	void StopOptimization();
+	const FString& OptimizationOutDir() const { return OptOutDir; }
 
 	// The project's units (Geometry -> Units; aerotelic/units.hpp): what
 	// every typed length and mass means. Changing them converts nothing --
@@ -228,8 +258,11 @@ public:
 	// itself is left alone (the panel keeps editing it). False with
 	// OutError, and the entity as it was, if the draft cannot be built.
 	bool ApplyEntityModel(AAerotelicEntityActor* Entity, const aerotelic::ISolidModel& Draft, FString& OutError);
-	// True if Entity is a boolean result built on Other.
-	static bool DependsOn(const AAerotelicEntityActor* Entity, const AAerotelicEntityActor* Other);
+	// True if Entity is built on Other: a boolean result over it (directly or
+	// through another result), or an entity whose surface anchor is on it
+	// (directly or up a chain of anchors/booleans). Not static any more: the
+	// anchor walk needs the scene list to look the source up by name.
+	bool DependsOn(const AAerotelicEntityActor* Entity, const AAerotelicEntityActor* Other) const;
 
 	// Removes Entity and every boolean result that depends on it (the
 	// feature tree's cascading remove).
@@ -376,6 +409,17 @@ private:
 	int32 RebuildTotal = 0;
 	int32 RebuildDone = 0;
 	static constexpr double kStructureSettleSeconds = 0.3;
+	// Set while QueueDependentRebuilds is re-resolving surface anchors: each
+	// ResolveSurfaceAnchor -> ApplyPlacement re-fires OnEntityGeometryChanged,
+	// and the top-level pass has already queued the whole subtree, so the
+	// re-entrant call is swallowed -- this is what stops the recursion.
+	bool bPropagatingAnchors = false;
+	// The running optimisation driver (range_opt.py) and its output folder.
+	FProcHandle OptProc;
+	FString OptOutDir;
+	// DependsOn's recursion over anchor + boolean edges, with a visited set so a
+	// malformed file cannot loop it.
+	bool DependsOnImpl(const AAerotelicEntityActor* Entity, const AAerotelicEntityActor* Other, TSet<const AAerotelicEntityActor*>& Seen) const;
 	void OnEntityGeometryChanged(AAerotelicEntityActor* Entity);
 	void OnEntityBodyStructureChanged(AAerotelicEntityActor* Entity, const FString& Role, bool bGeometry);
 	// Queues what is built over Entity: the boolean results over it and the

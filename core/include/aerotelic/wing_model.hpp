@@ -132,6 +132,29 @@ NurbsSpec LinearCurveSpec(double y0, double y1);
 
 std::unique_ptr<Planform> MakePlanform(const PlanformSpec& spec);
 
+// Mean aerodynamic chord and the chord-weighted mean quarter-chord point of a
+// planform -- the quantities a tail-volume coefficient needs. There is no
+// single "chord" for a tapered/NURBS planform, so the MAC is the standard
+// area-weighted definition mac = (integral c(eta)^2 d eta) / (integral c(eta)
+// d eta) over the span fraction eta in [0,1] (the semi-span cancels, so this
+// is a pure shape quantity in the planform's own length units). The
+// quarter-chord point is the chord-weighted mean of each section's c/4 point
+// placed by AirfoilCoordsToXyz, i.e. the aerodynamic centre assuming a
+// section AC at the quarter chord; it is returned in the wing MODEL-LOCAL
+// frame (the caller applies the entity transform to reach world/replica
+// coordinates). Both are computed from the base-class virtuals (ChordAt,
+// AirfoilCoordsToXyz), so they work for trapezoidal, double-trapezoid and
+// NURBS planforms alike. qc_x/qc_y/qc_z come from ONE half of a mirrored
+// surface; the x-component (all a longitudinal arm needs) is identical on
+// both halves.
+struct MacGeometry {
+	double mac = 0.0;   // mean aerodynamic chord, model-local units
+	double qc_x = 0.0;  // chord-weighted mean quarter-chord point, model-local frame
+	double qc_y = 0.0;
+	double qc_z = 0.0;
+};
+MacGeometry ComputeMacGeometry(const Planform& planform, int n = 201);
+
 class TrapPlanform : public Planform {
 public:
 	explicit TrapPlanform(const PlanformSpec& spec);

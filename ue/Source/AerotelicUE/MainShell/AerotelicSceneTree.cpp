@@ -925,11 +925,15 @@ void SAerotelicSceneTree::DeleteEntity(AAerotelicEntityActor* Entity)
 		return;
 	}
 	const FString Name = Entity->EntityName;
-	// Boolean results built on this go with it; say so.
+	// Boolean results built on this go with it; say so. (An entity merely
+	// surface-anchored to it is NOT destroyed -- it keeps its placement and
+	// loses the link -- so it is deliberately not listed here.)
 	TArray<FString> Dependents;
 	for (const TWeakObjectPtr<AAerotelicEntityActor>& Other : Doc->GetEntities())
 	{
-		if (Other.IsValid() && Other.Get() != Entity && UAerotelicDocumentSubsystem::DependsOn(Other.Get(), Entity))
+		if (Other.IsValid() && Other.Get() != Entity
+			&& Other->GetEntityType() == aerotelic::project_yaml::EntityType::Boolean
+			&& Doc->DependsOn(Other.Get(), Entity))
 		{
 			Dependents.Add(Other->EntityName);
 		}

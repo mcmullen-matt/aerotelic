@@ -323,6 +323,10 @@ namespace
 
 void UAerotelicDocumentSubsystem::OnEntityGeometryChanged(AAerotelicEntityActor* Entity)
 {
+	// Re-entrant: our own anchor re-resolve (below) moves each driven body with
+	// ApplyPlacement, which fires this again. The top-level pass has already
+	// queued the whole dependent subtree, so swallow the re-entrant call.
+	if (bPropagatingAnchors) return;
 	QueueDependentRebuilds(Entity);
 }
 
@@ -402,6 +406,27 @@ void UAerotelicDocumentSubsystem::QueueDependentRebuilds(const AAerotelicEntityA
 	if (Entity == nullptr)
 	{
 		return;
+	}
+	// Surface anchors: re-place every entity whose anchor source is Entity
+	// (directly or up a chain) BEFORE queuing the booleans over them, so a fuse
+	// rebuilds from the moved geometry. Entities is source-before-driven order
+	// (CanMoveEntity keeps it so once anchors are DependsOn edges), so a single
+	// forward sweep settles a chain A<-B<-C: B is re-placed before C reads it.
+	// Each re-place is synchronous; the booleans are only queued (one-per-tick),
+	// so all driven bodies are final before the first boolean rebuilds. The
+	// guard makes the re-entrant OnEntityGeometryChanged a no-op (no recursion).
+	if (!bStructuresOnly && !bPropagatingAnchors)
+	{
+		bPropagatingAnchors = true;
+		for (auto& Weak : Entities)
+		{
+			if (!Weak.IsValid() || Weak.Get() == Entity) continue;
+			if (!Weak->GetPlacementAnchor().IsSet()) continue;
+			if (!DependsOn(Weak.Get(), Entity)) continue;
+			FString Err;
+			ResolveSurfaceAnchor(Weak.Get(), Err);
+		}
+		bPropagatingAnchors = false;
 	}
 	// Entities is in build order -- a boolean result comes after its
 	// operands -- so walking it gives the queue its dependency order for
@@ -855,10 +880,24 @@ void UAerotelicDocumentSubsystem::RemoveEntity(AAerotelicEntityActor* Entity)
 	TArray<AAerotelicEntityActor*> Dependents;
 	for (auto& Weak : Entities)
 	{
-		if (Weak.IsValid() && Weak.Get() != Entity && DependsOn(Weak.Get(), Entity))
+		if (Weak.IsValid() && Weak.Get() != Entity && Weak->GetEntityType() == EntityType::Boolean && DependsOn(Weak.Get(), Entity))
 		{
 			Dependents.Add(Weak.Get());
 		}
+	}
+	// An entity whose surface anchor is on what is about to vanish keeps its
+	// last resolved placement but loses the live link -- it is NOT destroyed
+	// (a nacelle anchored to a wing survives the wing's deletion, un-anchored).
+	for (auto& Weak : Entities)
+	{
+		if (!Weak.IsValid() || Weak.Get() == Entity || !Weak->GetPlacementAnchor().IsSet()) continue;
+		bool bIntoRemoved = DependsOn(Weak.Get(), Entity);
+		for (AAerotelicEntityActor* D : Dependents)
+		{
+			if (bIntoRemoved) break;
+			if (DependsOn(Weak.Get(), D)) bIntoRemoved = true;
+		}
+		if (bIntoRemoved) Weak->SetPlacementAnchor(TOptional<FAerotelicPlacementAnchor>());
 	}
 	if (SelectedEntity.Get() == Entity)
 	{
@@ -954,15 +993,41 @@ FString UAerotelicDocumentSubsystem::NextBooleanName() const
 	return Candidate;
 }
 
-bool UAerotelicDocumentSubsystem::DependsOn(const AAerotelicEntityActor* Entity, const AAerotelicEntityActor* Other)
+bool UAerotelicDocumentSubsystem::DependsOn(const AAerotelicEntityActor* Entity, const AAerotelicEntityActor* Other) const
 {
-	if (Entity == nullptr || Other == nullptr || Entity->GetModel() == nullptr)
+	TSet<const AAerotelicEntityActor*> Seen;
+	return DependsOnImpl(Entity, Other, Seen);
+}
+
+bool UAerotelicDocumentSubsystem::DependsOnImpl(const AAerotelicEntityActor* Entity, const AAerotelicEntityActor* Other,
+	TSet<const AAerotelicEntityActor*>& Seen) const
+{
+	if (Entity == nullptr || Other == nullptr || Entity == Other) return false;
+	if (Seen.Contains(Entity)) return false;   // a cycle a malformed file slipped past the guard
+	Seen.Add(Entity);
+
+	// A boolean result is built on its operands, directly or through another
+	// result -- and an operand may itself be anchored to Other, so chase each
+	// operand through the same walk (not only FAerotelicBooleanModel::DependsOn).
+	if (Entity->GetEntityType() == EntityType::Boolean && Entity->GetModel() != nullptr)
 	{
-		return false;
+		for (const FAerotelicBooleanOperand& Op : static_cast<const FAerotelicBooleanModel*>(Entity->GetModel())->Operands)
+		{
+			if (!Op.Entity.IsValid()) continue;
+			if (Op.Entity.Get() == Other || DependsOnImpl(Op.Entity.Get(), Other, Seen)) return true;
+		}
 	}
-	if (Entity->GetEntityType() == EntityType::Boolean)
+	// A surface-anchored entity is built on its anchor SOURCE, and through the
+	// source on whatever the source itself is built on (an anchor onto an
+	// anchored body, or onto a boolean result). The source is held by name.
+	if (const TOptional<FAerotelicPlacementAnchor>& Anchor = Entity->GetPlacementAnchor(); Anchor.IsSet())
 	{
-		return static_cast<const FAerotelicBooleanModel*>(Entity->GetModel())->DependsOn(Other);
+		for (const TWeakObjectPtr<AAerotelicEntityActor>& W : Entities)
+		{
+			if (!W.IsValid() || W->EntityName != Anchor->Entity) continue;
+			if (W.Get() == Other || DependsOnImpl(W.Get(), Other, Seen)) return true;
+			break;   // names are unique
+		}
 	}
 	return false;
 }
@@ -1714,7 +1779,53 @@ bool UAerotelicDocumentSubsystem::OpenProjectPath(const FString& InPath, bool bA
 			// before the bodies carried their own (one `mass:` for the
 			// entity) gives every body that setting.
 			ApplyProjectBodies(Actor, Entity.bodies, Entity.mass);
+			// A surface anchor (Transform dialog): carried on the actor so it
+			// round-trips; resolved below once every entity is built.
+			if (Entity.placement_anchor)
+			{
+				FAerotelicPlacementAnchor PA;
+				PA.Entity = UTF8_TO_TCHAR(Entity.placement_anchor->entity.c_str());
+				PA.Body = UTF8_TO_TCHAR(Entity.placement_anchor->body.c_str());
+				PA.U = Entity.placement_anchor->u;
+				PA.V = Entity.placement_anchor->v;
+				PA.Axis[0] = Entity.placement_anchor->axes[0];
+				PA.Axis[1] = Entity.placement_anchor->axes[1];
+				PA.Axis[2] = Entity.placement_anchor->axes[2];
+				Actor->SetPlacementAnchor(TOptional<FAerotelicPlacementAnchor>(PA));
+			}
 		}
+	}
+	// Surface anchors: a driven entity's translation is derived from a point on
+	// another entity's surface. Resolve now that every entity is built, before
+	// the booleans fuse over them. A forward sweep settles a well-ordered file
+	// in one pass; a fixpoint loop (capped at the entity count) also handles a
+	// legacy/hand-edited file whose driven entity precedes its source, each pass
+	// advancing at least one anchor to its final placement.
+	{
+		TArray<FString> AnchorFailures;
+		for (int32 Pass = 0; Pass < Entities.Num(); ++Pass)
+		{
+			bool bAnyMoved = false;
+			AnchorFailures.Reset();
+			for (auto& WeakEntity : Entities)
+			{
+				if (!WeakEntity.IsValid() || !WeakEntity->GetPlacementAnchor().IsSet()) continue;
+				const aerotelic::Placement Before = WeakEntity->GetPlacement();
+				FString AnchorErr;
+				if (!ResolveSurfaceAnchor(WeakEntity.Get(), AnchorErr))
+				{
+					AnchorFailures.Add(FString::Printf(TEXT("%s: surface anchor not resolved: %s"), *WeakEntity->EntityName, *AnchorErr));
+					continue;
+				}
+				const aerotelic::Placement After = WeakEntity->GetPlacement();
+				for (int32 k = 0; k < 3; ++k)
+				{
+					if (FMath::Abs(After.translation[k] - Before.translation[k]) > 1e-9) { bAnyMoved = true; break; }
+				}
+			}
+			if (!bAnyMoved) break;
+		}
+		Failures.Append(AnchorFailures);
 	}
 	// The boolean operations, in build order, over what is now in the
 	// scene (main_window.py _load_boolean). One that cannot be built is
@@ -1791,6 +1902,203 @@ bool UAerotelicDocumentSubsystem::OpenProjectPath(const FString& InPath, bool bA
 	return true;
 }
 
+// ===========================================================================
+// Surface anchors (Transform dialog, 2026-12-03)
+// ===========================================================================
+namespace
+{
+	// Barycentric weights of (px,py) in the uv-triangle (a,b,c); false if
+	// degenerate. Weights may be outside [0,1] when the point is outside.
+	bool Bary2D(double px, double py, double ax, double ay, double bx, double by, double cx, double cy,
+		double& w0, double& w1, double& w2)
+	{
+		const double det = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+		if (FMath::Abs(det) < 1e-18) return false;
+		w0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / det;
+		w1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / det;
+		w2 = 1.0 - w0 - w1;
+		return true;
+	}
+
+	// Moller-Trumbore: the ray parameter t (>0 on a hit), with the hit's
+	// barycentrics so the point is A + bu(B-A) + bv(C-A). Negative on a miss.
+	double RayTriangleBary(const FVector& O, const FVector& Dir, const FVector& A, const FVector& B, const FVector& C, double& bu, double& bv)
+	{
+		const FVector E1 = B - A, E2 = C - A;
+		const FVector P = FVector::CrossProduct(Dir, E2);
+		const double det = FVector::DotProduct(E1, P);
+		if (FMath::Abs(det) < 1e-12) return -1.0;
+		const double inv = 1.0 / det;
+		const FVector T = O - A;
+		bu = FVector::DotProduct(T, P) * inv;
+		if (bu < -1e-6 || bu > 1.0 + 1e-6) return -1.0;
+		const FVector Q = FVector::CrossProduct(T, E1);
+		bv = FVector::DotProduct(Dir, Q) * inv;
+		if (bv < -1e-6 || bu + bv > 1.0 + 1e-6) return -1.0;
+		return FVector::DotProduct(E2, Q) * inv;
+	}
+}
+
+bool UAerotelicDocumentSubsystem::CanAnchorToSource(const AAerotelicEntityActor* Source)
+{
+	if (Source == nullptr || Source->GetLastStructurePlans().empty()) return false;
+	// A parameterised loft carrying per-vertex (u, v): a wing (span fraction,
+	// chord-curve parameter) or a fuselage (length fraction, around). More loft
+	// types (nacelles) can join here as they are wanted.
+	const EntityType T = Source->GetEntityType();
+	return T == EntityType::Wing || T == EntityType::Fuselage;
+}
+
+bool UAerotelicDocumentSubsystem::SurfaceAnchorPoint(const AAerotelicEntityActor* Source, const FString& Body, double U, double V, FVector& OutPoint) const
+{
+	if (Source == nullptr) return false;
+	const std::vector<aerotelic::NamedMesh>& Meshes = Source->GetLastMeshes();
+	const std::vector<aerotelic::BodyStructurePlan>& Plans = Source->GetLastStructurePlans();
+	if (Meshes.empty() || Plans.empty()) return false;
+	const std::string Role = TCHAR_TO_UTF8(*Body);
+	const aerotelic::NamedMesh* NM = nullptr;
+	for (const auto& M : Meshes) { if (Role.empty() || M.name == Role) { NM = &M; break; } }
+	const aerotelic::BodyStructurePlan* Plan = nullptr;
+	for (const auto& P : Plans) { if (NM != nullptr && P.body == NM->name) { Plan = &P; break; } }
+	if (NM == nullptr || Plan == nullptr) return false;
+	const aerotelic::TriMesh& M = NM->mesh;
+	if (Plan->vertex_u.size() != M.vertices.size() || Plan->vertex_v.size() != M.vertices.size()) return false;
+
+	aerotelic::Vec3 Model;
+	bool bFound = false;
+	for (const auto& Tri : M.triangles)
+	{
+		const int i0 = Tri[0], i1 = Tri[1], i2 = Tri[2];
+		const double u0 = Plan->vertex_u[i0], v0 = Plan->vertex_v[i0];
+		const double u1 = Plan->vertex_u[i1], v1 = Plan->vertex_v[i1];
+		const double u2 = Plan->vertex_u[i2], v2 = Plan->vertex_v[i2];
+		if (std::isnan(u0) || std::isnan(u1) || std::isnan(u2) || std::isnan(v0) || std::isnan(v1) || std::isnan(v2)) continue;
+		double w0, w1, w2;
+		if (!Bary2D(U, V, u0, v0, u1, v1, u2, v2, w0, w1, w2)) continue;
+		if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4)
+		{
+			Model = M.vertices[i0] * w0 + M.vertices[i1] * w1 + M.vertices[i2] * w2;
+			bFound = true;
+			break;
+		}
+	}
+	if (!bFound)
+	{
+		double best = 1e30;
+		for (size_t i = 0; i < M.vertices.size(); ++i)
+		{
+			if (std::isnan(Plan->vertex_u[i]) || std::isnan(Plan->vertex_v[i])) continue;
+			const double du = Plan->vertex_u[i] - U, dv = Plan->vertex_v[i] - V;
+			const double d = du * du + dv * dv;
+			if (d < best) { best = d; Model = M.vertices[i]; bFound = true; }
+		}
+		if (!bFound) return false;
+	}
+	// Model-space point -> full-scale world-over-scale by the source placement
+	// (R * x + T, both full-scale): the model scale is re-applied by Place().
+	const aerotelic::EntityTransform X = Source->GetEntityTransform();
+	const aerotelic::Mat3 R = aerotelic::RotationMatrix({ X.ax, X.ay, X.az }, X.angle_deg);
+	const double rx = R[0] * Model.x + R[1] * Model.y + R[2] * Model.z;
+	const double ry = R[3] * Model.x + R[4] * Model.y + R[5] * Model.z;
+	const double rz = R[6] * Model.x + R[7] * Model.y + R[8] * Model.z;
+	OutPoint = FVector(rx + X.tx, ry + X.ty, rz + X.tz);
+	return true;
+}
+
+bool UAerotelicDocumentSubsystem::PickSurfaceUV(const AAerotelicEntityActor* Source, const FVector& RayOrigin, const FVector& RayDir, FString& OutBody, double& OutU, double& OutV) const
+{
+	if (Source == nullptr) return false;
+	const std::vector<aerotelic::NamedMesh> Placed = Source->GetPlacedMeshes(false, 0.0);
+	const std::vector<aerotelic::BodyStructurePlan>& Plans = Source->GetLastStructurePlans();
+	if (Placed.empty() || Plans.empty()) return false;
+	double bestT = 1e30;
+	bool bHit = false;
+	for (const aerotelic::NamedMesh& NM : Placed)
+	{
+		const aerotelic::BodyStructurePlan* Plan = nullptr;
+		for (const auto& P : Plans) { if (P.body == NM.name) { Plan = &P; break; } }
+		if (Plan == nullptr || Plan->vertex_u.size() != NM.mesh.vertices.size()) continue;
+		for (const auto& Tri : NM.mesh.triangles)
+		{
+			const aerotelic::Vec3& A = NM.mesh.vertices[Tri[0]];
+			const aerotelic::Vec3& B = NM.mesh.vertices[Tri[1]];
+			const aerotelic::Vec3& C = NM.mesh.vertices[Tri[2]];
+			double bu, bv;
+			const double t = RayTriangleBary(RayOrigin, RayDir, FVector(A.x, A.y, A.z), FVector(B.x, B.y, B.z), FVector(C.x, C.y, C.z), bu, bv);
+			if (t <= 1e-4 || t >= bestT) continue;
+			const double u0 = Plan->vertex_u[Tri[0]], v0 = Plan->vertex_v[Tri[0]];
+			const double u1 = Plan->vertex_u[Tri[1]], v1 = Plan->vertex_v[Tri[1]];
+			const double u2 = Plan->vertex_u[Tri[2]], v2 = Plan->vertex_v[Tri[2]];
+			if (std::isnan(u0) || std::isnan(u1) || std::isnan(u2)) continue;
+			const double w0 = 1.0 - bu - bv, w1 = bu, w2 = bv;
+			bestT = t;
+			bHit = true;
+			OutBody = FString(NM.name.c_str());
+			OutU = w0 * u0 + w1 * u1 + w2 * u2;
+			OutV = w0 * v0 + w1 * v1 + w2 * v2;
+		}
+	}
+	return bHit;
+}
+
+bool UAerotelicDocumentSubsystem::ResolveSurfaceAnchor(AAerotelicEntityActor* Driven, FString& OutError)
+{
+	if (Driven == nullptr || !Driven->GetPlacementAnchor().IsSet()) { OutError = TEXT("no anchor"); return false; }
+	const FAerotelicPlacementAnchor& A = *Driven->GetPlacementAnchor();
+	AAerotelicEntityActor* Source = nullptr;
+	for (auto& W : Entities) { if (W.IsValid() && W->EntityName == A.Entity) { Source = W.Get(); break; } }
+	if (Source == nullptr) { OutError = FString::Printf(TEXT("the anchor source '%s' is not in the scene"), *A.Entity); return false; }
+	if (Source == Driven) { OutError = TEXT("an entity cannot anchor to itself"); return false; }
+	// A loop: the source is built on the driven entity (so anchoring the driven
+	// to it would close a cycle). Refuse rather than resolve against a stale
+	// placement -- a hand-edited file could install this.
+	if (DependsOn(Source, Driven)) { OutError = FString::Printf(TEXT("the anchor would make a loop: '%s' is built on '%s'"), *A.Entity, *Driven->EntityName); return false; }
+	FVector Pt;
+	if (!SurfaceAnchorPoint(Source, A.Body, A.U, A.V, Pt)) { OutError = FString::Printf(TEXT("could not resolve (u, v) on '%s'"), *A.Entity); return false; }
+	// Only the chosen components follow the surface; the rest keep the authored
+	// translation (per-axis anchoring, 2026-12-03).
+	aerotelic::Placement P = Driven->GetPlacement();
+	if (A.Axis[0]) P.translation[0] = Pt.X;
+	if (A.Axis[1]) P.translation[1] = Pt.Y;
+	if (A.Axis[2]) P.translation[2] = Pt.Z;
+	Driven->ApplyPlacement(P);
+	return true;
+}
+
+// ===========================================================================
+// The range optimisation run (Model > Optimization, 2026-12-04)
+// ===========================================================================
+bool UAerotelicDocumentSubsystem::StartOptimization(const FString& Exe, const FString& Params, const FString& WorkingDir, const FString& OutDir, FString& OutError)
+{
+	if (IsOptimizationRunning()) { OutError = TEXT("an optimisation is already running"); return false; }
+	uint32 Pid = 0;
+	OptProc = FPlatformProcess::CreateProc(*Exe, *Params, /*bLaunchDetached*/ true, /*bLaunchHidden*/ true, /*bLaunchReallyHidden*/ true,
+		&Pid, 0, *WorkingDir, nullptr, nullptr, nullptr);
+	if (!OptProc.IsValid()) { OutError = TEXT("the driver process could not be launched"); return false; }
+	OptOutDir = OutDir;
+	return true;
+}
+
+bool UAerotelicDocumentSubsystem::IsOptimizationRunning()
+{
+	if (!OptProc.IsValid()) return false;
+	if (FPlatformProcess::IsProcRunning(OptProc)) return true;
+	// It ended: tidy the handle (the output folder stays for the next open).
+	FPlatformProcess::CloseProc(OptProc);
+	OptProc = FProcHandle();
+	return false;
+}
+
+void UAerotelicDocumentSubsystem::StopOptimization()
+{
+	if (OptProc.IsValid())
+	{
+		if (FPlatformProcess::IsProcRunning(OptProc)) FPlatformProcess::TerminateProc(OptProc, /*KillTree*/ true);
+		FPlatformProcess::CloseProc(OptProc);
+		OptProc = FProcHandle();
+	}
+}
+
 bool UAerotelicDocumentSubsystem::SaveProjectToPath(const FString& InPath)
 {
 	const FString Path = FPaths::ConvertRelativePathToFull(InPath); // see OpenProjectPath
@@ -1824,6 +2132,16 @@ bool UAerotelicDocumentSubsystem::SaveProjectToPath(const FString& InPath)
 			Pe.mirror_offset = Plane.Offset;
 		}
 		Pe.placement = Entity->GetPlacement();
+		if (const TOptional<FAerotelicPlacementAnchor>& Anchor = Entity->GetPlacementAnchor(); Anchor.IsSet())
+		{
+			PlacementAnchor Pa;
+			Pa.entity = TCHAR_TO_UTF8(*Anchor->Entity);
+			Pa.body = TCHAR_TO_UTF8(*Anchor->Body);
+			Pa.u = Anchor->U;
+			Pa.v = Anchor->V;
+			Pa.axes = { Anchor->Axis[0], Anchor->Axis[1], Anchor->Axis[2] };
+			Pe.placement_anchor = Pa;
+		}
 		// Written only when set, as the Qt app does: defaults never reach
 		// the file.
 		if (const TOptional<FLinearColor> Color = Entity->GetColorOverride(); Color.IsSet())

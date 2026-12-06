@@ -18,6 +18,7 @@
 #include "Dialogs/MassPropertiesDialog.h"
 #include "Dialogs/MaterialLibraryDialog.h"
 #include "Dialogs/LoadCasesDialog.h"
+#include "Dialogs/OptimizationDialog.h"
 #include "Dialogs/StructuralFeaDialog.h"
 #include "Dialogs/TacsCheckDialog.h"
 #include "Dialogs/DustDialog.h"
@@ -452,6 +453,7 @@ void SAerotelicMainShell::BindCommands()
 	}));
 	Commands->MapAction(C.MaterialLibrary, FExecuteAction::CreateLambda([this]() { ShowAerotelicMaterialLibraryDialog([this](const FText& T) { SetStatus(T); }); }));
 	Commands->MapAction(C.LoadCases, FExecuteAction::CreateLambda([this]() { ShowAerotelicLoadCasesDialog([this](const FText& T) { SetStatus(T); }); }));
+	Commands->MapAction(C.Optimization, FExecuteAction::CreateLambda([this]() { ShowAerotelicOptimizationDialog([this](const FText& T) { SetStatus(T); }); }));
 
 	// Analysis
 	Commands->MapAction(C.MassProperties, FExecuteAction::CreateLambda([this]() { ShowAerotelicMassPropertiesDialog([this](const FText& T) { SetStatus(T); }); }));
@@ -606,6 +608,11 @@ void SAerotelicMainShell::FillModelMenu(FMenuBuilder& Menu)
 	// Model > Load Cases (2026-11-15): the V-n diagram's aero cases and the
 	// structural cases the Kratos analysis is run for, saved with the project.
 	Menu.AddMenuEntry(C.LoadCases);
+	Menu.AddMenuSeparator();
+	// Model > Optimization (2026-12-03): the design variables the range
+	// optimiser may change, with each one's min/max/baseline, saved as a
+	// sidecar JSON the driver reads with --config.
+	Menu.AddMenuEntry(C.Optimization);
 	Menu.AddMenuSeparator();
 	// Model > Units: length and mass chosen separately, time fixed. A
 	// radio per unit, reading the document each time the menu opens.

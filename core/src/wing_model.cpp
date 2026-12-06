@@ -399,6 +399,42 @@ double NURBSPlanform::PlanformArea() const {
 	return 2.0 * area;
 }
 
+MacGeometry ComputeMacGeometry(const Planform& planform, int n) {
+	if (n < 2) n = 201;
+	// Trapezoidal integrals over eta in [0,1] of c, c^2 and c*(quarter-chord
+	// point). The same N=201 / trapezoidal scheme NURBSPlanform::PlanformArea
+	// uses, so a MAC and that area agree on the same discretisation.
+	double int_c = 0.0, int_c2 = 0.0, int_cx = 0.0, int_cy = 0.0, int_cz = 0.0;
+	auto sample = [&planform](double eta, double& c, double& x, double& y, double& z) {
+		c = planform.ChordAt(eta);
+		const Mat q = planform.AirfoilCoordsToXyz(eta, Mat::FromRows({{0.25, 0.0}}));
+		x = q(0, 0);
+		y = q(0, 1);
+		z = q(0, 2);
+	};
+	double pe = 0.0, pc = 0.0, px = 0.0, py = 0.0, pz = 0.0;
+	sample(0.0, pc, px, py, pz);
+	for (int i = 1; i < n; ++i) {
+		const double eta = static_cast<double>(i) / (n - 1);
+		double c, x, y, z;
+		sample(eta, c, x, y, z);
+		const double de = eta - pe;
+		int_c  += 0.5 * (pc + c) * de;
+		int_c2 += 0.5 * (pc * pc + c * c) * de;
+		int_cx += 0.5 * (pc * px + c * x) * de;
+		int_cy += 0.5 * (pc * py + c * y) * de;
+		int_cz += 0.5 * (pc * pz + c * z) * de;
+		pe = eta; pc = c; px = x; py = y; pz = z;
+	}
+	MacGeometry g;
+	const double denom = (std::abs(int_c) > 1e-12) ? int_c : 1e-12;
+	g.mac = int_c2 / denom;
+	g.qc_x = int_cx / denom;
+	g.qc_y = int_cy / denom;
+	g.qc_z = int_cz / denom;
+	return g;
+}
+
 PlanformSpec NURBSPlanform::Serialize() const {
 	PlanformSpec s;
 	s.type = "nurbs";

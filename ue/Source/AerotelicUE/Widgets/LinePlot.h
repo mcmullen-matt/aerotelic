@@ -23,6 +23,10 @@ struct FAerotelicPlotSeries
 	float MarkerSize = 0.0f;
 };
 
+// Fired when the user clicks inside the plot area: the argument is the clicked
+// x in DATA units (e.g. the evaluation number), mapped off the left/x axis.
+DECLARE_DELEGATE_OneParam(FOnAerotelicPlotClicked, double /*DataX*/);
+
 // A plain x-y chart painted with Slate: axes with "nice" ticks fitted to
 // the data, a grid, a zero line when zero is in range, the series as
 // polylines with optional markers (dashed for a reference curve), an
@@ -59,6 +63,13 @@ public:
 	void SetSeries(TArray<FAerotelicPlotSeries> InSeries);
 	void SetInvertY(bool bInvert);
 	void SetTitle(const FText& InTitle);
+	// Force the left axis / x axis to explicit limits (each unset = auto-fit to
+	// the data, as before). Applies to the left y axis only; the right axis, when
+	// present, stays auto.
+	void SetForcedRanges(TOptional<double> XMin, TOptional<double> XMax, TOptional<double> YMin, TOptional<double> YMax);
+	// A click inside the plot area reports the clicked x in data units.
+	void SetOnClicked(FOnAerotelicPlotClicked InDelegate) { OnClicked = InDelegate; }
+	virtual FReply OnMouseButtonDown(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override;
 	// The right-hand label is drawn when any series is on the right axis.
 	void SetAxisLabels(const FText& InX, const FText& InY, const FText& InYRight = FText::GetEmpty());
 	// A note drawn in the plot area (e.g. why it is empty).
@@ -75,4 +86,9 @@ private:
 	bool bCompact = false;
 	bool bInvertY = false;
 	bool bIndependentRight = false;
+	TOptional<double> ForcedXMin, ForcedXMax, ForcedYMin, ForcedYMax;
+	FOnAerotelicPlotClicked OnClicked;
+	// The x-axis screen mapping from the last paint, for click hit-testing.
+	mutable double LastX0 = 0.0, LastX1 = 1.0;
+	mutable float LastLeft = 0.0f, LastPlotW = 0.0f;
 };

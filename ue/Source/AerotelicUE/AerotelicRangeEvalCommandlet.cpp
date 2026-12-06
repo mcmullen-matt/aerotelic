@@ -118,6 +118,46 @@ namespace
 		return Largest * Units.AreaToSI();
 	}
 
+	// A lifting surface's geometry for the tail-volume coefficients, all in the
+	// PROJECT full-scale frame (the replica model scale divided back out), so a
+	// coefficient formed from these is dimensionless and scale-independent. area
+	// is the planform area counting a mirrored surface's two halves (a single
+	// centreline fin -- a vertical surface -- is halved, because PlanformArea()
+	// always doubles and a fin has no mirror image). x_ac is the chord-weighted
+	// quarter-chord of the MAC placed into the world/replica frame then put back
+	// into project units -- the same frame as MassAndCentre's centre.
+	struct FSurfaceGeom
+	{
+		bool bOk = false;
+		bool bVertical = false;   // span axis ~ world z (a fin)
+		double Area = 0.0;        // project units^2
+		double Mac = 0.0;         // project units
+		double Span = 0.0;        // both halves, project units
+		double XAc = 0.0;         // quarter-chord-MAC x, project units
+	};
+
+	FSurfaceGeom SurfaceGeom(AAerotelicEntityActor* E)
+	{
+		FSurfaceGeom G;
+		if (E == nullptr) return G;
+		const aerotelic::WingModel* W = E->GetModelAs<aerotelic::WingModel>();
+		if (W == nullptr) return G;
+		const double Scale = AAerotelicEntityActor::GetModelScale();
+		const aerotelic::Planform& P = W->planform();
+		const aerotelic::MacGeometry Mac = aerotelic::ComputeMacGeometry(P);
+		const FVector SpanAxis = E->GetActorTransform().TransformVectorNoScale(FVector(0.0, 1.0, 0.0)).GetSafeNormal();
+		G.bVertical = FMath::Abs(SpanAxis.Z) > FMath::Abs(SpanAxis.Y);
+		const FVector QcWorld = E->GetActorTransform().TransformPosition(FVector(Mac.qc_x, Mac.qc_y, Mac.qc_z));
+		G.XAc = (Scale > 1e-9) ? (QcWorld.X / Scale) : QcWorld.X;   // world/replica -> project units
+		G.Mac = Mac.mac;
+		G.Span = P.Span();
+		double Area = P.PlanformArea();              // both halves
+		if (G.bVertical) Area *= 0.5;                // a single centreline fin is counted once
+		G.Area = Area;
+		G.bOk = true;
+		return G;
+	}
+
 	// ---- the design: the wing's planform anchored on its quarter-chord line ----
 
 	aerotelic::NurbsSpec PolylineCurve(const std::vector<double>& Etas, const std::vector<double>& Values)
@@ -702,6 +742,11 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 		TSharedPtr<FJsonObject> J = MakeShared<FJsonObject>();
 		J->SetNumberField(TEXT("mass_kg"), MassKg);
 		J->SetNumberField(TEXT("weight_n"), Weight);
+			// How many disconnected pieces the fuse produced: the boolean splits
+			// its result into one shell per connected component (a body that no
+			// longer touches what it joins is its own piece). The range driver
+			// ignores a design whose count rose above the baseline's.
+			J->SetNumberField(TEXT("n_components"), NBodies);
 		J->SetArrayField(TEXT("mass_centre"), NumberArray({ Centre.x, Centre.y, Centre.z }));
 		J->SetStringField(TEXT("mass_text"), MassText);
 		J->SetNumberField(TEXT("reference_area_si"), AreaSI);
@@ -716,9 +761,76 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 				J->SetNumberField(TEXT("wing_area_si"), WM->planform().PlanformArea() * Doc->GetUnits().AreaToSI());   // both halves (as DefaultReferences counts it)
 				J->SetNumberField(TEXT("wing_root_chord"), WM->planform().RootChord() * Doc->GetUnits().LengthToSI());
 				J->SetNumberField(TEXT("wing_tip_chord"), WM->planform().TipChord() * Doc->GetUnits().LengthToSI());
+				J->SetNumberField(TEXT("wing_mac_si"), aerotelic::ComputeMacGeometry(WM->planform()).mac * Doc->GetUnits().LengthToSI());
 			}
 		}
 		Result->SetObjectField(TEXT("airframe"), J);
+	}
+
+	// ---- 2b. tail volume coefficients (constraint functions the driver reads) ----
+	// Horizontal: V_H = (x_ht - x_cg) * S_ht / (mac_wing * S_wing).
+	// Vertical:   V_V = (x_vt - x_cg) * S_vt / (b_wing  * S_wing), span-normalised
+	// per Raymer/Nicolai/Roskam/Etkin. The moment arm is CG->tail-AC (the
+	// stability convention Matt specified); x_tail is the quarter-chord of the
+	// tail MAC (its aerodynamic centre). Everything is formed in project units
+	// so the ratio is dimensionless; the raw terms are also emitted in SI.
+	{
+		const TSharedPtr<FJsonObject> DWing = ObjectOr(Design, TEXT("wing"));
+		const TSharedPtr<FJsonObject> DHt = ObjectOr(Design, TEXT("ht"));
+		const TSharedPtr<FJsonObject> DVt = ObjectOr(Design, TEXT("vt"));
+		AAerotelicEntityActor* WingE = FindEntity(Doc, StringOr(DWing, TEXT("entity"), TEXT("Wing")));
+		AAerotelicEntityActor* HtE = FindEntity(Doc, StringOr(DHt, TEXT("entity"), TEXT("HT")));
+		AAerotelicEntityActor* VtE = FindEntity(Doc, StringOr(DVt, TEXT("entity"), TEXT("VT")));
+		const FSurfaceGeom WingG = SurfaceGeom(WingE);
+		// Geometric fallback when a tail is not found by name: among the other
+		// panelable wings, a vertical surface is the fin, an aft horizontal one
+		// is the tailplane.
+		if ((HtE == nullptr || VtE == nullptr) && WingG.bOk)
+		{
+			for (AAerotelicEntityActor* E : Panelable)
+			{
+				if (E == nullptr || E == WingE) continue;
+				if (E->GetEntityType() != EntityType::Wing) continue;
+				const FSurfaceGeom G = SurfaceGeom(E);
+				if (!G.bOk) continue;
+				if (VtE == nullptr && G.bVertical) { VtE = E; continue; }
+				if (HtE == nullptr && !G.bVertical && G.XAc > WingG.XAc) HtE = E;
+			}
+		}
+		const FSurfaceGeom HtG = SurfaceGeom(HtE);
+		const FSurfaceGeom VtG = SurfaceGeom(VtE);
+		const double Scale = AAerotelicEntityActor::GetModelScale();
+		const double XCg = (Scale > 1e-9) ? (Centre.x / Scale) : Centre.x;   // project units, as the surfaces
+		const double LtoSI = Doc->GetUnits().LengthToSI();
+		const double AtoSI = Doc->GetUnits().AreaToSI();
+
+		TSharedPtr<FJsonObject> TV = MakeShared<FJsonObject>();
+		TV->SetNumberField(TEXT("x_cg_si"), XCg * LtoSI);
+		if (WingG.bOk)
+		{
+			TV->SetNumberField(TEXT("wing_mac_si"), WingG.Mac * LtoSI);
+			TV->SetNumberField(TEXT("wing_span_si"), WingG.Span * LtoSI);
+			TV->SetNumberField(TEXT("wing_area_si"), WingG.Area * AtoSI);
+		}
+		if (WingG.bOk && HtG.bOk)
+		{
+			const double VH = (HtG.XAc - XCg) * HtG.Area / (WingG.Mac * WingG.Area);
+			TV->SetNumberField(TEXT("ht_volume_coefficient"), VH);
+			TV->SetNumberField(TEXT("ht_arm_si"), (HtG.XAc - XCg) * LtoSI);
+			TV->SetNumberField(TEXT("ht_area_si"), HtG.Area * AtoSI);
+			TV->SetNumberField(TEXT("x_ht_si"), HtG.XAc * LtoSI);
+			UE_LOG(LogAerotelicRangeEval, Display, TEXT("tail volumes: V_H %.4f (arm %.3f m, S_ht %.4f m^2)"), VH, (HtG.XAc - XCg) * LtoSI, HtG.Area * AtoSI);
+		}
+		if (WingG.bOk && VtG.bOk)
+		{
+			const double VV = (VtG.XAc - XCg) * VtG.Area / (WingG.Span * WingG.Area);
+			TV->SetNumberField(TEXT("vt_volume_coefficient"), VV);
+			TV->SetNumberField(TEXT("vt_arm_si"), (VtG.XAc - XCg) * LtoSI);
+			TV->SetNumberField(TEXT("vt_area_si"), VtG.Area * AtoSI);
+			TV->SetNumberField(TEXT("x_vt_si"), VtG.XAc * LtoSI);
+			UE_LOG(LogAerotelicRangeEval, Display, TEXT("tail volumes: V_V %.4f (arm %.3f m, S_vt %.4f m^2)"), VV, (VtG.XAc - XCg) * LtoSI, VtG.Area * AtoSI);
+		}
+		Result->SetObjectField(TEXT("tail_volumes"), TV);
 	}
 
 	// ---- 3. the parametric V-n envelope (2026-12-02: follows the weight) ----
@@ -759,32 +871,65 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 		ControlEntity = Utf8(StringOr(Ctl, TEXT("entity"), UTF8_TO_TCHAR(ControlEntity.c_str())));
 		ControlFlap = Utf8(StringOr(Ctl, TEXT("flap"), UTF8_TO_TCHAR(ControlFlap.c_str())));
 	}
-	// The five cases: four structural corners anchored to V_A and V_D, and the
-	// cruise at V_C (n = 1) -- the aero operating point AND a required FEA
-	// constraint (Matt, 2026-12-02).
-	struct FAnchorDef { FString Name; const char* Speed; const char* Load; bool bCruise; };
-	const TArray<FAnchorDef> Defs{
-		{ TEXT("Case 1"), "VA", "n_max", false },
-		{ TEXT("Case 2"), "VD", "n_max", false },
-		{ TEXT("Case 3"), "VD", "n_min", false },
-		{ TEXT("Case 4"), "VAN", "n_min", false },
-		{ TEXT("Cruise"), "VC", "one", true },
+	// The aero cases: the PROJECT's own (the Load Cases dialog) when it has any,
+	// else a default set of four structural corners + cruise. Either way the
+	// bodies are reassigned to the current fused airframe's (a saved body list
+	// goes stale as the geometry -- and the body count -- change each design) and
+	// each case's anchor re-resolves against the per-design V-n, so the cases
+	// follow the weight. The cruise (V_C, n = 1) is both the aero operating point
+	// and a required FEA constraint (Matt, 2026-12-02).
+	struct FAnchorDef { const char* Name; const char* Speed; const char* Load; };
+	const TArray<FAnchorDef> DefaultDefs{
+		{ "Case 1", "VA", "n_max" },
+		{ "Case 2", "VD", "n_max" },
+		{ "Case 3", "VD", "n_min" },
+		{ "Case 4", "VAN", "n_min" },
+		{ "Cruise", "VC", "one" },
+	};
+	auto AirframeBodies = [&]()
+	{
+		std::vector<aerotelic::LoadCaseBody> Out;
+		for (const FString& B : BodyNames) { aerotelic::LoadCaseBody LB; LB.entity = Utf8(BoolName); LB.body = Utf8(B); Out.push_back(LB); }
+		return Out;
 	};
 	{
 		std::vector<aerotelic::AeroLoadCaseSpec> Aero;
-		for (const FAnchorDef& D : Defs)
+		if (!LC.aero.empty())
 		{
-			aerotelic::AeroLoadCaseSpec A;
-			A.name = Utf8(D.Name);
-			A.anchor.speed = D.Speed;
-			A.anchor.load = D.Load;
-			A.control_entity = ControlEntity;
-			A.control_flap = ControlFlap;
-			for (const FString& B : BodyNames) { aerotelic::LoadCaseBody LB; LB.entity = Utf8(BoolName); LB.body = Utf8(B); A.bodies.push_back(LB); }
-			Aero.push_back(A);
+			for (aerotelic::AeroLoadCaseSpec A : LC.aero)   // the project's own cases
+			{
+				A.bodies = AirframeBodies();
+				if (A.control_entity.empty() && !ControlEntity.empty()) { A.control_entity = ControlEntity; A.control_flap = ControlFlap; }
+				Aero.push_back(A);
+			}
+			UE_LOG(LogAerotelicRangeEval, Display, TEXT("running the project's %d aero case(s)"), (int32)Aero.size());
+		}
+		else
+		{
+			for (const FAnchorDef& D : DefaultDefs)
+			{
+				aerotelic::AeroLoadCaseSpec A;
+				A.name = D.Name;
+				A.anchor.speed = D.Speed;
+				A.anchor.load = D.Load;
+				A.control_entity = ControlEntity;
+				A.control_flap = ControlFlap;
+				A.bodies = AirframeBodies();
+				Aero.push_back(A);
+			}
 		}
 		LC.aero = Aero;
-		Doc->SetLoadCases(LC);   // design.yaml then carries the parametric envelope
+		Doc->SetLoadCases(LC);   // design.yaml then carries the resolved envelope
+	}
+	// Which case is the cruise (the range operating point + span loading): a V_C
+	// anchor, or one named "Cruise". The modes go on the first non-cruise case.
+	TArray<bool> IsCruise;
+	IsCruise.SetNum((int32)LC.aero.size());
+	int32 FirstNonCruise = -1;
+	for (int32 i = 0; i < (int32)LC.aero.size(); ++i)
+	{
+		IsCruise[i] = (LC.aero[i].anchor.speed == "VC") || FString(UTF8_TO_TCHAR(LC.aero[i].name.c_str())).Equals(TEXT("Cruise"), ESearchCase::IgnoreCase);
+		if (!IsCruise[i] && FirstNonCruise < 0) FirstNonCruise = i;
 	}
 	TArray<aerotelic::ResolvedAeroCase> Resolved;
 	for (const aerotelic::AeroLoadCaseSpec& A : LC.aero) Resolved.Add(aerotelic::ResolveAeroCase(A, Vn, Speeds));
@@ -809,21 +954,26 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 	// ---- 4-6. trim and FEA each case; the cruise also gives the span loading ----
 	const TSharedPtr<FJsonObject> Tolerances = ObjectOr(Design, TEXT("tolerances"));
 	const TSharedPtr<FJsonObject> TrimStart = ObjectOr(Design, TEXT("trim_start"));
-	AerotelicAeroTrim::FControl Control;
-	double DeltaModel = 0.0;
-	if (!ControlEntity.empty())
+	// A case's control (a wing's flap) resolved to the paneled FControl + its
+	// baseline deflection; an empty control entity means trimming the lift alone
+	// (no moment trim), which is what a case with control: none asks for.
+	auto ResolveControl = [&](const std::string& Ent, const std::string& Flap, double& OutDelta) -> AerotelicAeroTrim::FControl
 	{
+		AerotelicAeroTrim::FControl C;
+		OutDelta = 0.0;
+		if (Ent.empty()) return C;
 		int32 Def = -1;
-		for (const AerotelicAeroTrim::FControl& C : AerotelicAeroTrim::Controls(Panelable, Def))
-			if (C.Wing.IsValid() && C.Wing->EntityName == UTF8_TO_TCHAR(ControlEntity.c_str()) && C.Label.EndsWith(UTF8_TO_TCHAR(ControlFlap.c_str()))) { Control = C; break; }
-		if (Control.IsSet())
+		for (const AerotelicAeroTrim::FControl& Cc : AerotelicAeroTrim::Controls(Panelable, Def))
+			if (Cc.Wing.IsValid() && Cc.Wing->EntityName == UTF8_TO_TCHAR(Ent.c_str()) && Cc.Label.EndsWith(UTF8_TO_TCHAR(Flap.c_str()))) { C = Cc; break; }
+		if (C.IsSet())
 		{
-			const aerotelic::WingModel* W = Control.Wing->GetModelAs<aerotelic::WingModel>();
-			if (W != nullptr && Control.Flap < (int32)W->flaps.size()) DeltaModel = W->flaps[Control.Flap].deflection_deg;
+			const aerotelic::WingModel* W = C.Wing->GetModelAs<aerotelic::WingModel>();
+			if (W != nullptr && C.Flap < (int32)W->flaps.size()) OutDelta = W->flaps[C.Flap].deflection_deg;
 		}
-		else UE_LOG(LogAerotelicRangeEval, Warning, TEXT("the control %s / %s is not among the paneled bodies: trimming the lift alone"), UTF8_TO_TCHAR(ControlEntity.c_str()), UTF8_TO_TCHAR(ControlFlap.c_str()));
-	}
-	auto MakeCondition = [&](const FString& Name, double Speed, double N) -> AerotelicAeroTrim::FCondition
+		else UE_LOG(LogAerotelicRangeEval, Warning, TEXT("the control %s / %s is not among the paneled bodies: trimming the lift alone"), UTF8_TO_TCHAR(Ent.c_str()), UTF8_TO_TCHAR(Flap.c_str()));
+		return C;
+	};
+	auto MakeCondition = [&](const FString& Name, double Speed, double N, const AerotelicAeroTrim::FControl& Control, double DeltaModel) -> AerotelicAeroTrim::FCondition
 	{
 		AerotelicAeroTrim::FCondition Cond;
 		Cond.Name = Name;
@@ -873,12 +1023,14 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 	}
 
 	TArray<TSharedPtr<FJsonValue>> CasesJson;   // the four structural corners (the cruise goes under "cruise")
-	for (int32 i = 0; i < Defs.Num(); ++i)
+	for (int32 i = 0; i < (int32)LC.aero.size(); ++i)
 	{
-		const FString Name = Defs[i].Name;
-		const bool bCruise = Defs[i].bCruise;
+		const FString Name = UTF8_TO_TCHAR(LC.aero[i].name.c_str());
+		const bool bCruise = IsCruise[i];
 		if (bCruise && bNoCruise) continue;
-		AerotelicAeroTrim::FCondition Cond = MakeCondition(Name, Resolved[i].speed, Resolved[i].load_factor);
+		double DeltaModel = 0.0;
+		const AerotelicAeroTrim::FControl Control = ResolveControl(LC.aero[i].control_entity, LC.aero[i].control_flap, DeltaModel);
+		AerotelicAeroTrim::FCondition Cond = MakeCondition(Name, Resolved[i].speed, Resolved[i].load_factor, Control, DeltaModel);
 		Setup.ReynoldsPerLength = Cond.Speed / Nu * Doc->GetUnits().LengthToSI();
 		FTrimOut T = RunTrim(Setup, Cond, Doc->GetUnits());
 		TSharedPtr<FJsonObject> J = TrimJson(T);
@@ -911,7 +1063,7 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 			else
 			{
 				const double T0 = FPlatformTime::Seconds();
-				S->Modes = i == 0 ? static_cast<double>(Modes) : 0.0;   // the frequencies on Case 1 only (a property of mass and stiffness)
+				S->Modes = i == FirstNonCruise ? static_cast<double>(Modes) : 0.0;   // the frequencies on one structural case only (a property of mass and stiffness)
 				const TArray<FString> Missing = S->LoadAero(LC.aero[i], Field);
 				for (const FString& M : Missing) UE_LOG(LogAerotelicRangeEval, Warning, TEXT("  %s: body not found: %s"), *Name, *M);
 				FString Error;

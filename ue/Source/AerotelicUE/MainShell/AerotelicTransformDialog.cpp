@@ -1,19 +1,27 @@
 #include "AerotelicTransformDialog.h"
 
 #include "Widgets/SWindow.h"
+#include "Widgets/SBoxPanel.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SCheckBox.h"
 #include "Widgets/Input/SComboBox.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Styling/CoreStyle.h"
 
-#include "Entity/AerotelicEntityActor.h"
 #include "Widgets/NumericEntry.h"
 #include "Widgets/TabStrip.h"
 #include "Widgets/CurveTabControls.h"
 #include "Widgets/AerotelicDialogWindow.h"
+#include "Widgets/MessageBox.h"
+#include "Widgets/SceneView.h"
+
+// Last: OCCT's Handle() macro vs engine headers.
+#include "Entity/AerotelicEntityActor.h"
+#include "Entity/AerotelicDocumentSubsystem.h"
 
 #define LOCTEXT_NAMESPACE "AerotelicTransformDialog"
 
@@ -35,6 +43,18 @@ namespace
 	{
 		Placement P;
 		bool bDirty = false;
+		// A surface anchor (2026-12-03): each checked component of the
+		// translation is derived from the point at (U, V) on AnchorEntity's body
+		// AnchorBody; the rest stay typed. Edited here; Apply stores it on the
+		// actor and the document resolves it (on reload and each optimiser pass).
+		bool bAnchor[3] = { false, false, false };   // X, Y, Z
+		FString AnchorEntity;
+		FString AnchorBody;
+		double U = 0.0, V = 0.0;
+		FString AnchorNote;      // the last resolve's words, for the read-out
+		TSharedPtr<class SAerotelicSceneView> View;   // the pick view (anchoring)
+
+		bool AnyAnchored() const { return bAnchor[0] || bAnchor[1] || bAnchor[2]; }
 	};
 
 	// After any edit: keep the axis and angle the geometry would use in
@@ -251,6 +271,61 @@ void OpenAerotelicTransformDialog(AAerotelicEntityActor* Entity)
 	TWeakObjectPtr<AAerotelicEntityActor> Weak = Entity;
 	TSharedRef<FTransformDraft> Draft = MakeShared<FTransformDraft>();
 	Draft->P = Entity->GetPlacement();
+	if (const TOptional<FAerotelicPlacementAnchor>& Existing = Entity->GetPlacementAnchor(); Existing.IsSet())
+	{
+		Draft->bAnchor[0] = Existing->Axis[0];
+		Draft->bAnchor[1] = Existing->Axis[1];
+		Draft->bAnchor[2] = Existing->Axis[2];
+		Draft->AnchorEntity = Existing->Entity;
+		Draft->AnchorBody = Existing->Body;
+		Draft->U = Existing->U;
+		Draft->V = Existing->V;
+	}
+
+	// The entities this one can anchor TO: built wings, not itself (they carry
+	// the per-vertex (u, v) the resolve and pick need).
+	TArray<FText> SourceLabels;
+	TArray<FString> SourceNames;
+	if (UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get())
+	{
+		for (const TWeakObjectPtr<AAerotelicEntityActor>& W : Doc->GetEntities())
+		{
+			if (W.IsValid() && W.Get() != Entity && UAerotelicDocumentSubsystem::CanAnchorToSource(W.Get()))
+			{
+				SourceNames.Add(W->EntityName);
+				SourceLabels.Add(FText::FromString(W->EntityName));
+			}
+		}
+	}
+	if (Draft->AnchorEntity.IsEmpty() && SourceNames.Num() > 0) Draft->AnchorEntity = SourceNames[0];
+
+	auto FindSource = [](const FString& Name) -> AAerotelicEntityActor*
+	{
+		UAerotelicDocumentSubsystem* D = UAerotelicDocumentSubsystem::Get();
+		if (D == nullptr) return nullptr;
+		for (const TWeakObjectPtr<AAerotelicEntityActor>& W : D->GetEntities())
+			if (W.IsValid() && W->EntityName == Name) return W.Get();
+		return nullptr;
+	};
+	// Resolve (u, v) on the chosen source to a point and preview it as the
+	// translation (so the entity moves on Apply and the fields show where).
+	auto ResolvePreview = [Draft, FindSource]()
+	{
+		UAerotelicDocumentSubsystem* D = UAerotelicDocumentSubsystem::Get();
+		AAerotelicEntityActor* Src = FindSource(Draft->AnchorEntity);
+		if (D == nullptr || Src == nullptr) { Draft->AnchorNote = TEXT("choose a source wing"); return; }
+		FVector Pt;
+		if (D->SurfaceAnchorPoint(Src, Draft->AnchorBody, Draft->U, Draft->V, Pt))
+		{
+			// Only the checked components follow the surface point.
+			if (Draft->bAnchor[0]) Draft->P.translation[0] = Pt.X;
+			if (Draft->bAnchor[1]) Draft->P.translation[1] = Pt.Y;
+			if (Draft->bAnchor[2]) Draft->P.translation[2] = Pt.Z;
+			Touched(*Draft);
+			Draft->AnchorNote = FString::Printf(TEXT("surface point (%.4g, %.4g, %.4g)"), Pt.X, Pt.Y, Pt.Z);
+		}
+		else { Draft->AnchorNote = TEXT("could not resolve (u, v) there"); }
+	};
 
 	const TArray<FText> ApproachLabels = {
 		LOCTEXT("ApproachAxis", "Axis and angle"), LOCTEXT("ApproachEuler", "Euler angles") };
@@ -273,18 +348,141 @@ void OpenAerotelicTransformDialog(AAerotelicEntityActor* Entity)
 			.OnValueCommitted_Lambda([Draft, Index](double V, ETextCommit::Type) { SetPlacementValue(*Draft, Index, V); });
 	};
 
+	// A UV field (0..1 round the section; the span fraction may be +/- on a
+	// symmetric wing). Disabled unless anchoring; a commit re-resolves.
+	auto UvField = [ResolvePreview](TFunction<double()> Get, TFunction<void(double)> Set, double Min, double Max)
+	{
+		return SNew(SAerotelicNumericEntry)
+			.Value_Lambda([Get]() { return Get(); })
+			.MinValue(Min).MaxValue(Max).Delta(0.02)
+			.LiveUpdate(false)
+			.OnValueCommitted_Lambda([Set, ResolvePreview](double V, ETextCommit::Type) { Set(V); ResolvePreview(); });
+	};
+	auto UpdateSourceView = [Draft, FindSource]()
+	{
+		if (!Draft->View.IsValid()) return;
+		if (AAerotelicEntityActor* Src = FindSource(Draft->AnchorEntity))
+		{
+			Draft->View->SetShownActors(TArray<AActor*>{ Src });
+			Draft->View->FrameShown();
+			Draft->View->RequestRedraw();
+		}
+		else { Draft->View->SetShownActors(TArray<AActor*>{}); }
+	};
+
+	const bool bHasSources = SourceNames.Num() > 0;
+	// One X / Y / Z anchor checkbox: ticking it makes that translation
+	// component follow the picked surface point.
+	auto AxisCheck = [Draft, bHasSources, UpdateSourceView, ResolvePreview](int32 i, const FText& Label)
+	{
+		return SNew(SCheckBox)
+			.IsEnabled(bHasSources)
+			.IsChecked_Lambda([Draft, i]() { return Draft->bAnchor[i] ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+			.OnCheckStateChanged_Lambda([Draft, i, UpdateSourceView, ResolvePreview](ECheckBoxState St)
+			{
+				Draft->bAnchor[i] = (St == ECheckBoxState::Checked);
+				Touched(*Draft);
+				if (Draft->AnyAnchored()) { UpdateSourceView(); ResolvePreview(); }
+			})
+			[ SNew(STextBlock).Text(Label) ];
+	};
+
+	TSharedRef<SWidget> AnchorPanel =
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			FormRow(LOCTEXT("AnchorSource", "On body:"), ChoiceCombo(SourceLabels,
+				[Draft, SourceNames]()
+				{
+					const int32 I = SourceNames.IndexOfByKey(Draft->AnchorEntity);
+					return I == INDEX_NONE ? 0 : I;
+				},
+				[Draft, SourceNames, UpdateSourceView, ResolvePreview](int32 Index)
+				{
+					if (SourceNames.IsValidIndex(Index)) Draft->AnchorEntity = SourceNames[Index];
+					UpdateSourceView();
+					ResolvePreview();
+				}))
+		]
+		+ SVerticalBox::Slot().AutoHeight()
+		[
+			FormRow(LOCTEXT("AnchorBody", "Part:"),
+				SNew(SEditableTextBox)
+				.Text_Lambda([Draft]() { return FText::FromString(Draft->AnchorBody); })
+				.HintText(LOCTEXT("BodyHint", "(first body)"))
+				.OnTextCommitted_Lambda([Draft, ResolvePreview](const FText& T, ETextCommit::Type) { Draft->AnchorBody = T.ToString().TrimStartAndEnd(); ResolvePreview(); }))
+		]
+		+ SVerticalBox::Slot().AutoHeight() [ FormRow(LOCTEXT("AnchorU", "u:"), UvField([Draft]() { return Draft->U; }, [Draft](double V) { Draft->U = V; }, -1.0, 1.0)) ]
+		+ SVerticalBox::Slot().AutoHeight() [ FormRow(LOCTEXT("AnchorV", "v:"), UvField([Draft]() { return Draft->V; }, [Draft](double V) { Draft->V = V; }, 0.0, 1.0)) ]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 0)
+		[
+			SNew(STextBlock).AutoWrapText(true).ColorAndOpacity(FSlateColor(FLinearColor(0.7f, 0.9f, 0.7f)))
+			.Text_Lambda([Draft]() { return FText::FromString(Draft->AnchorNote.IsEmpty() ? TEXT("click the body below to pick, or type (u, v)") : Draft->AnchorNote); })
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 4)
+		[ MakeInfoLabel(LOCTEXT("PickHint", "Click the body in the view to pick a surface point; drag empty space to orbit. u runs along the body (a wing's span, negative on the port half; a fuselage's length), v runs round the section.")) ]
+		+ SVerticalBox::Slot().AutoHeight()
+		[ SNew(SBox).HeightOverride(240.0f) [ SAssignNew(Draft->View, SAerotelicSceneView) ] ];
+
+	// A typed X/Y/Z field, disabled while that component is anchored.
+	auto XyzRow = [Draft, Field](int32 Index, const FText& Label)
+	{
+		return SNew(SBox).IsEnabled_Lambda([Draft, Index]() { return !Draft->bAnchor[Index]; })
+			[ FormRow(Label, Field(Index, 0.1, -1.0e9, 1.0e9)) ];
+	};
+
 	// --------------------------------------------------------- translation
 	TSharedRef<SWidget> TranslationTab =
-		SNew(SVerticalBox)
-		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4) [ Heading(LOCTEXT("Position", "Position of the entity's origin")) ]
-		+ SVerticalBox::Slot().AutoHeight() [ FormRow(LOCTEXT("X", "X:"), Field(TX, 0.1, -1.0e9, 1.0e9)) ]
-		+ SVerticalBox::Slot().AutoHeight() [ FormRow(LOCTEXT("Y", "Y:"), Field(TY, 0.1, -1.0e9, 1.0e9)) ]
-		+ SVerticalBox::Slot().AutoHeight() [ FormRow(LOCTEXT("Z", "Z:"), Field(TZ, 0.1, -1.0e9, 1.0e9)) ]
-		+ SVerticalBox::Slot().AutoHeight().Padding(0, 12, 0, 0)
+		SNew(SScrollBox)
+		+ SScrollBox::Slot()
 		[
-			MakeInfoLabel(LOCTEXT("TranslationHint",
-				"X is the fuselage axis, Y lateral, Z vertical. The rotation on the other tab is applied first, about the origin, so the entity turns in place and then moves here."))
+			SNew(SVerticalBox)
+			+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 4) [ Heading(LOCTEXT("Position", "Position of the entity's origin")) ]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 2)
+			[
+				SNew(STextBlock).ColorAndOpacity(FSlateColor(FLinearColor(0.8f, 0.8f, 0.8f)))
+				.Text(bHasSources
+					? LOCTEXT("AnchorAxesLabel", "Anchor a component to a body's surface:")
+					: LOCTEXT("NoSources", "Anchor to a surface point (no built wing or fuselage to anchor to)"))
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 20, 0) [ AxisCheck(TX, LOCTEXT("AnchorXChk", "X")) ]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 20, 0) [ AxisCheck(TY, LOCTEXT("AnchorYChk", "Y")) ]
+				+ SHorizontalBox::Slot().AutoWidth() [ AxisCheck(TZ, LOCTEXT("AnchorZChk", "Z")) ]
+			]
+			+ SVerticalBox::Slot().AutoHeight() [ XyzRow(TX, LOCTEXT("X", "X:")) ]
+			+ SVerticalBox::Slot().AutoHeight() [ XyzRow(TY, LOCTEXT("Y", "Y:")) ]
+			+ SVerticalBox::Slot().AutoHeight() [ XyzRow(TZ, LOCTEXT("Z", "Z:")) ]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0, 8, 0, 0)
+			[ OnlyWhen(TAttribute<EVisibility>::CreateLambda([Draft]() { return Draft->AnyAnchored() ? EVisibility::Visible : EVisibility::Collapsed; }), AnchorPanel) ]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0, 12, 0, 0)
+			[
+				MakeInfoLabel(LOCTEXT("TranslationHint",
+					"X is the fuselage axis, Y lateral, Z vertical. Tick X, Y or Z to have that component follow the chosen surface point; the others stay as typed. An anchored component follows the surface as the body reshapes and on every optimiser pass."))
+			]
 		];
+	// The pick: a click on the body in the view sets (u, v); a miss orbits.
+	if (Draft->View.IsValid())
+	{
+		Draft->View->OnPickDown = [Draft, FindSource, ResolvePreview](const FVector2D&, const FVector& O, const FVector& Dir) -> bool
+		{
+			UAerotelicDocumentSubsystem* D = UAerotelicDocumentSubsystem::Get();
+			AAerotelicEntityActor* Src = FindSource(Draft->AnchorEntity);
+			if (D == nullptr || Src == nullptr) return false;
+			FString Body; double u = 0.0, v = 0.0;
+			if (!D->PickSurfaceUV(Src, O, Dir, Body, u, v)) return false;
+			Draft->AnchorBody = Body;
+			Draft->U = u;
+			Draft->V = v;
+			ResolvePreview();
+			return true;
+		};
+		Draft->View->OnPickMove = [](const FVector2D&, const FVector&, const FVector&) { return true; };
+		Draft->View->OnPickUp = [](const FVector2D&, const FVector&, const FVector&) { return true; };
+		if (Draft->AnyAnchored()) UpdateSourceView();
+	}
 
 	// ---------------------------------------------- rotation: axis + angle
 	TSharedRef<SWidget> AxisAnglePanel =
@@ -436,18 +634,62 @@ void OpenAerotelicTransformDialog(AAerotelicEntityActor* Entity)
 			.OnClicked_Lambda([Draft, Weak]()
 			{
 				if (!Weak.IsValid()) return FReply::Handled();
-				Weak->ApplyPlacement(Draft->P);
+				if (Draft->AnyAnchored() && !Draft->AnchorEntity.IsEmpty())
+				{
+					// Store the anchor on the actor and let the document resolve
+					// it (so it round-trips and re-resolves on reload / each pass).
+					FAerotelicPlacementAnchor A;
+					A.Entity = Draft->AnchorEntity;
+					A.Body = Draft->AnchorBody;
+					A.U = Draft->U;
+					A.V = Draft->V;
+					A.Axis[0] = Draft->bAnchor[0];
+					A.Axis[1] = Draft->bAnchor[1];
+					A.Axis[2] = Draft->bAnchor[2];
+					// Apply the typed placement first, so the NON-anchored
+					// components (which the user may have just edited, e.g. Y to
+					// zero) take; then store the anchor and resolve, which
+					// overwrites ONLY the anchored components over that. Without
+					// this first apply the resolve reads the actor's old
+					// placement for the free axes and the edit is lost.
+					Weak->ApplyPlacement(Draft->P);
+					if (UAerotelicDocumentSubsystem* DG = UAerotelicDocumentSubsystem::Get())
+						{
+							// Refuse an anchor that would make a loop: the chosen source is
+							// this entity, or is itself built on it.
+							AAerotelicEntityActor* Src = nullptr;
+							for (const TWeakObjectPtr<AAerotelicEntityActor>& W : DG->GetEntities())
+								if (W.IsValid() && W->EntityName == Draft->AnchorEntity) { Src = W.Get(); break; }
+							if (Src == Weak.Get() || (Src != nullptr && DG->DependsOn(Src, Weak.Get())))
+							{
+								AerotelicMessageBox(EAppMsgType::Ok, LOCTEXT("AnchorLoop", "That anchor would make a loop: the chosen source is built on this entity. Pick a different source."), LOCTEXT("AnchorLoopTitle", "Transform"));
+								return FReply::Handled();
+							}
+						}
+						Weak->SetPlacementAnchor(TOptional<FAerotelicPlacementAnchor>(A));
+					if (UAerotelicDocumentSubsystem* D = UAerotelicDocumentSubsystem::Get())
+					{
+						FString Err;
+						D->ResolveSurfaceAnchor(Weak.Get(), Err);
+					}
+				}
+				else
+				{
+					// A plain translation: clear any anchor and apply.
+					Weak->SetPlacementAnchor(TOptional<FAerotelicPlacementAnchor>());
+					Weak->ApplyPlacement(Draft->P);
+				}
 				Draft->P = Weak->GetPlacement();
 				Draft->bDirty = false;
 				return FReply::Handled();
 			})
 		];
 
-	const FVector2D Size(430, 520);
+	const FVector2D Size(470, 760);
 	TSharedRef<SWindow> Window = SNew(SWindow)
 		.Title(FText::Format(LOCTEXT("Title", "Transform -- {0}"), FText::FromString(Entity->EntityName)))
 		.ClientSize(Size)
-		.SupportsMaximize(false)
+		.SupportsMaximize(true)
 		[
 			SNew(SBorder).Padding(12)
 			[
