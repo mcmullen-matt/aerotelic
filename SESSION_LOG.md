@@ -1343,3 +1343,26 @@ at the T-tail, and (c) Case 1's trimmability: beyond span ~1.15 the n = 4 corner
 and the simplex steers back. The run continues toward its budget (resumable; report.md and best/design.yaml written at
 the end). Honest caveat: the V-n CL_max 1.2 is referred to S_ref including the fin (1.34 m^2), which is what puts Case 1
 at the method's edge; a CL_max on the wing alone, or a wing-area reference, would ease it -- Matt's call.
+
+---
+
+## 2026-12-05 -- git housekeeping: the 2026-12-03/04 work committed
+
+Matt: a large number of files were sitting uncommitted; "can you do the git commit?"
+
+What was uncommitted: the implementation of the 2026-12-03 proposals (surface anchors in the Transform dialog,
+Model > Optimization dialog + `<project>_optimization.json` sidecar, YAML-path design variables, tail-volume
+constraint functions V_H / V_V, connected-component gate, run figures, LinePlot click + forced ranges), plus
+~5.3 GB of untracked run output and a stray nested copy of the repository at `ue/devel_1/` (its own `.git`).
+
+Done, two commits:
+- `3aff7b5` -- the source work above, `my_drone.yaml` re-saved with the wing anchored on the fuselage, and the two
+  range-run sidecars (`my_drone_extra.json`, `my_drone_optimization.json`). 21 files.
+- `afe1538` -- this log (now versioned; it had said "untracked on purpose"), the project variants `my_drone_5`,
+  `my_drone_elliptic`, `strength_test`, the Case 1 sizing results, and `.gitignore` additions: the optimisation run
+  directories (`my_drone_opt`, `my_drone_opt2`, `range_opt`), the root `build/`, `ue/devel_1/`, and slicer output
+  (`*.stl`, `*.ctp`, `*.ctb`).
+
+Decisions I made without asking (reversible, all in `.gitignore`): run output and the slicer binaries are ignored
+rather than committed; the stray `ue/devel_1/` copy is ignored, NOT deleted -- Matt should decide whether it goes.
+Not done: no build or test run before committing (the working copy was committed as found).
