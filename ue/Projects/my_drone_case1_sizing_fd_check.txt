@@ -1,0 +1,22 @@
+finite difference on dv 10 (BoolOp 1 / Body 1 / HT / Ribs ribs), step 2e-05 m:
+  function                                                  adjoint     central FD     ratio
+  mass                                                      127.222        127.222    1.0000
+  KS Body 1 skin                                           -1080.94       -1090.97    0.9908
+  KS Body 1 / Fuselage / Frames ribs                   -1.13934e-09     -0.0542842    0.0000
+  KS Body 1 / Fuselage / Longeron 1 ribs               -6.63148e-07       -1.06444    0.0000
+  KS Body 1 / Fuselage / Longeron 2 ribs               -9.95951e-07      -0.101171    0.0000
+  KS Body 1 / Fuselage / Longeron 3 ribs               -9.91045e-07     -0.0997257    0.0000
+  KS Body 1 / Fuselage / Longeron 4 ribs               -5.57351e-07       -1.06461    0.0000
+  KS Body 1 / VT / Ribs ribs                              -0.129685      -0.705849    0.1837
+  KS Body 1 / Wing / Ribs ribs                          4.31193e-09      -0.013329   -0.0000
+  KS Body 1 / Wing / Front spar ribs                    2.27471e-08      -0.191016   -0.0000
+  KS Body 1 / Wing / Rear spar ribs                     9.82543e-09      -0.175447   -0.0000
+  KS Body 1 / HT / Ribs ribs                               -525.977       -522.785    1.0061
+  KS Body 2 skin                                        -1.6363e-10       -0.11995    0.0000
+  KS Body 2 / Wing / Ribs ribs                           -3.671e-11      -0.036566    0.0000
+  KS Body 3 skin                                        -1.5827e-10      -0.120236    0.0000
+  KS Body 3 / Wing / Ribs ribs                         -3.66894e-11     -0.0365897    0.0000
+  KS Body 4 skin                                         -0.0493601       0.759938   -0.0650
+  KS Body 4 / HT / Ribs ribs                            -0.00177969         14.622   -0.0001
+  KS Body 5 skin                                         -0.0493185       0.759993   -0.0649
+  KS Body 5 / HT / Ribs ribs                            -0.00177832         14.622   -0.0001

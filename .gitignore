@@ -48,3 +48,17 @@ ue/.vsconfig
 /ue/Projects/p38_dust/
 /ue/Projects/p38_dust_prop/
 /ue/tools/fea_probes/
+# Optimisation run output (range_opt.py / tacs_thickness_opt.py): one
+# directory per run, gigabytes of per-evaluation projects and meshes.
+/ue/Projects/my_drone_opt/
+/ue/Projects/my_drone_opt2/
+/ue/Projects/range_opt/
+# DUST sample case + scratch PDFs at the repository root
+/build/
+# A stray nested copy of this repository (its own .git inside)
+/ue/devel_1/
+
+# ---- 3D-printing slicer output (STL exports, CHITUBOX .ctp/.ctb) ----
+*.stl
+*.ctp
+*.ctb

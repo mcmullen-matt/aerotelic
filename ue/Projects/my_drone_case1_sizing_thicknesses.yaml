@@ -1,0 +1,15 @@
+# sized thicknesses (m) by component, from tacs_thickness_opt.py
+"BoolOp 1 / Body 1 / Fuselage / Frames ribs": 0.0003
+"BoolOp 1 / Body 1 / Fuselage / Longeron 1 ribs": 0.0003
+"BoolOp 1 / Body 1 / Fuselage / Longeron 2 ribs": 0.0003
+"BoolOp 1 / Body 1 / Fuselage / Longeron 3 ribs": 0.0003
+"BoolOp 1 / Body 1 / Fuselage / Longeron 4 ribs": 0.0003
+"BoolOp 1 / Body 1 / VT / Ribs ribs": 0.00114367
+"BoolOp 1 / Body 1 / Wing / Ribs ribs": 0.0003
+"BoolOp 1 / Body 1 / Wing / Front spar ribs": 0.0003
+"BoolOp 1 / Body 1 / Wing / Rear spar ribs": 0.0003
+"BoolOp 1 / Body 1 / HT / Ribs ribs": 0.00958694
+"BoolOp 1 / Body 2 / Wing / Ribs ribs": 0.0003
+"BoolOp 1 / Body 3 / Wing / Ribs ribs": 0.0003
+"BoolOp 1 / Body 4 / HT / Ribs ribs": 0.0042868
+"BoolOp 1 / Body 5 / HT / Ribs ribs": 0.0042868

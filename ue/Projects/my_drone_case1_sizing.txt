@@ -1,0 +1,40 @@
+TACS thickness sizing on /mnt/c/Users/Matt/AppData/Local/Temp/aerotelic_opt/case1
+SLSQP: Iteration limit reached (status 9, 30 iterations, 138 evaluations)
+mass 15.8944 kg -> 12.3107 kg (-22.55%); KS limit 1
+
+design variable                                       from mm      to mm
+Body 1 / Fuselage / Frames ribs                         2.000      0.300
+Body 1 / Fuselage / Longeron 1 ribs                     1.000      0.300
+Body 1 / Fuselage / Longeron 2 ribs                     1.000      0.300
+Body 1 / Fuselage / Longeron 3 ribs                     1.000      0.300
+Body 1 / Fuselage / Longeron 4 ribs                     1.000      0.300
+Body 1 / VT / Ribs ribs                                 1.500      1.144
+Body 1 / Wing / Ribs ribs                               2.000      0.300
+Body 1 / Wing / Front spar ribs                         2.000      0.300
+Body 1 / Wing / Rear spar ribs                          2.000      0.300
+Body 1 / HT / Ribs ribs                                 1.500      9.587
+Body 2 / Wing / Ribs ribs                               2.000      0.300
+Body 3 / Wing / Ribs ribs                               2.000      0.300
+Body 4 / HT / Ribs ribs                                 1.500      4.287
+Body 5 / HT / Ribs ribs                                 1.500      4.287
+
+component                                             KS from      KS to  margin to
+Body 1 skin                                            3.1795     0.9991     +0.017
+Body 1 / Fuselage / Frames ribs                        0.0990     0.2273     +4.049
+Body 1 / Fuselage / Longeron 1 ribs                    0.0697     0.0861    +15.240
+Body 1 / Fuselage / Longeron 2 ribs                    0.0643     0.0639   +137.918
+Body 1 / Fuselage / Longeron 3 ribs                    0.0642     0.0639   +147.674
+Body 1 / Fuselage / Longeron 4 ribs                    0.0697     0.0861    +15.251
+Body 1 / VT / Ribs ribs                                0.1166     0.1097    +11.521
+Body 1 / Wing / Ribs ribs                              0.0887     0.0929    +27.060
+Body 1 / Wing / Front spar ribs                        0.0873     0.1489     +7.852
+Body 1 / Wing / Rear spar ribs                         0.0841     0.1425     +8.069
+Body 1 / HT / Ribs ribs                                1.1340     0.2729     +2.938
+Body 2 skin                                            0.0916     0.0928    +21.630
+Body 2 / Wing / Ribs ribs                              0.0728     0.0732   +150.164
+Body 3 skin                                            0.0916     0.0928    +21.645
+Body 3 / Wing / Ribs ribs                              0.0728     0.0732   +150.265
+Body 4 skin                                            0.5371     0.5231     +0.994
+Body 4 / HT / Ribs ribs                                4.3744     1.0000     +0.011
+Body 5 skin                                            0.5371     0.5231     +0.994
+Body 5 / HT / Ribs ribs                                4.3744     1.0000     +0.011
