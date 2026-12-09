@@ -1,10 +1,19 @@
 """Aerostructural range optimisation of an electric aircraft (2026-12-01).
 
-    python range_opt.py --project <baseline.yaml> --out <dir> --groups <groups.json>
-                        [--config <optimisation.json>]
-                        [--max-evals 60] [--budget-hours 10] [--passes 2] [--weight-tol 0.02]
+    python range_opt.py <optimisation.yaml> [--out <dir>] [--max-evals N] [--budget-hours H]
+                        [--plan] [--baseline-only] [--x0 v1,v2,...]
                         [--ue <UnrealEditor-Cmd.exe>] [--uproject <AerotelicUE.uproject>]
-                        [--sizing-max-iter 12] [--f-min 6] [--no-sizing] [--baseline-only]
+
+ONE FILE drives a run (2026-12-07, Matt): the optimisation YAML that Model >
+Optimization writes (core/include/aerotelic/optimization_spec.hpp documents
+the shape). It names the project, the design variables with their bounds,
+the constraints (tail-volume bands, the failure-index limit, the first-mode
+floor, the trim tolerance), which of the project's load cases run (and which
+is the cruise, which carries the modes) and the run settings (output folder,
+budget, passes, sizing on/off). Several such files may sit beside one
+project: an optimisation set-up never changes the project itself. The file
+is copied into the output folder as optimization.yaml, so a run records its
+own set-up. The command-line options only override the file's run settings.
 
 THE OBJECTIVE. For a battery-electric aircraft the Breguet range is
 R = eta E_batt / (m g) x L/D: with the propulsive efficiency and the battery
@@ -28,15 +37,22 @@ gradients (tacs_range_sizing.py) to the four V-n cases and the frequency
 floor, so the simplex sees a structure already sized for every planform it
 tries -- the thickness groups are the groups file's.
 
-WHICH VARIABLES CHANGE (2026-12-03): by default all seven are the
-simplex's. --config <optimisation.json> (as written by Model >
-Optimization) overrides this per variable: {"variables": [{"name":
-"span_scale", "active": true, "min": 0.7, "max": 1.5, "baseline": 1.0},
-...]}. A variable with "active": false is held frozen at its baseline and
-dropped from the simplex vector (shrinking the search), its baseline still
-fed to every design; "min"/"max"/"baseline" override the built-in bounds.
-A changed active set or dimension needs a FRESH --out (the evaluations
-cache is keyed positionally on the design vector).
+WHICH VARIABLES CHANGE: the file's design_variables, each a PATH into the
+project YAML with absolute bounds. Which loop a variable belongs to is not a
+choice (2026-12-07): a path ending in a shell thickness (skin_thickness, or
+thickness under a structure's ribs / spars / frames / stringers) is a SIZING
+variable -- TACS's adjoint has sensitivities for thicknesses and for nothing
+else, and a thickness left to the simplex would be overwritten by the sizing
+in the same evaluation. Every other path is a SIMPLEX variable. Thickness
+variables sharing a `group` name share one sized value; one without a group
+is its own. The sizing's component patterns (what TACS calls the shells) are
+derived from the paths (derive_groups), the sized values are written back
+into each evaluation's project copy by the same paths. With run.sizing false
+the thicknesses stay at the project's values. A variable with active: false
+is held at its baseline. The seven legacy knobs (span_scale, ...) are still
+accepted as {"name": ...} entries. A changed active set or dimension needs a
+FRESH output folder (the evaluations cache is keyed positionally on the
+design vector); the driver refuses to resume otherwise.
 
 THE OPTIMISER is Nelder & Mead's downhill simplex exactly as
 core/src/tools/span_load_optimizer.cpp runs it (reflection 1, expansion 2,
@@ -222,25 +238,141 @@ def _short_label(key):
     return ("%s %s" % (ent, short)) if ent else short
 
 
-def resolve_variables(config_path, base_project):
-    """The effective design variables as a list of entry dicts, in file order:
-        {kind: 'name'|'path', key, label, lo, hi, step, baseline, active}
-    A 'name' entry is a built-in semantic knob (span_scale, ...): its bounds and
-    baseline come from VARIABLES, overridden by the config, and it is applied as
-    a scalar multiplier/increment by the commandlet (the pre-2026-12-03 scheme).
-    A 'path' entry (Model > Optimization's new form) addresses an ABSOLUTE
-    numeric leaf of the project YAML: its baseline is read from base_project at
-    that path, its min/max are constants from the config (either may be blank ->
-    +-inf) and the simplex step is derived. active:false holds the variable at
-    its baseline and drops it from the simplex vector. With no config, every
-    built-in name knob is active (today's run)."""
+# ---- the optimisation file (2026-12-07) ----
+
+def load_optimization_yaml(path):
+    """The optimisation file as a dict, with the paths it names resolved against
+    its own directory ('project', 'run.output') and the sections defaulted, so
+    callers index it without guards. Raises SystemExit with the reason on a
+    file that is not one."""
+    with open(path, "r", encoding="utf-8-sig") as fh:
+        try:
+            spec = yaml.safe_load(fh)
+        except yaml.YAMLError as e:
+            raise SystemExit("%s: %s" % (path, e))
+    if not isinstance(spec, dict) or "aerotelic_optimization" not in spec:
+        raise SystemExit("%s is not an Aerotelic optimisation file (no 'aerotelic_optimization' key)" % path)
+    base = os.path.dirname(os.path.abspath(path))
+
+    def resolve(p):
+        if not p:
+            return p
+        return os.path.normpath(p if os.path.isabs(p) else os.path.join(base, p))
+    spec["_file"] = os.path.abspath(path)
+    spec["project"] = resolve(spec.get("project"))
+    if not spec["project"]:
+        raise SystemExit("%s names no project" % path)
+    spec["design_variables"] = spec.get("design_variables") or []
+    con = spec.get("constraints") or {}
+    con["functions"] = con.get("functions") or []
+    con["structure"] = con.get("structure") or {}
+    con["trim"] = con.get("trim") or {}
+    spec["constraints"] = con
+    lc = spec.get("load_cases") or {}
+    lc["cases"] = lc.get("cases") or []
+    spec["load_cases"] = lc
+    run = spec.get("run") or {}
+    run["output"] = resolve(run.get("output"))
+    spec["run"] = run
+    return spec
+
+
+# The routing rule, mirrored from optimization_spec.cpp: a path whose last
+# component is `skin_thickness`, or `thickness` below a `structure` key, is a
+# shell thickness the inner TACS loop sizes.
+def is_thickness_path(path):
+    toks = _path_tokens(path)
+    if not toks:
+        return False
+    if toks[-1] == "skin_thickness":
+        return True
+    return toks[-1] == "thickness" and "structure" in toks[:-1]
+
+
+def component_pattern(path):
+    """(kind, regex) matching the TACS components a thickness path owns, in
+    the component strings structural_fea_tacs.py gives them:
+        "<bool> / <body> / skin of <Entity>[ (mirror)][ / <Body>] skin"
+        "<bool> / <body> / <Entity>[ (mirror)] / <Layer>[ (2)] ribs"
+    (AerotelicFeaModelBuilder.cpp labels + the python " skin"/" ribs" suffix).
+    The layer of a wing's ribs is "Ribs", of a fuselage's frames "Frames"; a
+    spar or stringer is its own name. Raises ValueError on a path that is not
+    a thickness."""
+    toks = _path_tokens(path)
+    if not is_thickness_path(path):
+        raise ValueError("%s is not a thickness" % path)
+    entity = None
+    for t in toks:
+        if t.startswith("[name="):
+            entity = t[6:-1]
+            break
+    if entity is None:
+        raise ValueError("%s names no entity" % path)
+    ent = re.escape(entity) + r"(?: \(mirror\))?"
+    if toks[-1] == "skin_thickness":
+        body = None
+        for i, t in enumerate(toks[:-1]):
+            if t == "bodies" and i + 1 < len(toks) and toks[i + 1].startswith("[name="):
+                body = toks[i + 1][6:-1]
+        if body is None:
+            raise ValueError("%s: a skin thickness must name its body" % path)
+        # a single-body entity's skin carries no body suffix, a multi-body one does
+        return "skin", r"/ skin of %s(?: / %s)? skin$" % (ent, re.escape(body))
+    # a structure layer: ribs / frames by kind, spars / stringers by name
+    i = toks.index("structure")
+    rest = toks[i + 1:-1]   # e.g. ['ribs'] or ['spars', '[name=Rear spar]']
+    if not rest:
+        raise ValueError("%s: no structure layer" % path)
+    if rest[0] == "ribs":
+        layer = "Ribs"
+    elif rest[0] == "frames":
+        layer = "Frames"
+    elif rest[0] in ("spars", "stringers"):
+        if len(rest) < 2 or not rest[1].startswith("[name="):
+            raise ValueError("%s: a %s thickness must name the member" % (path, rest[0][:-1]))
+        layer = rest[1][6:-1]
+    else:
+        raise ValueError("%s: unknown structure layer %r" % (path, rest[0]))
+    return "rib", r"/ %s / %s(?: \(\d+\))? ribs$" % (ent, re.escape(layer))
+
+
+def derive_groups(thickness_vars):
+    """The sizing groups from the thickness variables: one per distinct group
+    name (a variable without a name is its own group, named by its label).
+    {group: {kind, match: [regex...], min, max, paths: [...]}}; kind is None
+    when a group mixes skins and layers (the sizing then matches either). The
+    bounds of a shared group are the intersection of its members'."""
+    groups = {}
+    for v in thickness_vars:
+        g = v.get("group") or v["label"]
+        kind, pat = component_pattern(v["key"])
+        spec = groups.setdefault(g, {"kind": kind, "match": [], "min": None, "max": None, "paths": []})
+        if spec["kind"] != kind:
+            spec["kind"] = None
+        spec["match"].append(pat)
+        spec["paths"].append(v["key"])
+        if math.isfinite(v["lo"]):
+            spec["min"] = v["lo"] if spec["min"] is None else max(spec["min"], v["lo"])
+        if math.isfinite(v["hi"]):
+            spec["max"] = v["hi"] if spec["max"] is None else min(spec["max"], v["hi"])
+    for g, spec in groups.items():
+        if spec["min"] is not None and spec["max"] is not None and spec["max"] <= spec["min"]:
+            raise SystemExit("thickness group %s: its members' bounds do not intersect" % g)
+    return groups
+
+
+def resolve_variables(spec, base_project):
+    """The design variables as entry dicts, in file order:
+        {kind: 'name'|'path', key, label, lo, hi, step, baseline, active, thickness, group}
+    A 'path' entry addresses an ABSOLUTE numeric leaf of the project YAML: its
+    baseline is read from base_project at that path, its min/max are the
+    file's (either may be absent -> +-inf) and the simplex step is derived.
+    `thickness` marks a sizing variable (is_thickness_path); it never enters
+    the simplex vector. A 'name' entry is a legacy semantic knob (span_scale,
+    ...) with bounds from VARIABLES. active:false holds a variable at its
+    baseline."""
     name_defaults = {n: (lo, hi, step, bl) for (n, lo, hi, step, bl) in VARIABLES}
-    rows = None
-    if config_path:
-        with open(config_path, "r", encoding="utf-8-sig") as fh:
-            rows = json.load(fh).get("variables", None)
-    if rows is None:
-        rows = [{"name": n} for n in name_defaults]
+    rows = spec["design_variables"]
 
     def bound(v, default):
         return default if v in (None, "") else float(v)
@@ -264,7 +396,8 @@ def resolve_variables(config_path, base_project):
                 bl = blc
             span = (hi - lo) if (math.isfinite(lo) and math.isfinite(hi)) else None
             step = float(row.get("step", 0.1 * span if span else max(abs(bl) * 0.15, 0.1)))
-            entries.append({"kind": "path", "key": path, "label": _short_label(path), "lo": lo, "hi": hi, "step": step, "baseline": bl, "active": active})
+            entries.append({"kind": "path", "key": path, "label": _short_label(path), "lo": lo, "hi": hi, "step": step, "baseline": bl, "active": active,
+                            "thickness": is_thickness_path(path), "group": str(row.get("group") or "")})
         else:
             name = row.get("name")
             if name not in name_defaults:
@@ -281,26 +414,19 @@ def resolve_variables(config_path, base_project):
                 blc = min(max(bl, lo), hi)
                 log("  config: %s baseline %g outside [%g, %g], clipped to %g" % (name, bl, lo, hi, blc))
                 bl = blc
-            entries.append({"kind": "name", "key": name, "label": name, "lo": lo, "hi": hi, "step": step, "baseline": bl, "active": active})
+            entries.append({"kind": "name", "key": name, "label": name, "lo": lo, "hi": hi, "step": step, "baseline": bl, "active": active, "thickness": False, "group": ""})
     return entries
 
 
-def resolve_constraints(config_path):
-    """The user's constraint specs from the config's optional "constraints" array:
+def resolve_constraints(spec):
+    """The user's constraint functions from the file's constraints.functions:
         [{function, min, max}]  ->  [{key, label, lo, hi}]
     Each function must be a known CONSTRAINT_FUNCTIONS key; min/max are ABSOLUTE
-    thresholds on the function's value (either may be blank -> unbounded). A
+    thresholds on the function's value (either may be absent -> unbounded). A
     design whose value leaves [lo, hi] is penalised in measure(), so it is never
     the feasible best. Unknown functions are skipped with a note; a spec with no
-    bound at all is pointless and dropped. Returns [] when there is no config or
-    no constraints section."""
-    if not config_path:
-        return []
-    try:
-        with open(config_path, "r", encoding="utf-8-sig") as fh:
-            rows = json.load(fh).get("constraints", None)
-    except FileNotFoundError:
-        return []
+    bound at all is pointless and dropped."""
+    rows = spec["constraints"]["functions"]
     if not rows:
         return []
 
@@ -355,23 +481,26 @@ def trefftz(y, l_over_q, span, area, n_terms=8):
 # ---- one evaluation ----
 
 class Evaluator:
-    def __init__(self, args, groups, variables, base_project, project_path, constraints=None):
+    def __init__(self, args, spec, variables, base_project, project_path, constraints=None):
+        # args: the run settings (a namespace: out, passes, weight_tol, f_min,
+        # ks_limit, no_sizing, sizing_max_iter, sizing_ftol, ue, uproject,
+        # ue_timeout, sizing_timeout), from the optimisation file + overrides.
         self.args = args
-        self.groups = groups
         # User constraint specs (function_key, lo, hi) evaluated in measure();
-        # config-driven, so they only affect the penalty/reporting, not the cache
+        # file-driven, so they only affect the penalty/reporting, not the cache
         # key or simplex dimension. A changed set is re-applied to NEW evaluations
         # (cached ones keep the penalty they were scored with, as every penalty
         # does), so it needs no cache invalidation -- only a soft note on resume.
         self.constraints = constraints or []
-        # The resolved design variables (entry dicts). active is the simplex
-        # vector's order; the split lets each kind reach the design its own way:
-        # 'name' knobs go into design.json, 'path' leaves become absolute
-        # overrides on a per-evaluation copy of the project YAML.
+        # The resolved design variables (entry dicts). The SIMPLEX vector is the
+        # active non-thickness entries, in file order; the active THICKNESS
+        # entries are the sizing's (derive_groups), never the simplex's. 'name'
+        # knobs go into design.json, 'path' leaves become absolute overrides on
+        # the per-evaluation copy of the project YAML (sized thicknesses too).
         self.variables = variables
         self.base_project = base_project          # the baseline project as a dict
         self.project_path = project_path          # the baseline project on disk
-        active = [e for e in variables if e["active"]]
+        active = [e for e in variables if e["active"] and not e["thickness"]]
         self.active = active
         self.var_names = [e["key"] for e in active]       # vector order, full keys (CSV/cache)
         self.var_labels = [e["label"] for e in active]    # compact, for figures/logs
@@ -379,7 +508,25 @@ class Evaluator:
         self.name_idx = [(i, e["key"]) for i, e in enumerate(active) if e["kind"] == "name"]
         self.path_idx = [(i, e["key"]) for i, e in enumerate(active) if e["kind"] == "path"]
         self.path_frozen = [(e["key"], e["baseline"]) for e in variables if e["kind"] == "path" and not e["active"]]
-        self.has_path = any(e["kind"] == "path" for e in variables)
+        self.thickness_vars = [e for e in variables if e["thickness"] and e["active"]]
+        self.groups = derive_groups(self.thickness_vars) if not args.no_sizing else {}
+        if self.thickness_vars and args.no_sizing:
+            log("sizing is off: the %d thickness variable(s) stay at the project's values" % len(self.thickness_vars))
+        # the project's load cases this run uses (by name), the cruise and the
+        # modes case; checked against the project so a renamed case is caught
+        # before the first evaluation, not inside it.
+        lc = spec["load_cases"]
+        self.case_names = [str(c) for c in lc["cases"]]
+        self.cruise_case = str(lc.get("cruise") or "")
+        self.modes_case = str(lc.get("modes") or "")
+        project_cases = [str(a.get("name")) for a in ((base_project.get("load_cases") or {}).get("aero") or [])]
+        if project_cases:
+            for nm in self.case_names + [n for n in (self.cruise_case, self.modes_case) if n]:
+                if nm not in project_cases:
+                    raise SystemExit("the optimisation file names the load case %r, which the project does not have (it has %s)" % (nm, project_cases))
+        elif self.case_names or self.cruise_case or self.modes_case:
+            log("  note: the project has no aero load cases of its own; the commandlet's default set runs and the file's case names are ignored")
+        self.cm_tolerance = spec["constraints"]["trim"].get("cm_tolerance")
         self.out = os.path.abspath(args.out)
         os.makedirs(self.out, exist_ok=True)
         self.cache_path = os.path.join(self.out, "evaluations.json")
@@ -410,10 +557,6 @@ class Evaluator:
         for e in self.cache["evaluations"]:
             if e.get("measure") is not None:
                 e["J"] = self.objective(e["measure"])
-        self.extra = None
-        if args.extra_design:
-            with open(args.extra_design, "r", encoding="utf-8-sig") as f:
-                self.extra = json.load(f)
 
     @staticmethod
     def _load(path, default):
@@ -440,23 +583,29 @@ class Evaluator:
         return None
 
     # ---- the per-evaluation project (path overrides) ----
-    def write_project(self, x, pass_dir):
-        """The project file this evaluation runs on, and its cruise ratio k.
-        With 'path' variables, write a per-evaluation copy of the baseline
-        project with the active values and the frozen path baselines set as
-        ABSOLUTE overrides; otherwise run the baseline project untouched. k
-        follows the project's own v_c_k when present (so a v_c_k override or a
-        file-set cruise ratio reaches the aero cruise)."""
+    def write_project(self, x, pass_dir, thicknesses):
+        """The project file this evaluation runs on, and its cruise ratio k: a
+        per-evaluation copy of the baseline project with the simplex's values,
+        the frozen path baselines and the sized thicknesses ({group: t} from
+        the last sizing; absent = the project's own) set as ABSOLUTE overrides,
+        and its aero load cases cut down to the ones the optimisation file
+        names. k follows the project's own v_c_k when present (so a v_c_k
+        override or a file-set cruise ratio reaches the aero cruise)."""
         def cruise_k(proj):
             try:
                 return float(path_get(proj, "load_cases.vn_diagram.v_c_k"))
             except Exception:  # noqa: BLE001
                 return None
-        if not self.has_path:
-            return self.project_path, cruise_k(self.base_project)
         proj = copy.deepcopy(self.base_project)
         overrides = list(self.path_frozen) + [(key, float(x[i])) for i, key in self.path_idx]
+        for g, t in (thicknesses or {}).items():
+            for p in self.groups.get(g, {}).get("paths", []):
+                overrides.append((p, float(t)))
         apply_overrides(proj, overrides)
+        if self.case_names:
+            lc = proj.get("load_cases") or {}
+            if lc.get("aero"):
+                lc["aero"] = [a for a in lc["aero"] if str(a.get("name")) in self.case_names]
         # If a variable drives the cruise ratio v_c_k, widen the project's band
         # (v_c_k_min/v_c_k_max) to the variable's bounds: the commandlet clamps
         # the cruise ratio to that band, so without this the picker's range is
@@ -477,52 +626,31 @@ class Evaluator:
         return out, cruise_k(proj)
 
     # ---- the design file (orchestration + 'name' knobs) ----
-    def design_json(self, x, thicknesses, trim_start, cruise_k=None):
+    def design_json(self, x, trim_start, cruise_k=None):
         # The 'name' knobs: every one present (frozen at baseline, active from
         # the vector) so the blocks below never KeyError; the geometry blocks
         # are emitted only when such knobs exist (otherwise geometry comes from
-        # the overridden project YAML and the commandlet leaves it be).
+        # the overridden project YAML and the commandlet leaves it be). The
+        # thicknesses are NOT here any more (2026-12-07): sized values go into
+        # the project copy by path (write_project), so the file's structure
+        # blocks cannot silently override them.
         nv = dict(self.name_all)
         for i, key in self.name_idx:
             nv[key] = x[i]
         k = nv.get("v_c_k", cruise_k if cruise_k is not None else 1.0)
-        d = {
-            "cruise": {"k": k, "bins": 40},
-            "tolerances": {"cm": 0.05},
-            "skins": {}, "wing_structures": {}, "frame_structures": {},
-        }
+        d = {"cruise": {"k": k, "bins": 40}}
+        if self.cm_tolerance is not None:
+            d["tolerances"] = {"cm": float(self.cm_tolerance)}
+        if self.cruise_case or self.modes_case:
+            d["cases"] = {k2: v for k2, v in (("cruise", self.cruise_case), ("modes", self.modes_case)) if v}
         if any(n in nv for n in ("span_scale", "chord_scale_root", "chord_scale_tip", "twist_add_mid", "twist_add_tip")):
             d["wing"] = {"entity": "Wing", "span_scale": nv.get("span_scale", 1.0), "chord_scale_root": nv.get("chord_scale_root", 1.0),
                          "chord_scale_tip": nv.get("chord_scale_tip", 1.0), "twist_add_mid": nv.get("twist_add_mid", 0.0), "twist_add_tip": nv.get("twist_add_tip", 0.0)}
         if "ht_chord_scale" in nv:
             d["ht"] = {"entity": "HT", "chord_scale": nv["ht_chord_scale"]}
-        # Fixed entries every design carries (--extra-design): e.g. the
-        # material of bodies the file leaves without one, default trim
-        # starting points, trim settings.
-        for key, val in (self.extra or {}).items():
-            if isinstance(val, dict) and isinstance(d.get(key), dict):
-                d[key].update(json.loads(json.dumps(val)))
-            else:
-                d[key] = json.loads(json.dumps(val))
         # The last evaluation's trimmed states as this one's starting points.
         if trim_start:
-            d.setdefault("trim_start", {}).update(trim_start)
-        if thicknesses:
-            for g, t in thicknesses.items():
-                apply = self.groups.get(g, {}).get("apply", {})
-                for skin in apply.get("skins", []):
-                    if isinstance(d["skins"].get(skin), dict):
-                        d["skins"][skin]["thickness"] = t
-                    else:
-                        d["skins"][skin] = t
-                for ent in apply.get("wing_ribs", []):
-                    d["wing_structures"].setdefault(ent, {})["ribs"] = t
-                for ent in apply.get("wing_spars", []):
-                    d["wing_structures"].setdefault(ent, {}).setdefault("spars", {})["*"] = t
-                for ent in apply.get("frames", []):
-                    d["frame_structures"].setdefault(ent, {})["frames"] = t
-                for ent in apply.get("stringers", []):
-                    d["frame_structures"].setdefault(ent, {})["stringers"] = t
+            d["trim_start"] = dict(trim_start)
         return d
 
     # ---- the two external steps ----
@@ -553,11 +681,13 @@ class Evaluator:
             start_path = os.path.join(size_dir, "start.json")
             with open(start_path, "w", encoding="utf-8") as f:
                 json.dump(start, f)
+        # the sizing's groups file: what tacs_range_sizing.py reads (kind, match,
+        # min, max); the paths are this driver's own bookkeeping
         groups_path = os.path.join(size_dir, "groups.json")
         with open(groups_path, "w", encoding="utf-8") as f:
-            json.dump({g: {k: v for k, v in spec.items() if k != "apply"} for g, spec in self.groups.items()}, f)
-        parts = ["cd %s" % to_wsl(TOOLS), "%s -u tacs_range_sizing.py --jobs %s --groups %s --out %s --ks-limit 1.0 --f-min %g --modes-job 0 --modes 3 --max-iter %d --ftol %g%s" % (
-            TACS_PYTHON, " ".join(to_wsl(j) for j in jobs), to_wsl(groups_path), to_wsl(size_dir), self.args.f_min, self.args.sizing_max_iter, self.args.sizing_ftol,
+            json.dump({g: {k: v for k, v in spec.items() if k != "paths" and v is not None} for g, spec in self.groups.items()}, f, indent=1)
+        parts = ["cd %s" % to_wsl(TOOLS), "%s -u tacs_range_sizing.py --jobs %s --groups %s --out %s --ks-limit %g --f-min %g --modes-job 0 --modes 3 --max-iter %d --ftol %g%s" % (
+            TACS_PYTHON, " ".join(to_wsl(j) for j in jobs), to_wsl(groups_path), to_wsl(size_dir), self.args.ks_limit, self.args.f_min, self.args.sizing_max_iter, self.args.sizing_ftol,
             (" --start " + to_wsl(start_path)) if start_path else "")]
         script = os.path.join(size_dir, "run.sh")
         with open(script, "w", encoding="utf-8", newline="\n") as f:
@@ -666,9 +796,10 @@ class Evaluator:
             m["feasible"] = bool(sizing.get("feasible"))
             ks = float(sizing.get("worst_ks") or 0.0)
             f1 = sizing.get("f1")
-            if ks > 1.0 + 1e-3:
-                m["penalty"] += 5.0 * (ks - 1.0)
-                m["notes"].append("structure: worst KS %.3f (%s)" % (ks, sizing.get("worst_component")))
+            ks_limit = float(self.args.ks_limit)
+            if ks > ks_limit * (1.0 + 1e-3):
+                m["penalty"] += 5.0 * (ks - ks_limit) / ks_limit
+                m["notes"].append("structure: worst KS %.3f above %.3g (%s)" % (ks, ks_limit, sizing.get("worst_component")))
             if f1 is not None and np.isfinite(f1) and f1 < self.args.f_min * (1 - 1e-3):
                 m["penalty"] += 5.0 * (self.args.f_min - f1) / self.args.f_min
                 m["notes"].append("structure: f1 %.2f Hz below %.1f" % (f1, self.args.f_min))
@@ -727,8 +858,8 @@ class Evaluator:
         for p in range(self.args.passes):
             pass_dir = os.path.join(out_dir, "pass%d" % (p + 1))
             os.makedirs(pass_dir, exist_ok=True)
-            project_path, cruise_k = self.write_project(x, pass_dir)
-            design = self.design_json(x, thicknesses, trim_start, cruise_k)
+            project_path, cruise_k = self.write_project(x, pass_dir, thicknesses)
+            design = self.design_json(x, trim_start, cruise_k)
             design_path = os.path.join(pass_dir, "design.json")
             with open(design_path, "w", encoding="utf-8") as f:
                 json.dump(design, f, indent=1)
@@ -1131,7 +1262,7 @@ def write_figures(ev, best, baseline):
 def write_report(ev, best, baseline, n_evals, iterations, seconds):
     out = ev.out
     m0, mb = baseline["measure"], best["measure"]
-    lines = ["# Range optimisation of my_drone (electric Breguet: range ~ (L/D) / m)", "",
+    lines = ["# Range optimisation of %s (electric Breguet: range ~ (L/D) / m)" % os.path.splitext(os.path.basename(ev.project_path))[0], "",
              "Run of %s; %d evaluations, %d simplex iterations, %.1f h." % (time.strftime("%Y-%m-%d"), n_evals, iterations, seconds / 3600.0), "",
              "| | baseline | best | change |", "|---|---|---|---|"]
 
@@ -1204,59 +1335,100 @@ def write_report(ev, best, baseline, n_evals, iterations, seconds):
     log("report written to %s" % os.path.join(out, "report.md"))
 
 
+def _fmt_bound(v):
+    return ("%.4g" % v) if v is not None and math.isfinite(v) else ("-inf" if v is None or v < 0 else "+inf")
+
+
 def main(argv):
     import argparse
+    from types import SimpleNamespace
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--project", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--groups", required=True)
-    ap.add_argument("--max-evals", type=int, default=60)
-    ap.add_argument("--budget-hours", type=float, default=10.0)
-    ap.add_argument("--passes", type=int, default=2)
-    ap.add_argument("--weight-tol", type=float, default=0.02)
+    ap.add_argument("optimization", help="the optimisation YAML (Model > Optimization writes it)")
+    ap.add_argument("--out", default=None, help="output folder (default: the file's run.output)")
+    ap.add_argument("--max-evals", type=int, default=None, help="override the file's run.max_evals")
+    ap.add_argument("--budget-hours", type=float, default=None, help="override the file's run.budget_hours")
     ap.add_argument("--ue", default=UE_CMD)
     ap.add_argument("--uproject", default=UPROJECT)
     ap.add_argument("--ue-timeout", type=float, default=3600.0)
     ap.add_argument("--sizing-timeout", type=float, default=3600.0)
-    ap.add_argument("--sizing-max-iter", type=int, default=12)
-    ap.add_argument("--sizing-ftol", type=float, default=1e-4)
-    ap.add_argument("--f-min", type=float, default=6.0)
-    ap.add_argument("--no-sizing", action="store_true")
-    ap.add_argument("--extra-design", default=None, help="JSON merged into every design (fixed skins/materials, control, ...)")
-    ap.add_argument("--config", default=None, help="optimisation config JSON (Model > Optimization): the active variables and their min/max/baseline")
+    ap.add_argument("--plan", action="store_true", help="print the resolved variables, sizing groups, load cases and settings, then exit (nothing runs)")
     ap.add_argument("--baseline-only", action="store_true")
-    ap.add_argument("--x0", default=None, help="comma-separated start vector over the ACTIVE variables (default: their baselines)")
-    args = ap.parse_args(argv[1:])
-    with open(args.groups, "r", encoding="utf-8-sig") as f:
-        groups = json.load(f)
-    with open(args.project, "r", encoding="utf-8-sig") as f:
+    ap.add_argument("--x0", default=None, help="comma-separated start vector over the ACTIVE simplex variables (default: their baselines)")
+    a = ap.parse_args(argv[1:])
+
+    spec = load_optimization_yaml(a.optimization)
+    run = spec["run"]
+    structure = spec["constraints"]["structure"]
+    out = os.path.abspath(a.out) if a.out else run.get("output")
+    if not out:
+        raise SystemExit("no output folder: set run.output in %s or pass --out" % a.optimization)
+    args = SimpleNamespace(
+        out=out, passes=int(run.get("passes", 2)), weight_tol=float(run.get("weight_tolerance", 0.02)),
+        f_min=float(structure.get("f_min_hz", 6.0)), ks_limit=float(structure.get("ks_limit", 1.0)),
+        no_sizing=not bool(run.get("sizing", True)), sizing_max_iter=int(run.get("sizing_max_iter", 12)),
+        sizing_ftol=float(run.get("sizing_ftol", 1e-4)),
+        ue=a.ue, uproject=a.uproject, ue_timeout=a.ue_timeout, sizing_timeout=a.sizing_timeout)
+    max_evals = a.max_evals if a.max_evals is not None else int(run.get("max_evals", 60))
+    budget_hours = a.budget_hours if a.budget_hours is not None else float(run.get("budget_hours", 10.0))
+    project_path = spec["project"]
+    if not os.path.isfile(project_path):
+        raise SystemExit("the project %s named by %s does not exist" % (project_path, a.optimization))
+    with open(project_path, "r", encoding="utf-8-sig") as f:
         base_project = yaml.safe_load(f)
-    variables = resolve_variables(args.config, base_project)
-    active = [e for e in variables if e["active"]]
+    log("optimisation file %s" % spec["_file"])
+    log("  project %s; output %s" % (project_path, out))
+    variables = resolve_variables(spec, base_project)
+    active = [e for e in variables if e["active"] and not e["thickness"]]
+    sizing_vars = [e for e in variables if e["active"] and e["thickness"]]
     frozen = [e for e in variables if not e["active"]]
-    log("design variables: active %s%s" % ([e["label"] for e in active], ("; frozen " + str([e["label"] for e in frozen])) if frozen else ""))
-    constraints = resolve_constraints(args.config)
+    log("simplex variables: %s%s" % ([e["label"] for e in active], ("; frozen " + str([e["label"] for e in frozen])) if frozen else ""))
+    for e in active:
+        log("  %s: baseline %.4g in [%s, %s], step %.3g" % (e["label"], e["baseline"], _fmt_bound(e["lo"]), _fmt_bound(e["hi"]), e["step"]))
+    groups = derive_groups(sizing_vars)
+    log("sizing variables: %d thickness path(s) in %d group(s)%s" % (len(sizing_vars), len(groups), " -- sizing is OFF, they stay at the project's values" if args.no_sizing else ""))
+    for g, s in groups.items():
+        log("  group %s: %s, bounds [%s, %s]" % (g, s["kind"] or "skin+rib", _fmt_bound(s["min"]) if s["min"] is not None else "default", _fmt_bound(s["max"]) if s["max"] is not None else "default"))
+        for p, pat in zip(s["paths"], s["match"]):
+            log("    %s  ->  /%s/" % (p, pat))
+    constraints = resolve_constraints(spec)
     if constraints:
-        log("constraints: " + "; ".join("%s in [%s, %s]" % (
-            c["label"], ("%.4g" % c["lo"]) if math.isfinite(c["lo"]) else "-inf",
-            ("%.4g" % c["hi"]) if math.isfinite(c["hi"]) else "+inf") for c in constraints))
-    ev = Evaluator(args, groups, variables, base_project, os.path.abspath(args.project), constraints=constraints)
+        log("constraints: " + "; ".join("%s in [%s, %s]" % (c["label"], _fmt_bound(c["lo"]), _fmt_bound(c["hi"])) for c in constraints))
+    log("structure: failure index <= %g, first mode >= %g Hz%s" % (args.ks_limit, args.f_min,
+        ("; trim |C_m| <= %g" % spec["constraints"]["trim"]["cm_tolerance"]) if spec["constraints"]["trim"].get("cm_tolerance") is not None else "; trim tolerance = the project's"))
+    lc = spec["load_cases"]
+    log("load cases: %s; cruise %s; modes %s" % (lc["cases"] or "all of the project's", lc.get("cruise") or "(V_C anchor / 'Cruise')", lc.get("modes") or "(first structural case)"))
+    log("run: up to %d evaluations in %.1f h, %d pass(es), weight tolerance %.3g, sizing %s (%d iterations, ftol %g)" % (
+        max_evals, budget_hours, args.passes, args.weight_tol, "off" if args.no_sizing else "on", args.sizing_max_iter, args.sizing_ftol))
+    if a.plan:
+        # the Evaluator's own checks (load-case names, a resumable output folder) without running anything
+        existed = os.path.isdir(out)
+        Evaluator(args, spec, variables, base_project, project_path, constraints=constraints)
+        if not existed and os.path.isdir(out) and not os.listdir(out):
+            os.rmdir(out)   # the Evaluator makes its folder; a plan leaves nothing behind
+        log("plan only: nothing was run")
+        return 0
+
+    os.makedirs(out, exist_ok=True)
+    # the run records its own set-up
+    shutil.copy(spec["_file"], os.path.join(out, "optimization.yaml"))
+    ev = Evaluator(args, spec, variables, base_project, project_path, constraints=constraints)
+    ev.state["optimization_file"] = spec["_file"]
     t_start = time.time()
     x0 = np.array([e["baseline"] for e in active], dtype=np.float64)
-    if args.x0:
-        x0 = np.array([float(s) for s in args.x0.split(",")], dtype=np.float64)
+    if a.x0:
+        x0 = np.array([float(s) for s in a.x0.split(",")], dtype=np.float64)
         if len(x0) != len(active):
-            raise SystemExit("--x0 has %d values but %d variables are active" % (len(x0), len(active)))
+            raise SystemExit("--x0 has %d values but %d simplex variables are active" % (len(x0), len(active)))
     lo = np.array([e["lo"] for e in active])
     hi = np.array([e["hi"] for e in active])
     step = np.array([e["step"] for e in active])
     baseline = ev.evaluate(x0, label="baseline")
-    if args.baseline_only or len(active) == 0:
+    if a.baseline_only or len(active) == 0:
         if len(active) == 0:
-            log("no active design variables; evaluated the baseline only")
+            log("no active simplex variables; evaluated the baseline only")
             write_report(ev, baseline, baseline, 1, 0, time.time() - t_start)
         return 0
-    xb, fb, n_evals, iterations = nelder_mead(ev.evaluate, x0, lo, hi, step, args.max_evals, args.budget_hours * 3600.0, t_start)
+    xb, fb, n_evals, iterations = nelder_mead(ev.evaluate, x0, lo, hi, step, max_evals, budget_hours * 3600.0, t_start)
     best = ev.find(np.clip(xb, lo, hi)) or baseline
     # the best FEASIBLE evaluation in the cache (the simplex's best may carry a penalty)
     feas = [e for e in ev.cache["evaluations"] if (e.get("measure") or {}).get("feasible") and (e.get("measure") or {}).get("penalty", 1) == 0]

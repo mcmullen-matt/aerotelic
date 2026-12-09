@@ -2,13 +2,13 @@
 
 #include "CoreMinimal.h"
 
-// Model > Optimization (2026-12-03): choose which design variables the range
-// optimiser (ue/tools/range_opt.py) is allowed to change over a single run, and
-// set the minimum, maximum and baseline of each. A variable left unticked is
-// held frozen at its baseline and dropped from the simplex, shrinking the
-// search. The choices are written to a sidecar JSON beside the project
-// (<project>_optimization.json) that the driver reads with --config; the YAML
-// project file is untouched.
+// Model > Optimization (2026-12-03; one-file form 2026-12-07): edit ONE
+// standalone optimisation YAML beside the project -- the design variables with
+// their bounds (a thickness carries its sizing group and is the inner TACS
+// loop's; everything else the outer simplex's), the constraints, which of the
+// project's load cases run, and the run settings -- and launch/watch
+// ue/tools/range_opt.py on it. Several files may sit beside one project; the
+// project itself is never touched. core/optimization_spec.hpp is the schema.
 //
 // Modeless; Status receives the status-bar line.
 void ShowAerotelicOptimizationDialog(TFunction<void(const FText&)> Status);

@@ -16,16 +16,19 @@
 #include "Framework/Application/SlateApplication.h"
 #include "Misc/Paths.h"
 #include "Misc/FileHelper.h"
+#include "Misc/ConfigCacheIni.h"
+#include "Misc/SecureHash.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/FileManager.h"
-#include "Dom/JsonObject.h"
-#include "Serialization/JsonSerializer.h"
 
 #include "Containers/Ticker.h"
 #include "DesktopPlatformModule.h"
 #include "IDesktopPlatform.h"
 
+#include <algorithm>
+
 #include "yaml-cpp/yaml.h"
+#include "aerotelic/optimization_spec.hpp"
 
 #include "Widgets/AerotelicDialogWindow.h"
 #include "Widgets/NumericEntry.h"
@@ -46,6 +49,16 @@
 
 #define LOCTEXT_NAMESPACE "OptimizationDialog"
 
+DEFINE_LOG_CATEGORY_STATIC(LogAerotelicOptimization, Log, All);
+
+// THE OPTIMISATION FILE (2026-12-07, Matt): everything one run of the range
+// optimiser needs is ONE standalone YAML beside the project -- the design
+// variables with bounds (thicknesses carry a sizing group), the constraints,
+// which of the project's load cases run, and the run settings. Several may sit
+// beside one project; none touches the project. core/optimization_spec.hpp is
+// the schema (read/write/validate), range_opt.py reads the same text. This
+// dialog edits one such file: every change is written straight back to it.
+
 namespace
 {
 	// One node of the project YAML hierarchy shown in the tree. A leaf is a
@@ -60,13 +73,17 @@ namespace
 		TArray<TSharedPtr<FVarNode>> Children;
 	};
 
-	// A design variable the user has chosen: a path, its current value, and the
-	// absolute min/max bounds (either may be blank = unbounded on that side).
+	// A design variable the user has chosen: a path, its current value, the
+	// absolute min/max bounds (either may be blank = unbounded on that side),
+	// whether it is active, and -- for a thickness -- its sizing group.
 	struct FSelVar
 	{
 		FString Path;
 		double Current = 0.0;
 		FString Min, Max;    // as typed; blank means unbounded
+		bool bActive = true;
+		bool bThickness = false;   // sized by the inner TACS loop (never the simplex's)
+		FString Group;             // thickness only; blank = its own group
 	};
 
 	// One predefined constraint function the user may bound. Key must match a
@@ -104,6 +121,15 @@ namespace
 		{ TEXT("Jet trainer"),      0.70, 0.06 },
 		{ TEXT("Small UAV"),        0.45, 0.03 },
 	};
+
+	// A load case of the project, chosen or not for the run.
+	struct FCaseRow
+	{
+		FString Name;
+		bool bOn = true;
+	};
+
+	const TCHAR* kAutomatic = TEXT("(automatic)");
 
 	bool ParseNum(const YAML::Node& Y, double& Out)
 	{
@@ -239,31 +265,64 @@ namespace
 		return ParseNum(Node, Out);
 	}
 
+	FString FromStd(const std::string& S) { return FString(UTF8_TO_TCHAR(S.c_str())); }
+	std::string ToStd(const FString& S) { return std::string(TCHAR_TO_UTF8(*S)); }
+
+	// A bound as typed -> the spec's sentinel, and back.
+	double BoundFromText(const FString& S)
+	{
+		const FString T = S.TrimStartAndEnd();
+		return T.IsEmpty() ? aerotelic::OptimizationVariable::kUnbounded : FCString::Atod(*T);
+	}
+	FString BoundToText(double V)
+	{
+		return V == aerotelic::OptimizationVariable::kUnbounded ? FString() : FString::Printf(TEXT("%g"), V);
+	}
+
+	// The last optimisation file used with a project (per user, in the game
+	// user settings ini), keyed by a hash of the project path.
+	FString LastFileKey(const FString& ProjectPath)
+	{
+		return TEXT("OptimizationFile_") + FMD5::HashAnsiString(*ProjectPath.ToLower());
+	}
+
 	struct FDialog : public TSharedFromThis<FDialog>
 	{
 		TFunction<void(const FText&)> Status;
 		TWeakPtr<SWindow> Window;
-		FString ConfigPath;
+		FString SpecPath;            // the optimisation file this dialog edits
+		FString Description;
 		YAML::Node RootYaml;
 		TArray<TSharedPtr<FVarNode>> Roots;
 		TArray<TSharedPtr<FSelVar>> Sel;
 		TSharedPtr<STreeView<TSharedPtr<FVarNode>>> Tree;
 		TSharedPtr<SVerticalBox> SelBox;
 		TSharedPtr<STextBlock> Lbl;
+		TSharedPtr<SEditableTextBox> SpecBox, DescBox;
 		bool bInternals = false;
 		TSharedPtr<SAerotelicTabStrip> Tabs;
 
-		// ---- the Constraints tab (2026-12-04): predefined bounded functions ----
+		// ---- the Constraints tab: predefined bounded functions + structural limits ----
 		TArray<FConstraintRow> ConstraintRows;
+		double KsLimit = 1.0, FMin = 6.0;
+		bool bCmTol = false;
+		double CmTol = 0.05;
 
-		// ---- the Run section (2026-12-04): launch range_opt.py and watch it ----
-		FString OutDir, GroupsPath, ExtraPath;
-		double MaxEvals = 60.0, BudgetHours = 10.0, Passes = 2.0, SizingMaxIter = 12.0, SizingFtol = 1.0e-4, FMin = 6.0, WeightTol = 0.02;
+		// ---- the Load cases tab ----
+		TArray<FCaseRow> Cases;
+		FString CruiseCase, ModesCase;   // blank = automatic
+		TArray<TSharedPtr<FString>> CaseItems;   // the combo options: (automatic) + the chosen cases
+		TSharedPtr<SComboBox<TSharedPtr<FString>>> CruiseCombo, ModesCombo;
+		TSharedPtr<SVerticalBox> CaseBox;
+
+		// ---- the Run section: launch range_opt.py and watch it ----
+		FString OutDir;
+		double MaxEvals = 60.0, BudgetHours = 10.0, Passes = 2.0, SizingMaxIter = 12.0, SizingFtol = 1.0e-4, WeightTol = 0.02;
 		bool bNoSizing = false;
-		TSharedPtr<SEditableTextBox> OutBox, GroupsBox, ExtraBox;
+		TSharedPtr<SEditableTextBox> OutBox;
 		TSharedPtr<class SAerotelicLinePlot> ConvPlot;
-		// Live history plots (2026-12-05): the objective, and ONE selectable series
-		// -- a design variable (vs its min/max) OR a constraint function (vs its
+		// Live history plots: the objective, and ONE selectable series -- a
+		// design variable (vs its min/max) OR a constraint function (vs its
 		// band) -- chosen from a merged picker. Both read <out>/history.csv; the
 		// ticker refreshes them. The picker item IS the history.csv column name
 		// (a variable path, or a constraint key like "ht_volume").
@@ -274,6 +333,7 @@ namespace
 		TSharedPtr<STextBlock> RunStatus, InspectText;
 		FTSTicker::FDelegateHandle PlotTicker;
 		int32 LastHistoryRows = -1;
+		bool bWriting = false;   // Load() populates widgets whose commit handlers call Write(); hold it off
 		// Per-chart user axis limits (blank = auto): [0]=x-min [1]=x-max [2]=y-min [3]=y-max.
 		FString ObjAxis[4], SerAxis[4];
 		TSharedPtr<SEditableTextBox> ObjAxBox[4], SerAxBox[4];
@@ -281,17 +341,7 @@ namespace
 		// "Wing translation[0]" from "entities[name=Wing].placement.translation[0]".
 		static FString ShortLabel(const FString& Path)
 		{
-			FString Ent;
-			const int32 NameAt = Path.Find(TEXT("[name="));
-			if (NameAt != INDEX_NONE)
-			{
-				const int32 Close = Path.Find(TEXT("]"), ESearchCase::IgnoreCase, ESearchDir::FromStart, NameAt);
-				if (Close != INDEX_NONE) Ent = Path.Mid(NameAt + 6, Close - (NameAt + 6));
-			}
-			TArray<FString> Parts;
-			Path.ParseIntoArray(Parts, TEXT("."), true);
-			FString Tail = Parts.Num() >= 2 ? (Parts[Parts.Num() - 2] + TEXT(".") + Parts.Last()) : (Parts.Num() ? Parts.Last() : Path);
-			return Ent.IsEmpty() ? Tail : (Ent + TEXT(" ") + Tail);
+			return FromStd(aerotelic::OptimizationShortLabel(ToStd(Path)));
 		}
 
 		// The merged picker's display for one column id: a readable constraint
@@ -300,7 +350,7 @@ namespace
 		{
 			if (Id == TEXT("ht_volume")) return TEXT("V_H  (constraint)");
 			if (Id == TEXT("vt_volume")) return TEXT("V_V  (constraint)");
-			if (Id == TEXT("worst_ks")) return TEXT("worst failure index  (KS <= 1)");
+			if (Id == TEXT("worst_ks")) return TEXT("worst failure index  (KS <= limit)");
 			if (Id == TEXT("f1")) return TEXT("first mode f1  (Hz, >= f_min)");
 			return ShortLabel(Id);
 		}
@@ -312,15 +362,30 @@ namespace
 			if (Plot.IsValid()) Plot->SetForcedRanges(O(A[0]), O(A[1]), O(A[2]), O(A[3]));
 		}
 
-		static FString DefaultConfigPath()
+		static FString ProjectPath()
 		{
 			const UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get();
-			if (Doc != nullptr && Doc->HasCurrentPath())
-			{
-				const FString Path = Doc->GetCurrentPath();
-				return FPaths::Combine(FPaths::GetPath(Path), FPaths::GetBaseFilename(Path) + TEXT("_optimization.json"));
-			}
-			return FPaths::Combine(FPlatformProcess::UserDir(), TEXT("aerotelic_optimization.json"));
+			return (Doc != nullptr && Doc->HasCurrentPath()) ? FPaths::ConvertRelativePathToFull(Doc->GetCurrentPath()) : FString();
+		}
+
+		// The file to open: the one last used with this project, else
+		// <project>_optimization.yaml beside it (which need not exist yet).
+		static FString DefaultSpecPath()
+		{
+			const FString Project = ProjectPath();
+			if (Project.IsEmpty()) return FPaths::Combine(FPlatformProcess::UserDir(), TEXT("aerotelic_optimization.yaml"));
+			FString Last;
+			if (GConfig != nullptr && GConfig->GetString(TEXT("Aerotelic"), *LastFileKey(Project), Last, GGameUserSettingsIni) && !Last.IsEmpty() && FPaths::FileExists(Last))
+				return Last;
+			return FPaths::Combine(FPaths::GetPath(Project), FPaths::GetBaseFilename(Project) + TEXT("_optimization.yaml"));
+		}
+
+		static void RememberSpecPath(const FString& Spec)
+		{
+			const FString Project = ProjectPath();
+			if (Project.IsEmpty() || GConfig == nullptr) return;
+			GConfig->SetString(TEXT("Aerotelic"), *LastFileKey(Project), *Spec, GGameUserSettingsIni);
+			GConfig->Flush(false, GGameUserSettingsIni);
 		}
 
 		// Serialise the live project to a temp YAML and load its node tree, so
@@ -376,9 +441,28 @@ namespace
 			TSharedPtr<FSelVar> V = MakeShared<FSelVar>();
 			V->Path = Path;
 			V->Current = Value;
+			V->bThickness = aerotelic::IsThicknessPath(ToStd(Path));
+			if (V->bThickness)
+			{
+				// a thickness starts with the sizing's customary bounds, and the
+				// group of the entity's other thicknesses of the same kind if any
+				V->Min = TEXT("0.0003"); V->Max = TEXT("0.004");
+				const FString Ent = EntityOf(Path);
+				const bool bSkin = Path.EndsWith(TEXT("skin_thickness"));
+				for (const TSharedPtr<FSelVar>& O : Sel)
+					if (O->bThickness && !O->Group.IsEmpty() && EntityOf(O->Path) == Ent && O->Path.EndsWith(TEXT("skin_thickness")) == bSkin) { V->Group = O->Group; break; }
+			}
 			Sel.Add(V);
 			RebuildSel();
 			Write();
+		}
+
+		static FString EntityOf(const FString& Path)
+		{
+			const int32 NameAt = Path.Find(TEXT("[name="));
+			if (NameAt == INDEX_NONE) return FString();
+			const int32 Close = Path.Find(TEXT("]"), ESearchCase::IgnoreCase, ESearchDir::FromStart, NameAt);
+			return Close == INDEX_NONE ? FString() : Path.Mid(NameAt + 6, Close - (NameAt + 6));
 		}
 
 		void Remove(const FString& Path)
@@ -388,15 +472,16 @@ namespace
 			Write();
 		}
 
-		// Keep the merged history-plot picker in step with Sel: the design
+		// Keep the merged history-plot picker in step with Sel: the simplex
 		// variables (by path) followed by the predefined constraint functions.
+		// Thicknesses are the sizing's, so history.csv has no column for them.
 		void RebuildSeriesItems()
 		{
 			SeriesItems.Reset();
-			for (const TSharedPtr<FSelVar>& V : Sel) SeriesItems.Add(MakeShared<FString>(V->Path));
+			for (const TSharedPtr<FSelVar>& V : Sel) if (!V->bThickness && V->bActive) SeriesItems.Add(MakeShared<FString>(V->Path));
 			for (const FConstraintDef& Def : kConstraintDefs) SeriesItems.Add(MakeShared<FString>(FString(Def.Key)));
 			// Structural constraints (populated only on a run WITH sizing): the
-			// failure index (<= 1) and the first natural frequency (>= f_min).
+			// failure index (<= limit) and the first natural frequency (>= f_min).
 			SeriesItems.Add(MakeShared<FString>(FString(TEXT("worst_ks"))));
 			SeriesItems.Add(MakeShared<FString>(FString(TEXT("f1"))));
 			const bool bHas = SeriesItems.ContainsByPredicate([this](const TSharedPtr<FString>& S) { return *S == SelectedSeries; });
@@ -409,67 +494,222 @@ namespace
 			}
 		}
 
-		void Write()
+		// ---- the file: UI state <-> aerotelic::OptimizationSpec ----
+
+		// A path stored relative to the optimisation file when it lies under
+		// the file's folder (so the pair moves together), absolute otherwise.
+		FString Relativise(const FString& Abs) const
 		{
-			TArray<TSharedPtr<FJsonValue>> Arr;
+			const FString Dir = FPaths::GetPath(FPaths::ConvertRelativePathToFull(SpecPath));
+			FString Full = FPaths::ConvertRelativePathToFull(Abs);
+			if (Full.StartsWith(Dir + TEXT("/"), ESearchCase::IgnoreCase) || Full.StartsWith(Dir + TEXT("\\"), ESearchCase::IgnoreCase))
+				return Full.Mid(Dir.Len() + 1);
+			return Full;
+		}
+		FString Absolutise(const FString& Stored) const
+		{
+			return FromStd(aerotelic::OptimizationResolvePath(ToStd(FPaths::ConvertRelativePathToFull(SpecPath)), ToStd(Stored)));
+		}
+
+		aerotelic::OptimizationSpec ToSpec() const
+		{
+			aerotelic::OptimizationSpec S;
+			S.project = ToStd(Relativise(ProjectPath()));
+			S.description = ToStd(Description);
 			for (const TSharedPtr<FSelVar>& V : Sel)
 			{
-				TSharedRef<FJsonObject> O = MakeShared<FJsonObject>();
-				O->SetStringField(TEXT("path"), V->Path);
-				const FString Mn = V->Min.TrimStartAndEnd();
-				const FString Mx = V->Max.TrimStartAndEnd();
-				if (!Mn.IsEmpty()) O->SetNumberField(TEXT("min"), FCString::Atod(*Mn));
-				if (!Mx.IsEmpty()) O->SetNumberField(TEXT("max"), FCString::Atod(*Mx));
-				Arr.Add(MakeShared<FJsonValueObject>(O));
+				aerotelic::OptimizationVariable O;
+				O.path = ToStd(V->Path);
+				O.min = BoundFromText(V->Min);
+				O.max = BoundFromText(V->Max);
+				O.active = V->bActive;
+				if (V->bThickness) O.group = ToStd(V->Group.TrimStartAndEnd());
+				S.variables.push_back(O);
 			}
-			// The chosen constraint functions (enabled rows only), a sibling array
-			// range_opt.py reads via resolve_constraints: [{function, min?, max?}].
-			TArray<TSharedPtr<FJsonValue>> ConArr;
-			int32 NConEnabled = 0;
 			for (const FConstraintRow& C : ConstraintRows)
 			{
 				if (!C.bEnabled) continue;
-				++NConEnabled;
-				TSharedRef<FJsonObject> O = MakeShared<FJsonObject>();
-				O->SetStringField(TEXT("function"), C.Key);
-				const FString Mn = C.Min.TrimStartAndEnd();
-				const FString Mx = C.Max.TrimStartAndEnd();
-				if (!Mn.IsEmpty()) O->SetNumberField(TEXT("min"), FCString::Atod(*Mn));
-				if (!Mx.IsEmpty()) O->SetNumberField(TEXT("max"), FCString::Atod(*Mx));
-				ConArr.Add(MakeShared<FJsonValueObject>(O));
+				aerotelic::OptimizationConstraintFunction F;
+				F.function = ToStd(C.Key);
+				F.min = BoundFromText(C.Min);
+				F.max = BoundFromText(C.Max);
+				S.functions.push_back(F);
 			}
+			S.ks_limit = KsLimit;
+			S.f_min_hz = FMin;
+			S.has_cm_tolerance = bCmTol;
+			S.cm_tolerance = CmTol;
+			// the case list is written only when it is a SUBSET of the project's
+			// (all chosen = empty = "all", so a case added to the project later joins)
+			bool bAll = true;
+			for (const FCaseRow& R : Cases) if (!R.bOn) bAll = false;
+			if (!bAll) for (const FCaseRow& R : Cases) if (R.bOn) S.cases.push_back(ToStd(R.Name));
+			S.cruise_case = ToStd(CruiseCase);
+			S.modes_case = ToStd(ModesCase);
+			S.output = ToStd(Relativise(OutDir.TrimStartAndEnd()));
+			S.max_evals = FMath::RoundToInt(MaxEvals);
+			S.budget_hours = BudgetHours;
+			S.passes = FMath::RoundToInt(Passes);
+			S.weight_tolerance = WeightTol;
+			S.sizing = !bNoSizing;
+			S.sizing_max_iter = FMath::RoundToInt(SizingMaxIter);
+			S.sizing_ftol = SizingFtol;
+			return S;
+		}
 
-			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
-			Root->SetArrayField(TEXT("variables"), Arr);
-			if (ConArr.Num() > 0) Root->SetArrayField(TEXT("constraints"), ConArr);
-			FString Out;
-			const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Out);
-			FJsonSerializer::Serialize(Root, Writer);
-			const bool bOk = FFileHelper::SaveStringToFile(Out, *ConfigPath);
-			const FText Msg = bOk
-				? FText::Format(LOCTEXT("Saved", "{0} variable(s), {1} constraint(s). Saved to {2}  (run range_opt.py with  --config \"{2}\")"), FText::AsNumber(Sel.Num()), FText::AsNumber(NConEnabled), FText::FromString(ConfigPath))
-				: FText::Format(LOCTEXT("SaveFail", "Could not write {0}"), FText::FromString(ConfigPath));
+		void FromSpec(const aerotelic::OptimizationSpec& S)
+		{
+			Description = FromStd(S.description);
+			Sel.Reset();
+			for (const aerotelic::OptimizationVariable& O : S.variables)
+			{
+				const FString Path = FromStd(O.path);
+				if (Path.IsEmpty() || Has(Path)) continue;
+				TSharedPtr<FSelVar> V = MakeShared<FSelVar>();
+				V->Path = Path;
+				double Cur = 0.0;
+				if (YamlPathGet(RootYaml, Path, Cur)) V->Current = Cur;
+				V->Min = BoundToText(O.min);
+				V->Max = BoundToText(O.max);
+				V->bActive = O.active;
+				V->bThickness = aerotelic::IsThicknessPath(O.path);
+				V->Group = FromStd(O.group);
+				Sel.Add(V);
+			}
+			for (FConstraintRow& R : ConstraintRows) R.bEnabled = false;
+			for (const aerotelic::OptimizationConstraintFunction& F : S.functions)
+			{
+				const FString Key = FromStd(F.function);
+				FConstraintRow* R = ConstraintRows.FindByPredicate([&Key](const FConstraintRow& C) { return C.Key == Key; });
+				if (R == nullptr) continue;   // a function this build does not know
+				R->bEnabled = true;
+				R->Min = BoundToText(F.min);
+				R->Max = BoundToText(F.max);
+			}
+			KsLimit = S.ks_limit;
+			FMin = S.f_min_hz;
+			bCmTol = S.has_cm_tolerance;
+			CmTol = S.cm_tolerance;
+			for (FCaseRow& R : Cases) R.bOn = S.cases.empty() || std::find(S.cases.begin(), S.cases.end(), ToStd(R.Name)) != S.cases.end();
+			CruiseCase = FromStd(S.cruise_case);
+			ModesCase = FromStd(S.modes_case);
+			if (!S.output.empty()) OutDir = Absolutise(FromStd(S.output));
+			MaxEvals = S.max_evals;
+			BudgetHours = S.budget_hours;
+			Passes = S.passes;
+			WeightTol = S.weight_tolerance;
+			bNoSizing = !S.sizing;
+			SizingMaxIter = S.sizing_max_iter;
+			SizingFtol = S.sizing_ftol;
+		}
+
+		// The project's aero load cases, as rows (all on until a file says otherwise).
+		void InitCases()
+		{
+			Cases.Reset();
+			const UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get();
+			if (Doc == nullptr) return;
+			for (const aerotelic::AeroLoadCaseSpec& A : Doc->GetLoadCases().aero)
+			{
+				FCaseRow R;
+				R.Name = FromStd(A.name);
+				Cases.Add(R);
+			}
+		}
+
+		void DefaultOutDir()
+		{
+			OutDir = FPaths::Combine(FPaths::GetPath(SpecPath), FPaths::GetBaseFilename(SpecPath));
+		}
+
+		void Write()
+		{
+			if (bWriting) return;
+			const aerotelic::OptimizationSpec S = ToSpec();
+			const FString Text = FromStd(aerotelic::WriteOptimizationYaml(S));
+			IFileManager::Get().MakeDirectory(*FPaths::GetPath(SpecPath), true);
+			const bool bOk = FFileHelper::SaveStringToFile(Text, *SpecPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+			int32 NSimplex = 0, NSizing = 0;
+			for (const TSharedPtr<FSelVar>& V : Sel) if (V->bActive) { if (V->bThickness) ++NSizing; else ++NSimplex; }
+			const FString Problem = FromStd(aerotelic::OptimizationProblem(S));
+			const FText Msg = !bOk
+				? FText::Format(LOCTEXT("SaveFail", "Could not write {0}"), FText::FromString(SpecPath))
+				: FText::Format(LOCTEXT("Saved", "{0} simplex variable(s), {1} sized thickness(es), {2} constraint(s). Saved {3} to {4}{5}"),
+					FText::AsNumber(NSimplex), FText::AsNumber(NSizing), FText::AsNumber((int32)S.functions.size()),
+					FText::FromString(FDateTime::Now().ToString(TEXT("%H:%M:%S"))), FText::FromString(SpecPath),
+					FText::FromString(Problem.IsEmpty() ? FString() : (TEXT("  --  not runnable yet: ") + Problem)));
 			if (Lbl.IsValid()) Lbl->SetText(Msg);
 			if (Status) Status(Msg);
+			if (bOk) RememberSpecPath(SpecPath);
+		}
+
+		// Read SpecPath into the UI state (a missing file = a fresh set-up).
+		// Returns the reason the file could not be read, empty on success.
+		FString Load()
+		{
+			InitConstraints();
+			InitCases();
+			Sel.Reset();
+			Description.Empty();
+			CruiseCase.Empty(); ModesCase.Empty();
+			KsLimit = 1.0; FMin = 6.0; bCmTol = false; CmTol = 0.05;
+			MaxEvals = 60.0; BudgetHours = 10.0; Passes = 2.0; SizingMaxIter = 12.0; SizingFtol = 1.0e-4; WeightTol = 0.02; bNoSizing = false;
+			DefaultOutDir();
+			FString Text;
+			if (!FPaths::FileExists(SpecPath) || !FFileHelper::LoadFileToString(Text, *SpecPath)) return FString();
+			try
+			{
+				const aerotelic::OptimizationSpec S = aerotelic::ReadOptimizationYaml(ToStd(Text));
+				FromSpec(S);
+				// the file's project vs the open one: a warning, not a refusal (the
+				// paths may still apply), but the Run button checks it
+				const FString FileProject = Absolutise(FromStd(S.project));
+				if (!S.project.empty() && !FPaths::IsSamePath(FileProject, ProjectPath()))
+					return FString::Printf(TEXT("this optimisation file names the project %s, not the open one"), *FileProject);
+			}
+			catch (const std::exception& e)
+			{
+				return FString(UTF8_TO_TCHAR(e.what()));
+			}
+			return FString();
+		}
+
+		// Push the state onto widgets that took their text at construction.
+		void SyncWidgets()
+		{
+			bWriting = true;
+			if (SpecBox.IsValid()) SpecBox->SetText(FText::FromString(SpecPath));
+			if (DescBox.IsValid()) DescBox->SetText(FText::FromString(Description));
+			if (OutBox.IsValid()) OutBox->SetText(FText::FromString(OutDir));
+			for (FConstraintRow& R : ConstraintRows)
+			{
+				if (R.MinBox.IsValid()) R.MinBox->SetText(FText::FromString(R.Min));
+				if (R.MaxBox.IsValid()) R.MaxBox->SetText(FText::FromString(R.Max));
+			}
+			RebuildCases();
+			RebuildSel();
+			LastHistoryRows = -1;
+			bWriting = false;
+		}
+
+		// Switch this dialog to another file: read it, refresh everything.
+		void OpenSpec(const FString& Path)
+		{
+			SpecPath = FPaths::ConvertRelativePathToFull(Path);
+			const FString Problem = Load();
+			SyncWidgets();
+			if (!Problem.IsEmpty())
+			{
+				UE_LOG(LogAerotelicOptimization, Warning, TEXT("%s: %s"), *SpecPath, *Problem);
+				const FText Msg = FText::Format(LOCTEXT("OpenProblem", "{0}: {1}"), FText::FromString(SpecPath), FText::FromString(Problem));
+				if (Lbl.IsValid()) Lbl->SetText(Msg);
+				if (Status) Status(Msg);
+			}
+			else Write();
+			RefreshPlot();
 		}
 
 		// ---- the Run section ----
-		void DefaultsFromProject()
-		{
-			const UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get();
-			FString Dir, Base;
-			if (Doc != nullptr && Doc->HasCurrentPath())
-			{
-				const FString P = Doc->GetCurrentPath();
-				Dir = FPaths::GetPath(P);
-				Base = FPaths::GetBaseFilename(P);
-			}
-			else { Dir = FPlatformProcess::UserDir(); Base = TEXT("aerotelic"); }
-			OutDir = FPaths::Combine(Dir, Base + TEXT("_opt"));
-			GroupsPath = FPaths::Combine(Dir, TEXT("groups.json"));
-			ExtraPath = FPaths::Combine(Dir, Base + TEXT("_extra.json"));
-		}
-
 		static FString FindPythonExe()
 		{
 			TArray<FString> C;
@@ -486,44 +726,66 @@ namespace
 
 		static FString ToolsDir() { return FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectDir(), TEXT("tools"))); }
 		FString HistoryPath() const { return FPaths::Combine(OutDir.TrimStartAndEnd(), TEXT("history.csv")); }
+		FString DriverLogPath() const { return FPaths::Combine(OutDir.TrimStartAndEnd(), TEXT("driver_log.txt")); }
 		void SetRunStatus(const FString& S) { if (RunStatus.IsValid()) RunStatus->SetText(FText::FromString(S)); }
+
+		// A launch that cannot proceed: say so where the user looks AND in the log
+		// (the 2026-12-07 silent Run button: a missing groups file only reached the
+		// status line).
+		void Refuse(const FString& Why)
+		{
+			UE_LOG(LogAerotelicOptimization, Warning, TEXT("optimisation not started: %s"), *Why);
+			SetRunStatus(TEXT("NOT STARTED -- ") + Why);
+			if (Status) Status(FText::FromString(TEXT("Optimisation not started: ") + Why));
+		}
 
 		void Launch()
 		{
 			UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get();
 			if (Doc == nullptr) return;
-			if (Doc->IsOptimizationRunning()) { SetRunStatus(TEXT("an optimisation is already running; press Stop first")); return; }
-			if (!Doc->HasCurrentPath()) { SetRunStatus(TEXT("save the project first: the optimiser runs on the project file on disk")); return; }
+			if (Doc->IsOptimizationRunning()) { Refuse(TEXT("an optimisation is already running; press Stop first")); return; }
+			if (!Doc->HasCurrentPath()) { Refuse(TEXT("save the project first: the optimiser runs on the project file on disk")); return; }
 			const FString Python = FindPythonExe();
-			if (Python.IsEmpty()) { SetRunStatus(TEXT("the WingDesigner python.exe was not found (set MAMBA_ROOT_PREFIX or AEROTELIC_MESHLIB_PYTHON)")); return; }
+			if (Python.IsEmpty()) { Refuse(TEXT("the WingDesigner python.exe was not found (set MAMBA_ROOT_PREFIX or AEROTELIC_MESHLIB_PYTHON)")); return; }
 			const FString Tools = ToolsDir();
 			const FString RangeOpt = FPaths::Combine(Tools, TEXT("range_opt.py"));
-			if (!FPaths::FileExists(RangeOpt)) { SetRunStatus(FString::Printf(TEXT("range_opt.py was not found at %s"), *RangeOpt)); return; }
-			const FString Project = Doc->GetCurrentPath();
-			const FString Out = OutDir.TrimStartAndEnd();
-			const FString Groups = GroupsPath.TrimStartAndEnd();
-			const FString Extra = ExtraPath.TrimStartAndEnd();
-			if (Out.IsEmpty() || Groups.IsEmpty()) { SetRunStatus(TEXT("set the output folder and the groups file")); return; }
-			if (!FPaths::FileExists(Groups)) { SetRunStatus(FString::Printf(TEXT("the groups file does not exist: %s"), *Groups)); return; }
-			if (Sel.Num() == 0) { SetRunStatus(TEXT("choose at least one design variable above")); return; }
+			if (!FPaths::FileExists(RangeOpt)) { Refuse(FString::Printf(TEXT("range_opt.py was not found at %s"), *RangeOpt)); return; }
+			Write();   // the file this dialog authors is what runs; make sure it is current
+			const aerotelic::OptimizationSpec S = ToSpec();
+			const FString Problem = FromStd(aerotelic::OptimizationProblem(S));
+			if (!Problem.IsEmpty()) { Refuse(Problem); return; }
+			const FString Out = Absolutise(FromStd(S.output));
+			// a folder already holding a run with another variable set: the driver
+			// would refuse and exit at once; say it here, with the remedy
+			const FString StatePath = FPaths::Combine(Out, TEXT("state.json"));
+			if (FPaths::FileExists(StatePath))
+			{
+				FString StateText;
+				if (FFileHelper::LoadFileToString(StateText, *StatePath))
+				{
+					int32 Listed = 0;
+					for (const TSharedPtr<FSelVar>& V : Sel) if (V->bActive && !V->bThickness && StateText.Contains(TEXT("\"") + V->Path + TEXT("\""))) ++Listed;
+					int32 Active = 0;
+					for (const TSharedPtr<FSelVar>& V : Sel) if (V->bActive && !V->bThickness) ++Active;
+					if (Listed != Active || !StateText.Contains(TEXT("variable_names")))
+					{
+						Refuse(FString::Printf(TEXT("%s already holds a run with a different set of design variables; choose a fresh output folder (a run can only be resumed with the variables it started with)"), *Out));
+						return;
+					}
+				}
+			}
 			IFileManager::Get().MakeDirectory(*Out, true);
-			Write();   // make sure the --config this dialog authors is current on disk
 			const FString LogFile = FPaths::Combine(Out, TEXT("driver_log.txt"));
-			FString ExtraArg;
-			if (!Extra.IsEmpty() && FPaths::FileExists(Extra)) ExtraArg = FString::Printf(TEXT(" --extra-design \"%s\""), *Extra);
 			// cmd /c "<command> > log 2>&1": the shell redirect gives a diagnosable
 			// console log, and a tree-kill on Stop reaches python's UnrealEditor-Cmd
 			// and wsl grandchildren.
-			const FString Inner = FString::Printf(
-				TEXT("\"%s\" -u \"%s\" --project \"%s\" --out \"%s\" --groups \"%s\" --config \"%s\"%s --max-evals %d --budget-hours %g --passes %d --sizing-max-iter %d --sizing-ftol %g --f-min %g --weight-tol %g%s > \"%s\" 2>&1"),
-				*Python, *RangeOpt, *Project, *Out, *Groups, *ConfigPath, *ExtraArg,
-				(int32)MaxEvals, BudgetHours, (int32)Passes, (int32)SizingMaxIter, SizingFtol, FMin, WeightTol,
-				bNoSizing ? TEXT(" --no-sizing") : TEXT(""), *LogFile);
+			const FString Inner = FString::Printf(TEXT("\"%s\" -u \"%s\" \"%s\" --out \"%s\" > \"%s\" 2>&1"), *Python, *RangeOpt, *SpecPath, *Out, *LogFile);
 			FString ComSpec = FPlatformMisc::GetEnvironmentVariable(TEXT("ComSpec"));
 			if (ComSpec.IsEmpty()) ComSpec = TEXT("cmd.exe");
 			const FString Params = FString::Printf(TEXT("/c \"%s\""), *Inner);
 			FString Err;
-			if (!Doc->StartOptimization(ComSpec, Params, Tools, Out, Err)) { SetRunStatus(FString::Printf(TEXT("could not start: %s"), *Err)); return; }
+			if (!Doc->StartOptimization(ComSpec, Params, Tools, Out, Err)) { Refuse(TEXT("could not start: ") + Err); return; }
+			UE_LOG(LogAerotelicOptimization, Display, TEXT("optimisation started: %s %s"), *ComSpec, *Params);
 			LastHistoryRows = -1;
 			StartTicking();
 			SetRunStatus(FString::Printf(TEXT("running -- log and results in %s"), *Out));
@@ -551,6 +813,17 @@ namespace
 		void StopTicking()
 		{
 			if (PlotTicker.IsValid()) { FTSTicker::GetCoreTicker().RemoveTicker(PlotTicker); PlotTicker.Reset(); }
+		}
+
+		// The driver's last words: the final non-empty line of driver_log.txt,
+		// shown when a run stops before its first evaluation (a refused resume, a
+		// bad path, ...), so the reason is in the dialog and not only on disk.
+		FString DriverLastLine() const
+		{
+			TArray<FString> Lines;
+			if (!FFileHelper::LoadFileToStringArray(Lines, *DriverLogPath())) return FString();
+			for (int32 i = Lines.Num() - 1; i >= 0; --i) { const FString T = Lines[i].TrimStartAndEnd(); if (!T.IsEmpty()) return T.Left(300); }
+			return FString();
 		}
 
 		// Click-to-inspect: show the clicked evaluation's key numbers + the reason
@@ -599,8 +872,14 @@ namespace
 			if (!FFileHelper::LoadFileToStringArray(Lines, *HistoryPath()) || Lines.Num() < 2)
 			{
 				const bool bDir = !OutDir.TrimStartAndEnd().IsEmpty();
-				SetRunStatus(bRunning ? TEXT("running -- waiting for the first evaluation...")
-					: (bDir ? TEXT("no history.csv in the output folder yet") : TEXT("set an output folder to watch a run")));
+				FString S = bRunning ? TEXT("running -- waiting for the first evaluation...")
+					: (bDir ? TEXT("no history.csv in the output folder yet") : TEXT("set an output folder to watch a run"));
+				if (!bRunning && bDir && FPaths::FileExists(DriverLogPath()))
+				{
+					const FString Last = DriverLastLine();
+					if (!Last.IsEmpty()) S = TEXT("the driver stopped before its first evaluation -- driver_log.txt ends: ") + Last;
+				}
+				SetRunStatus(S);
 				const FText Msg = LOCTEXT("NoHist", "No evaluations yet.");
 				if (ConvPlot.IsValid()) ConvPlot->SetMessage(Msg);
 				if (SeriesPlot.IsValid()) SeriesPlot->SetMessage(Msg);
@@ -648,10 +927,10 @@ namespace
 				{ FAerotelicPlotSeries X; X.Label = TEXT("best so far"); X.Color = FLinearColor(0.12f, 0.31f, 0.55f); X.bMarkers = false; X.LineWidth = 1.8f; X.Points = BestPts; S.Add(X); }
 				{ FAerotelicPlotSeries X; X.Label = TEXT("feasible (sized)"); X.Color = FLinearColor(0.16f, 0.62f, 0.16f); X.bLine = false; X.MarkerSize = 5.0f; X.Points = GreenPts; S.Add(X); }
 				{ FAerotelicPlotSeries X; X.Label = TEXT("in bounds (not sized)"); X.Color = FLinearColor(0.15f, 0.65f, 0.70f); X.bLine = false; X.MarkerSize = 5.0f; X.Points = TealPts; S.Add(X); }
-					{ FAerotelicPlotSeries X; X.Label = TEXT("penalised"); X.Color = FLinearColor(0.88f, 0.54f, 0.12f); X.bLine = false; X.MarkerSize = 5.0f; X.Points = AmberPts; S.Add(X); }
+				{ FAerotelicPlotSeries X; X.Label = TEXT("penalised"); X.Color = FLinearColor(0.88f, 0.54f, 0.12f); X.bLine = false; X.MarkerSize = 5.0f; X.Points = AmberPts; S.Add(X); }
 				ConvPlot->SetSeries(MoveTemp(S));
 				const FString FeasTxt = bAnySized ? FString::Printf(TEXT("%d feasible"), nFeas) : FString::Printf(TEXT("%d in bounds (no sizing: structural constraints not evaluated)"), nInBounds);
-					SetRunStatus(FString::Printf(TEXT("%s -- %d evaluation(s), %s, best J %.4f"), bRunning ? TEXT("running") : TEXT("finished"), nAll, *FeasTxt, best));
+				SetRunStatus(FString::Printf(TEXT("%s -- %d evaluation(s), %s, best J %.4f"), bRunning ? TEXT("running") : TEXT("finished"), nAll, *FeasTxt, best));
 			}
 
 			// 2. the selected series -- one design variable (vs its min/max) OR one
@@ -675,7 +954,7 @@ namespace
 					TArray<FAerotelicPlotSeries> S;
 					{ FAerotelicPlotSeries X; X.Label = DisplayFor(SelectedSeries); X.Color = bStruct ? FLinearColor(0.88f, 0.45f, 0.16f) : (bCon ? FLinearColor(0.16f, 0.62f, 0.16f) : FLinearColor(0.20f, 0.45f, 0.85f)); X.MarkerSize = 4.0f; X.LineWidth = 1.6f; X.Points = Pts; S.Add(X); }
 					FString Mn, Mx; bool bFound = false;
-					if (bStruct) { bFound = true; if (SelectedSeries == TEXT("worst_ks")) Mx = TEXT("1"); else Mn = FString::SanitizeFloat(FMin); }
+					if (bStruct) { bFound = true; if (SelectedSeries == TEXT("worst_ks")) Mx = FString::SanitizeFloat(KsLimit); else Mn = FString::SanitizeFloat(FMin); }
 					for (const TSharedPtr<FSelVar>& V : Sel) if (V->Path == SelectedSeries) { Mn = V->Min; Mx = V->Max; bFound = true; break; }
 					if (!bFound) for (const FConstraintRow& R : ConstraintRows) if (R.Key == SelectedSeries) { Mn = R.Min; Mx = R.Max; break; }
 					Mn = Mn.TrimStartAndEnd(); Mx = Mx.TrimStartAndEnd();
@@ -688,11 +967,12 @@ namespace
 		}
 
 		// The predefined constraint rows, bands pre-filled with the Small-UAV
-		// defaults (disabled until the user ticks one or a config enables it).
+		// defaults (disabled until the user ticks one or a file enables it).
 		void InitConstraints()
 		{
-			ConstraintRows.Reset();
-			double DefVH = 0.45, DefVV = 0.03;   // Small UAV (Raymer-adjacent); overridden by a config
+			for (FConstraintRow& R : ConstraintRows) R.bEnabled = false;
+			if (ConstraintRows.Num() > 0) return;   // keep the widgets' pointers; only the state resets
+			double DefVH = 0.45, DefVV = 0.03;   // Small UAV (Raymer-adjacent); overridden by a file
 			for (const FTailCategory& Cat : kTailCategories)
 				if (FString(Cat.Name) == TEXT("Small UAV")) { DefVH = Cat.VH; DefVV = Cat.VV; }
 			for (const FConstraintDef& Def : kConstraintDefs)
@@ -707,50 +987,70 @@ namespace
 			}
 		}
 
-		void Load()
+		// ---- the Load cases tab's rows and combos ----
+		void RebuildCaseItems()
 		{
-			FString Text;
-			if (!FFileHelper::LoadFileToString(Text, *ConfigPath)) return;
-			TSharedPtr<FJsonObject> Root;
-			const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Text);
-			if (!FJsonSerializer::Deserialize(Reader, Root) || !Root.IsValid()) return;
-			const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
-			if (Root->TryGetArrayField(TEXT("variables"), Arr))
+			CaseItems.Reset();
+			CaseItems.Add(MakeShared<FString>(FString(kAutomatic)));
+			for (const FCaseRow& R : Cases) if (R.bOn) CaseItems.Add(MakeShared<FString>(R.Name));
+			auto Valid = [this](const FString& Name) { for (const FCaseRow& R : Cases) if (R.bOn && R.Name == Name) return true; return false; };
+			if (!CruiseCase.IsEmpty() && !Valid(CruiseCase)) CruiseCase.Empty();
+			if (!ModesCase.IsEmpty() && !Valid(ModesCase)) ModesCase.Empty();
+			if (CruiseCombo.IsValid()) CruiseCombo->RefreshOptions();
+			if (ModesCombo.IsValid()) ModesCombo->RefreshOptions();
+		}
+
+		void RebuildCases()
+		{
+			RebuildCaseItems();
+			if (!CaseBox.IsValid()) return;
+			CaseBox->ClearChildren();
+			if (Cases.Num() == 0)
 			{
-				for (const TSharedPtr<FJsonValue>& Val : *Arr)
-				{
-					const TSharedPtr<FJsonObject> O = Val.IsValid() ? Val->AsObject() : nullptr;
-					if (!O.IsValid()) continue;
-					FString Path;
-					if (!O->TryGetStringField(TEXT("path"), Path) || Path.IsEmpty()) continue;   // path-format only
-					if (Has(Path)) continue;
-					TSharedPtr<FSelVar> V = MakeShared<FSelVar>();
-					V->Path = Path;
-					double Cur = 0.0;
-					if (YamlPathGet(RootYaml, Path, Cur)) V->Current = Cur;
-					double D = 0.0;
-					if (O->TryGetNumberField(TEXT("min"), D)) V->Min = FString::Printf(TEXT("%g"), D);
-					if (O->TryGetNumberField(TEXT("max"), D)) V->Max = FString::Printf(TEXT("%g"), D);
-					Sel.Add(V);
-				}
+				CaseBox->AddSlot().AutoHeight().Padding(2)
+				[ SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("NoCases", "The project has no aero load cases (Model > Load Cases). The optimiser then runs the commandlet's default set: four V-n corners and a cruise, all following the weight.")).ColorAndOpacity(FSlateColor(FLinearColor(0.75f, 0.75f, 0.6f))) ];
+				return;
 			}
-			const TArray<TSharedPtr<FJsonValue>>* ConArr = nullptr;
-			if (Root->TryGetArrayField(TEXT("constraints"), ConArr))
+			TSharedRef<FDialog> Self = SharedThis(this);
+			for (int32 i = 0; i < Cases.Num(); ++i)
 			{
-				for (const TSharedPtr<FJsonValue>& Val : *ConArr)
-				{
-					const TSharedPtr<FJsonObject> O = Val.IsValid() ? Val->AsObject() : nullptr;
-					if (!O.IsValid()) continue;
-					FString Key;
-					if (!O->TryGetStringField(TEXT("function"), Key)) continue;
-					FConstraintRow* R = ConstraintRows.FindByPredicate([&Key](const FConstraintRow& C) { return C.Key == Key; });
-					if (R == nullptr) continue;   // a function this build does not know
-					R->bEnabled = true;
-					double D = 0.0;
-					R->Min = O->TryGetNumberField(TEXT("min"), D) ? FString::Printf(TEXT("%g"), D) : FString();
-					R->Max = O->TryGetNumberField(TEXT("max"), D) ? FString::Printf(TEXT("%g"), D) : FString();
-				}
+				CaseBox->AddSlot().AutoHeight().Padding(0, 2)
+				[
+					SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+					[ SNew(SCheckBox)
+						.IsChecked_Lambda([Self, i]() { return (i < Self->Cases.Num() && Self->Cases[i].bOn) ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+						.OnCheckStateChanged_Lambda([Self, i](ECheckBoxState St) { if (i < Self->Cases.Num()) { Self->Cases[i].bOn = (St == ECheckBoxState::Checked); Self->RebuildCaseItems(); Self->Write(); } }) ]
+					+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(6, 0, 0, 0)
+					[ SNew(STextBlock).Text(FText::FromString(Cases[i].Name)) ]
+					+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+					[ SNew(STextBlock).ColorAndOpacity(FSlateColor(FLinearColor(0.7f, 0.8f, 0.95f)))
+						.Text_Lambda([Self, i]() -> FText {
+							if (i >= Self->Cases.Num()) return FText::GetEmpty();
+							const FString& N = Self->Cases[i].Name;
+							if (N == Self->CruiseCase && N == Self->ModesCase) return LOCTEXT("RoleBoth", "cruise + modes");
+							if (N == Self->CruiseCase) return LOCTEXT("RoleCruise", "cruise (range operating point)");
+							if (N == Self->ModesCase) return LOCTEXT("RoleModes", "carries the modes");
+							return FText::GetEmpty(); }) ]
+				];
 			}
+		}
+
+		TSharedRef<SWidget> CaseCombo(bool bCruise)
+		{
+			TSharedRef<FDialog> Self = SharedThis(this);
+			TSharedPtr<SComboBox<TSharedPtr<FString>>>& Slot = bCruise ? CruiseCombo : ModesCombo;
+			return SAssignNew(Slot, SComboBox<TSharedPtr<FString>>)
+				.OptionsSource(&CaseItems)
+				.OnGenerateWidget_Lambda([](TSharedPtr<FString> In) { return SNew(STextBlock).Text(FText::FromString(In.IsValid() ? *In : FString())); })
+				.OnSelectionChanged_Lambda([Self, bCruise](TSharedPtr<FString> In, ESelectInfo::Type)
+				{
+					if (!In.IsValid()) return;
+					FString& Target = bCruise ? Self->CruiseCase : Self->ModesCase;
+					Target = (*In == kAutomatic) ? FString() : *In;
+					Self->Write();
+				})
+				[ SNew(STextBlock).Text_Lambda([Self, bCruise]() { const FString& V = bCruise ? Self->CruiseCase : Self->ModesCase; return FText::FromString(V.IsEmpty() ? FString(kAutomatic) : V); }) ];
 		}
 
 		void RebuildSel()
@@ -758,13 +1058,17 @@ namespace
 			RebuildSeriesItems();   // keep the history-plot series picker in sync with Sel
 			if (!SelBox.IsValid()) return;
 			SelBox->ClearChildren();
+			const FSlateColor Head(FLinearColor(0.7f, 0.8f, 0.95f));
 			SelBox->AddSlot().AutoHeight().Padding(0, 0, 0, 4)
 			[
 				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot().FillWidth(1.0f) [ SNew(STextBlock).Text(LOCTEXT("ColPath", "Variable (project path)")).ColorAndOpacity(FSlateColor(FLinearColor(0.7f, 0.8f, 0.95f))) ]
-				+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0) [ SNew(SBox).WidthOverride(90.0f) [ SNew(STextBlock).Text(LOCTEXT("ColCur", "current")).ColorAndOpacity(FSlateColor(FLinearColor(0.7f, 0.8f, 0.95f))) ] ]
-				+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0) [ SNew(SBox).WidthOverride(90.0f) [ SNew(STextBlock).Text(LOCTEXT("ColMin2", "min")).ColorAndOpacity(FSlateColor(FLinearColor(0.7f, 0.8f, 0.95f))) ] ]
-				+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0) [ SNew(SBox).WidthOverride(90.0f) [ SNew(STextBlock).Text(LOCTEXT("ColMax2", "max")).ColorAndOpacity(FSlateColor(FLinearColor(0.7f, 0.8f, 0.95f))) ] ]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 6, 0) [ SNew(SBox).WidthOverride(40.0f) [ SNew(STextBlock).Text(LOCTEXT("ColOn", "on")).ColorAndOpacity(Head) ] ]
+				+ SHorizontalBox::Slot().FillWidth(1.0f) [ SNew(STextBlock).Text(LOCTEXT("ColPath", "Variable (project path)")).ColorAndOpacity(Head) ]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0) [ SNew(SBox).WidthOverride(64.0f) [ SNew(STextBlock).Text(LOCTEXT("ColLoop", "loop")).ColorAndOpacity(Head) ] ]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0) [ SNew(SBox).WidthOverride(80.0f) [ SNew(STextBlock).Text(LOCTEXT("ColCur", "current")).ColorAndOpacity(Head) ] ]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0) [ SNew(SBox).WidthOverride(80.0f) [ SNew(STextBlock).Text(LOCTEXT("ColMin2", "min")).ColorAndOpacity(Head) ] ]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0) [ SNew(SBox).WidthOverride(80.0f) [ SNew(STextBlock).Text(LOCTEXT("ColMax2", "max")).ColorAndOpacity(Head) ] ]
+				+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0) [ SNew(SBox).WidthOverride(110.0f) [ SNew(STextBlock).Text(LOCTEXT("ColGroup", "sizing group")).ColorAndOpacity(Head) ] ]
 				+ SHorizontalBox::Slot().AutoWidth() [ SNew(SBox).WidthOverride(70.0f) ]
 			];
 			if (Sel.Num() == 0)
@@ -776,21 +1080,35 @@ namespace
 			TSharedRef<FDialog> Self = SharedThis(this);
 			for (const TSharedPtr<FSelVar>& V : Sel)
 			{
+				const FLinearColor LoopColor = V->bThickness ? FLinearColor(0.88f, 0.60f, 0.25f) : FLinearColor(0.45f, 0.70f, 1.0f);
 				SelBox->AddSlot().AutoHeight().Padding(0, 0, 0, 2)
 				[
 					SNew(SBorder).Padding(4)
 					[
 						SNew(SHorizontalBox)
+						+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 6, 0).VAlign(VAlign_Center)
+						[ SNew(SBox).WidthOverride(40.0f) [ SNew(SCheckBox)
+							.ToolTipText(LOCTEXT("ActiveTip", "Off: held at the project's value (frozen), not varied"))
+							.IsChecked_Lambda([V]() { return V->bActive ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+							.OnCheckStateChanged_Lambda([Self, V](ECheckBoxState St) { V->bActive = (St == ECheckBoxState::Checked); Self->RebuildSeriesItems(); Self->Write(); }) ] ]
 						+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
 						[ SNew(STextBlock).Text(FText::FromString(V->Path)).ToolTipText(FText::FromString(V->Path)) ]
 						+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0).VAlign(VAlign_Center)
-						[ SNew(SBox).WidthOverride(90.0f) [ SNew(STextBlock).Text(FText::FromString(FString::Printf(TEXT("%g"), V->Current))) ] ]
+						[ SNew(SBox).WidthOverride(64.0f) [ SNew(STextBlock).Text(V->bThickness ? LOCTEXT("LoopSizing", "sizing") : LOCTEXT("LoopSimplex", "simplex")).ColorAndOpacity(FSlateColor(LoopColor))
+							.ToolTipText(V->bThickness ? LOCTEXT("SizingTip", "A shell thickness: sized by the inner TACS adjoint loop inside every evaluation (its group shares one value). Never the simplex's.") : LOCTEXT("SimplexTip", "Varied by the outer Nelder-Mead simplex.")) ] ]
 						+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0).VAlign(VAlign_Center)
-						[ SNew(SBox).WidthOverride(90.0f) [ SNew(SEditableTextBox).Text(FText::FromString(V->Min)).HintText(LOCTEXT("Blank", "(none)"))
+						[ SNew(SBox).WidthOverride(80.0f) [ SNew(STextBlock).Text(FText::FromString(FString::Printf(TEXT("%g"), V->Current))) ] ]
+						+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0).VAlign(VAlign_Center)
+						[ SNew(SBox).WidthOverride(80.0f) [ SNew(SEditableTextBox).Text(FText::FromString(V->Min)).HintText(LOCTEXT("Blank", "(none)"))
 							.OnTextCommitted_Lambda([Self, V](const FText& T, ETextCommit::Type) { V->Min = T.ToString(); Self->Write(); }) ] ]
 						+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0).VAlign(VAlign_Center)
-						[ SNew(SBox).WidthOverride(90.0f) [ SNew(SEditableTextBox).Text(FText::FromString(V->Max)).HintText(LOCTEXT("Blank2", "(none)"))
+						[ SNew(SBox).WidthOverride(80.0f) [ SNew(SEditableTextBox).Text(FText::FromString(V->Max)).HintText(LOCTEXT("Blank2", "(none)"))
 							.OnTextCommitted_Lambda([Self, V](const FText& T, ETextCommit::Type) { V->Max = T.ToString(); Self->Write(); }) ] ]
+						+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0).VAlign(VAlign_Center)
+						[ SNew(SBox).WidthOverride(110.0f) [ SNew(SEditableTextBox).Text(FText::FromString(V->Group)).IsEnabled(V->bThickness)
+							.HintText(V->bThickness ? LOCTEXT("GroupHint", "(its own)") : FText::GetEmpty())
+							.ToolTipText(LOCTEXT("GroupTip", "Thicknesses with the same group name share ONE sized value (e.g. a wing's main and flap skins)."))
+							.OnTextCommitted_Lambda([Self, V](const FText& T, ETextCommit::Type) { V->Group = T.ToString().TrimStartAndEnd(); Self->Write(); }) ] ]
 						+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 						[ SNew(SBox).WidthOverride(70.0f) [ SNew(SButton).Text(LOCTEXT("Remove", "Remove")).HAlign(HAlign_Center)
 							.OnClicked_Lambda([Self, Path = V->Path]() { Self->Remove(Path); return FReply::Handled(); }) ] ]
@@ -809,6 +1127,9 @@ namespace
 			{
 				Box->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(8, 0, 0, 0)
 				[ SNew(STextBlock).Text(FText::FromString(FString::Printf(TEXT("= %g"), Node->Value))).ColorAndOpacity(FSlateColor(FLinearColor(0.7f, 0.9f, 0.7f))) ];
+				if (aerotelic::IsThicknessPath(ToStd(Node->Path)))
+					Box->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(8, 0, 0, 0)
+					[ SNew(STextBlock).Text(LOCTEXT("LeafSizing", "(thickness: sized)")).ColorAndOpacity(FSlateColor(FLinearColor(0.88f, 0.60f, 0.25f))) ];
 				Box->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(10, 0, 0, 0)
 				[ SNew(SButton).Text(LOCTEXT("Add", "Add")).ContentPadding(FMargin(6, 0))
 					.IsEnabled_Lambda([Self, Path = Node->Path]() { return !Self->Has(Path); })
@@ -818,6 +1139,11 @@ namespace
 		}
 	};
 
+	// A titled group that takes its body's natural height (for fixed-size
+	// content), and one whose body FILLS the height the group is given (for a
+	// scrolling list: an SScrollBox in an auto-height slot would report its whole
+	// content as its desired height and spill past the window -- the 2026-12-07
+	// design-variable list ran over the Close button).
 	TSharedRef<SWidget> MakeGroup(const FText& Title, TSharedRef<SWidget> Body)
 	{
 		return SNew(SBorder).Padding(8)
@@ -829,15 +1155,29 @@ namespace
 			];
 	}
 
+	TSharedRef<SWidget> MakeFillGroup(const FText& Title, TSharedRef<SWidget> Body)
+	{
+		return SNew(SBorder).Padding(8)
+			[
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
+				[ SNew(STextBlock).Text(Title).ColorAndOpacity(FSlateColor(FLinearColor(0.8f, 0.85f, 1.0f))) ]
+				+ SVerticalBox::Slot().FillHeight(1.0f) [ Body ]
+			];
+	}
+
 	const TCHAR* kHelp = TEXT(
-		"OPTIMIZATION VARIABLES\n\n"
-		"Pick the numeric fields of the project the range optimiser (ue/tools/range_opt.py) may change over one run. The tree is the project's own hierarchy (entities, their planforms and structure, the load cases); expand it and press Add on a value to make it a design variable. "
-		"Each chosen variable gets a minimum and a maximum -- ABSOLUTE constants in the field's own units (metres, degrees, dimensionless), not multipliers. Either bound may be left blank for unbounded on that side. The search starts from the value currently in the project.\n\n"
-		"Spline weights and knots are hidden by default (they are rarely design variables); tick the box to show them. Airfoil and curve pole coordinates are present if you expand into a curve.\n\n"
-		"The choices are written to a sidecar file beside the project, <project>_optimization.json; the project YAML itself is not touched. Pass it to the driver:\n"
-		"    python range_opt.py --project my_drone.yaml --out <run_dir> --groups groups.json --config <project>_optimization.json\n"
-		"range_opt writes a per-evaluation copy of the project with your variables set to the values the simplex chooses, so any field you pick is varied directly.\n\n"
-		"Notes: a structure thickness is also sized by the inner TACS loop -- picking it here would have the two fight, so prefer geometry. For a NURBS-planform wing, 'chord' is not a single field; it lives in the leading/trailing-edge curve poles. A changed set of variables needs a FRESH --out (the evaluation cache is keyed on the design vector).");
+		"THE OPTIMISATION FILE\n\n"
+		"Everything one run of the range optimiser (ue/tools/range_opt.py) needs is ONE standalone YAML file beside the project -- by default <project>_optimization.yaml. It names the project, lists the design variables with their bounds, the constraints, which of the project's load cases run, and the run settings. "
+		"Several such files may sit beside one project (Save as... / New...), each a different optimisation process; none of them changes the project itself. Every edit in this dialog is written to the file at once; Run passes the file to the driver, which copies it into the output folder as optimization.yaml so a run records its own set-up.\n\n"
+		"DESIGN VARIABLES\n\n"
+		"Pick the numeric fields of the project the optimiser may change. The tree is the project's own hierarchy (entities, their planforms and structure, the load cases); expand it and press Add on a value. "
+		"Each variable gets a minimum and a maximum -- ABSOLUTE constants in the field's own units (metres, degrees, dimensionless), not multipliers; either may be blank for unbounded. The search starts from the value currently in the project. Untick 'on' to hold a variable at that value without removing it.\n\n"
+		"WHICH LOOP. A variable's loop is not a choice. A shell THICKNESS (a body's skin_thickness, or the thickness of a structure's ribs, spars, frames or stringers) is sized by the inner loop: SLSQP on TACS's adjoint gradients, inside every evaluation, to the load cases' failure index and the first-mode floor. The adjoint has sensitivities for thicknesses and for nothing else, and a thickness left to the simplex would be overwritten by the sizing in the same evaluation. "
+		"Every other field (planform poles, spans, placements, lengths, the cruise ratio) is the outer Nelder-Mead simplex's. Thicknesses with the same SIZING GROUP name share one sized value (a wing's main and flap skins, the two spar webs); a thickness with no group is its own. With 'No sizing' ticked the thicknesses stay at the project's values.\n\n"
+		"Spline weights and knots are hidden by default (they are rarely design variables); tick the box to show them. For a NURBS-planform wing, 'chord' is not a single field; it lives in the leading/trailing-edge curve poles. A changed set of simplex variables needs a FRESH output folder (the evaluation cache is keyed on the design vector); the driver refuses to resume otherwise.\n\n"
+		"LOAD CASES\n\n"
+		"The cases are defined in Model > Load Cases and saved with the project; this file only says which of them run (all, unless some are unticked), which one is the CRUISE -- the range operating point whose span loading gives the induced drag -- and which structural case carries the MODAL analysis for the first-mode floor. Left automatic, the cruise is the V_C-anchored case (or one named Cruise) and the modes go on the first other case. Every case's anchor re-resolves against each design's V-n diagram, so the loads follow the weight.");
 
 	const TCHAR* kConstraintHelp = TEXT(
 		"CONSTRAINTS\n\n"
@@ -846,8 +1186,9 @@ namespace
 		"    horizontal:  V_H = (x_HT - x_cg) * S_HT / (mac_wing * S_wing)\n"
 		"    vertical:    V_V = (x_VT - x_cg) * S_VT / (b_wing  * S_wing)\n"
 		"The horizontal coefficient is normalised by the wing mean aerodynamic chord, the vertical by the wing span (the pitch vs. yaw length scales). The tail aerodynamic centre, wing MAC/area/span and the CG are all taken from the built geometry and the mass model (point masses included). A single centreline fin's area is counted once.\n\n"
-		"Typical values (Raymer, Table 6.4): V_H about 0.5-0.8 and V_V about 0.02-0.07 for light aircraft; small UAVs run a little lower (V_H ~0.45, V_V ~0.03). The preset buttons fill both bands at a class's historical value +-20%; edit freely afterwards.\n\n"
-		"The tails are found by name (Wing / HT / VT) with a geometric fallback (a vertical surface is the fin; an aft horizontal surface is the tailplane). Saved to the same <project>_optimization.json the variables use.");
+		"Typical values (Raymer, Table 6.4): V_H about 0.5-0.8 and V_V about 0.02-0.07 for light aircraft; small UAVs run a little lower (V_H ~0.45, V_V ~0.03). The preset buttons fill both bands at a class's historical value +-20%; edit freely afterwards. The tails are found by name (Wing / HT / VT) with a geometric fallback (a vertical surface is the fin; an aft horizontal surface is the tailplane).\n\n"
+		"STRUCTURE. The inner sizing holds every shell component's discrete-KS von Mises failure index at or below the limit (1 = the allowable stress), over every chosen load case, and the first elastic mode (free-free, point masses on) at or above the floor. A design the sizing cannot bring inside these is penalised.\n\n"
+		"TRIM. Each load case is trimmed in angle of attack and one control to its load factor with |C_m| below the tolerance. Unticked, the project's own trim settings (Model > Load Cases) apply.");
 }
 
 void ShowAerotelicOptimizationDialog(TFunction<void(const FText&)> Status)
@@ -858,8 +1199,13 @@ void ShowAerotelicOptimizationDialog(TFunction<void(const FText&)> Status)
 		if (Status) Status(LOCTEXT("NoProject", "Open or build a project first: the optimization variables are its fields."));
 		return;
 	}
+	if (!Doc->HasCurrentPath())
+	{
+		if (Status) Status(LOCTEXT("NoPath", "Save the project first: the optimisation file lives beside it and the optimiser runs on the file on disk."));
+		return;
+	}
 
-	const FVector2D Size(1000, 1180);   // taller: two 1/3-height charts + the controls fit
+	const FVector2D Size(1040, 1180);   // taller: two 1/3-height charts + the controls fit
 	TSharedRef<SWindow> Window = SNew(SWindow)
 		.Title(LOCTEXT("Title", "Optimization"))
 		.ClientSize(Size)
@@ -869,14 +1215,73 @@ void ShowAerotelicOptimizationDialog(TFunction<void(const FText&)> Status)
 	TSharedRef<FDialog> D = MakeShared<FDialog>();
 	D->Status = Status;
 	D->Window = Window;
-	D->ConfigPath = FDialog::DefaultConfigPath();
 	if (!D->LoadProjectTree())
 	{
 		if (Status) Status(LOCTEXT("NoTree", "Could not read the project's variables."));
 		return;
 	}
-	D->InitConstraints();
-	D->Load();
+	D->SpecPath = FDialog::DefaultSpecPath();
+	const FString LoadProblem = D->Load();
+	if (!LoadProblem.IsEmpty()) UE_LOG(LogAerotelicOptimization, Warning, TEXT("%s: %s"), *D->SpecPath, *LoadProblem);
+
+	auto PickParent = [D]() -> const void*
+	{
+		TSharedPtr<SWindow> Win = D->Window.Pin();
+		return Win.IsValid() ? FSlateApplication::Get().FindBestParentWindowHandleForDialogs(Win.ToSharedRef()) : nullptr;
+	};
+	auto BrowseDir = [PickParent](TSharedPtr<SEditableTextBox> Box, FString* Target, FString Title)
+	{
+		IDesktopPlatform* Desktop = FDesktopPlatformModule::Get();
+		if (Desktop == nullptr || !Box.IsValid()) return;
+		FString Picked;
+		if (Desktop->OpenDirectoryDialog(PickParent(), Title, Box->GetText().ToString(), Picked)) { *Target = FPaths::ConvertRelativePathToFull(Picked); Box->SetText(FText::FromString(*Target)); }
+	};
+	const FString YamlFilter = TEXT("Optimisation files (*.yaml)|*.yaml|All Files (*.*)|*.*");
+	auto OpenFile = [D, PickParent, YamlFilter]()
+	{
+		IDesktopPlatform* Desktop = FDesktopPlatformModule::Get();
+		if (Desktop == nullptr) return;
+		TArray<FString> Files;
+		if (Desktop->OpenFileDialog(PickParent(), TEXT("Open optimisation file"), FPaths::GetPath(D->SpecPath), FPaths::GetCleanFilename(D->SpecPath), YamlFilter, EFileDialogFlags::None, Files) && Files.Num() > 0)
+			D->OpenSpec(Files[0]);
+	};
+	// Save as: the same set-up under a new name (a second process beside the
+	// project). New: a fresh set-up under a new name.
+	auto SaveAs = [D, PickParent, YamlFilter](bool bFresh)
+	{
+		IDesktopPlatform* Desktop = FDesktopPlatformModule::Get();
+		if (Desktop == nullptr) return;
+		TArray<FString> Files;
+		const FString Suggest = bFresh ? (FPaths::GetBaseFilename(FDialog::ProjectPath()) + TEXT("_opt.yaml")) : FPaths::GetCleanFilename(D->SpecPath);
+		if (!Desktop->SaveFileDialog(PickParent(), bFresh ? TEXT("New optimisation file") : TEXT("Save optimisation file as"), FPaths::GetPath(D->SpecPath), Suggest, YamlFilter, EFileDialogFlags::None, Files) || Files.Num() == 0) return;
+		FString Path = FPaths::ConvertRelativePathToFull(Files[0]);
+		if (FPaths::GetExtension(Path).IsEmpty()) Path += TEXT(".yaml");
+		if (bFresh)
+		{
+			IFileManager::Get().Delete(*Path, false, true, true);   // a chosen existing file is replaced by the fresh set-up
+			D->OpenSpec(Path);
+		}
+		else
+		{
+			// keep the state, retarget the file; the output folder follows the new name
+			D->SpecPath = Path;
+			D->DefaultOutDir();
+			D->SyncWidgets();
+			D->Write();
+			D->RefreshPlot();
+		}
+	};
+
+	TSharedRef<SWidget> FileBar =
+		SNew(SHorizontalBox)
+		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0) [ SNew(STextBlock).Text(LOCTEXT("FileLbl", "Optimisation file:")).ColorAndOpacity(FSlateColor(FLinearColor(0.8f, 0.85f, 1.0f))) ]
+		+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+		[ SAssignNew(D->SpecBox, SEditableTextBox).Text(FText::FromString(D->SpecPath))
+			.OnTextCommitted_Lambda([D](const FText& T, ETextCommit::Type C) { if (C == ETextCommit::OnEnter) { const FString P = T.ToString().TrimStartAndEnd(); if (!P.IsEmpty() && P != D->SpecPath) D->OpenSpec(P); } }) ]
+		+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0).VAlign(VAlign_Center) [ SNew(SButton).Text(LOCTEXT("SaveFile", "Save")).ToolTipText(LOCTEXT("SaveTip", "Write the set-up to this file now (every edit is also written as it is made)")).OnClicked_Lambda([D]() { D->Write(); return FReply::Handled(); }) ]
+		+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0).VAlign(VAlign_Center) [ SNew(SButton).Text(LOCTEXT("OpenFile", "Open...")).OnClicked_Lambda([OpenFile]() { OpenFile(); return FReply::Handled(); }) ]
+		+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0).VAlign(VAlign_Center) [ SNew(SButton).Text(LOCTEXT("SaveAsFile", "Save as...")).ToolTipText(LOCTEXT("SaveAsTip", "Copy this set-up to another file (a second optimisation process beside the project)")).OnClicked_Lambda([SaveAs]() { SaveAs(false); return FReply::Handled(); }) ]
+		+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0).VAlign(VAlign_Center) [ SNew(SButton).Text(LOCTEXT("NewFile", "New...")).ToolTipText(LOCTEXT("NewTip", "Start a fresh set-up in a new file")).OnClicked_Lambda([SaveAs]() { SaveAs(true); return FReply::Handled(); }) ];
 
 	TSharedRef<SWidget> TreeGroup = MakeGroup(LOCTEXT("TreeGroup", "Project variables (expand, then Add a value)"),
 		SNew(SVerticalBox)
@@ -899,60 +1304,22 @@ void ShowAerotelicOptimizationDialog(TFunction<void(const FText&)> Status)
 			]
 		]);
 
-	D->DefaultsFromProject();
-
-	auto PickParent = [D]() -> const void*
-	{
-		TSharedPtr<SWindow> Win = D->Window.Pin();
-		return Win.IsValid() ? FSlateApplication::Get().FindBestParentWindowHandleForDialogs(Win.ToSharedRef()) : nullptr;
-	};
-	auto Browse = [PickParent](TSharedPtr<SEditableTextBox> Box, FString* Target, bool bDir, FString Title)
-	{
-		IDesktopPlatform* Desktop = FDesktopPlatformModule::Get();
-		if (Desktop == nullptr || !Box.IsValid()) return;
-		const FString Start = Box->GetText().ToString();
-		if (bDir)
-		{
-			FString Picked;
-			if (Desktop->OpenDirectoryDialog(PickParent(), Title, Start, Picked)) { *Target = FPaths::ConvertRelativePathToFull(Picked); Box->SetText(FText::FromString(*Target)); }
-		}
-		else
-		{
-			TArray<FString> Files;
-			if (Desktop->OpenFileDialog(PickParent(), Title, FPaths::GetPath(Start), FPaths::GetCleanFilename(Start), TEXT("JSON (*.json)|*.json|All Files (*.*)|*.*"), EFileDialogFlags::None, Files) && Files.Num() > 0)
-			{ *Target = FPaths::ConvertRelativePathToFull(Files[0]); Box->SetText(FText::FromString(*Target)); }
-		}
-	};
-	auto Num = [](const FText& Label, TFunction<double()> Get, TFunction<void(double)> Set, double Min, double Max, double Delta)
+	auto Num = [D](const FText& Label, TFunction<double()> Get, TFunction<void(double)> Set, double Min, double Max, double Delta)
 	{
 		return SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 4, 0) [ SNew(STextBlock).Text(Label) ]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 14, 0)
-			[ SNew(SBox).WidthOverride(78.0f) [ SNew(SAerotelicNumericEntry).Value_Lambda([Get]() { return Get(); }).MinValue(Min).MaxValue(Max).Delta(Delta).LiveUpdate(false).OnValueCommitted_Lambda([Set](double V, ETextCommit::Type) { Set(V); }) ] ];
+			[ SNew(SBox).WidthOverride(78.0f) [ SNew(SAerotelicNumericEntry).Value_Lambda([Get]() { return Get(); }).MinValue(Min).MaxValue(Max).Delta(Delta).LiveUpdate(false).OnValueCommitted_Lambda([D, Set](double V, ETextCommit::Type) { Set(V); D->Write(); }) ] ];
 	};
 
-	TSharedRef<SWidget> ControlsGroup = MakeGroup(LOCTEXT("RunGroup", "Run the optimiser"),
+	TSharedRef<SWidget> ControlsGroup = MakeGroup(LOCTEXT("RunGroup", "Run the optimiser (settings are saved in the optimisation file)"),
 		SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
 		[
 			SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0) [ SNew(SBox).WidthOverride(92.0f) [ SNew(STextBlock).Text(LOCTEXT("OutLbl", "Output folder:")) ] ]
-			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center) [ SAssignNew(D->OutBox, SEditableTextBox).Text(FText::FromString(D->OutDir)).OnTextCommitted_Lambda([D](const FText& T, ETextCommit::Type) { D->OutDir = T.ToString(); D->LastHistoryRows = -1; D->RefreshPlot(); }) ]
-			+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0).VAlign(VAlign_Center) [ SNew(SButton).Text(LOCTEXT("BrowseOut", "Browse...")).OnClicked_Lambda([D, Browse]() { Browse(D->OutBox, &D->OutDir, true, TEXT("Output folder")); D->LastHistoryRows = -1; D->RefreshPlot(); return FReply::Handled(); }) ]
-		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-		[
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0) [ SNew(SBox).WidthOverride(92.0f) [ SNew(STextBlock).Text(LOCTEXT("GroupsLbl", "Groups file:")) ] ]
-			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center) [ SAssignNew(D->GroupsBox, SEditableTextBox).Text(FText::FromString(D->GroupsPath)).OnTextCommitted_Lambda([D](const FText& T, ETextCommit::Type) { D->GroupsPath = T.ToString(); }) ]
-			+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0).VAlign(VAlign_Center) [ SNew(SButton).Text(LOCTEXT("BrowseGroups", "Browse...")).OnClicked_Lambda([D, Browse]() { Browse(D->GroupsBox, &D->GroupsPath, false, TEXT("Sizing groups JSON")); return FReply::Handled(); }) ]
-		]
-		+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-		[
-			SNew(SHorizontalBox)
-			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0) [ SNew(SBox).WidthOverride(92.0f) [ SNew(STextBlock).Text(LOCTEXT("ExtraLbl", "Extra design:")) ] ]
-			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center) [ SAssignNew(D->ExtraBox, SEditableTextBox).Text(FText::FromString(D->ExtraPath)).HintText(LOCTEXT("ExtraHint", "(optional JSON of fixed skins/trim)")).OnTextCommitted_Lambda([D](const FText& T, ETextCommit::Type) { D->ExtraPath = T.ToString(); }) ]
-			+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0).VAlign(VAlign_Center) [ SNew(SButton).Text(LOCTEXT("BrowseExtra", "Browse...")).OnClicked_Lambda([D, Browse]() { Browse(D->ExtraBox, &D->ExtraPath, false, TEXT("Extra-design JSON")); return FReply::Handled(); }) ]
+			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center) [ SAssignNew(D->OutBox, SEditableTextBox).Text(FText::FromString(D->OutDir)).OnTextCommitted_Lambda([D](const FText& T, ETextCommit::Type) { D->OutDir = T.ToString(); D->LastHistoryRows = -1; D->Write(); D->RefreshPlot(); }) ]
+			+ SHorizontalBox::Slot().AutoWidth().Padding(6, 0, 0, 0).VAlign(VAlign_Center) [ SNew(SButton).Text(LOCTEXT("BrowseOut", "Browse...")).OnClicked_Lambda([D, BrowseDir]() { BrowseDir(D->OutBox, &D->OutDir, TEXT("Output folder")); D->LastHistoryRows = -1; D->Write(); D->RefreshPlot(); return FReply::Handled(); }) ]
 		]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 6)
 		[
@@ -960,16 +1327,17 @@ void ShowAerotelicOptimizationDialog(TFunction<void(const FText&)> Status)
 			+ SHorizontalBox::Slot().AutoWidth() [ Num(LOCTEXT("MaxEvals", "Max evals:"), [D]() { return D->MaxEvals; }, [D](double V) { D->MaxEvals = V; }, 1, 100000, 1) ]
 			+ SHorizontalBox::Slot().AutoWidth() [ Num(LOCTEXT("Budget", "Budget h:"), [D]() { return D->BudgetHours; }, [D](double V) { D->BudgetHours = V; }, 0.1, 1000, 0.5) ]
 			+ SHorizontalBox::Slot().AutoWidth() [ Num(LOCTEXT("Passes", "Passes:"), [D]() { return D->Passes; }, [D](double V) { D->Passes = V; }, 1, 5, 1) ]
+			+ SHorizontalBox::Slot().AutoWidth() [ Num(LOCTEXT("WeightTol", "Weight tol:"), [D]() { return D->WeightTol; }, [D](double V) { D->WeightTol = V; }, 0.001, 0.5, 0.005) ]
 			+ SHorizontalBox::Slot().AutoWidth() [ Num(LOCTEXT("SizeIter", "Sizing iters:"), [D]() { return D->SizingMaxIter; }, [D](double V) { D->SizingMaxIter = V; }, 1, 100, 1) ]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-			  [ SNew(SCheckBox).IsChecked_Lambda([D]() { return D->bNoSizing ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; }).OnCheckStateChanged_Lambda([D](ECheckBoxState St) { D->bNoSizing = (St == ECheckBoxState::Checked); }) [ SNew(STextBlock).Text(LOCTEXT("NoSizing", "No sizing (geometry only, faster)")) ] ]
+			  [ SNew(SCheckBox).IsChecked_Lambda([D]() { return D->bNoSizing ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; }).OnCheckStateChanged_Lambda([D](ECheckBoxState St) { D->bNoSizing = (St == ECheckBoxState::Checked); D->Write(); }) [ SNew(STextBlock).Text(LOCTEXT("NoSizing", "No sizing (geometry only, faster; thicknesses stay as in the project)")) ] ]
 		]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 4)
 		[
 			SNew(SHorizontalBox)
 			+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 8, 0) [ SNew(SButton).Text(LOCTEXT("Run", "Run")).OnClicked_Lambda([D]() { D->Launch(); return FReply::Handled(); }) ]
 			+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 8, 0) [ SNew(SButton).Text(LOCTEXT("StopBtn", "Stop")).OnClicked_Lambda([D]() { D->Stop(); return FReply::Handled(); }) ]
-				+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 8, 0) [ SNew(SButton).Text(LOCTEXT("RefreshBtn", "Refresh")).ToolTipText(LOCTEXT("RefreshTip", "Re-read the output folder's history.csv now")).OnClicked_Lambda([D]() { D->LastHistoryRows = -1; D->RefreshPlot(); return FReply::Handled(); }) ]
+			+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 8, 0) [ SNew(SButton).Text(LOCTEXT("RefreshBtn", "Refresh")).ToolTipText(LOCTEXT("RefreshTip", "Re-read the output folder's history.csv now")).OnClicked_Lambda([D]() { D->LastHistoryRows = -1; D->RefreshPlot(); return FReply::Handled(); }) ]
 			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center) [ SAssignNew(D->RunStatus, STextBlock).AutoWrapText(true).ColorAndOpacity(FSlateColor(FLinearColor(0.8f, 0.9f, 0.8f))).Text(LOCTEXT("Idle", "idle")) ]
 		]
 	);
@@ -1018,14 +1386,20 @@ void ShowAerotelicOptimizationDialog(TFunction<void(const FText&)> Status)
 	// ---- Tab 1: Design variables (the tree + the selected-variable list) ----
 	TSharedRef<SWidget> VarsTab =
 		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0) [ SNew(STextBlock).Text(LOCTEXT("DescLbl", "Description:")) ]
+			+ SHorizontalBox::Slot().FillWidth(1.0f) [ SAssignNew(D->DescBox, SEditableTextBox).Text(FText::FromString(D->Description)).HintText(LOCTEXT("DescHint", "(what this optimisation process is for)")).OnTextCommitted_Lambda([D](const FText& T, ETextCommit::Type) { D->Description = T.ToString(); D->Write(); }) ]
+		]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
 		[ TreeGroup ]
 		+ SVerticalBox::Slot().FillHeight(1.0f).Padding(0, 0, 0, 8)
 		[
-			MakeGroup(LOCTEXT("SelGroup", "Design variables (absolute bounds, blank = unbounded)"),
+			MakeFillGroup(LOCTEXT("SelGroup", "Design variables (absolute bounds, blank = unbounded; thicknesses are the sizing's)"),
 				SNew(SVerticalBox)
 				+ SVerticalBox::Slot().FillHeight(1.0f)
-				[ SNew(SScrollBox) + SScrollBox::Slot() [ SAssignNew(D->SelBox, SVerticalBox) ] ]
+				[ SNew(SBox).MinDesiredHeight(120.0f) [ SNew(SScrollBox).ScrollBarAlwaysVisible(true) + SScrollBox::Slot() [ SAssignNew(D->SelBox, SVerticalBox) ] ] ]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 0)
 				[
 					SNew(SButton).Text(LOCTEXT("ClearAll", "Clear all"))
@@ -1035,7 +1409,7 @@ void ShowAerotelicOptimizationDialog(TFunction<void(const FText&)> Status)
 		+ SVerticalBox::Slot().AutoHeight()
 		[ SAssignNew(D->Lbl, STextBlock).AutoWrapText(true).ColorAndOpacity(FSlateColor(FLinearColor(0.85f, 0.85f, 0.85f))) ];
 
-	// ---- Tab 4: Constraints (predefined bounded functions) ----
+	// ---- Tab: Constraints (predefined bounded functions + the structural limits) ----
 	TSharedRef<SVerticalBox> ConRows = SNew(SVerticalBox);
 	for (int32 i = 0; i < D->ConstraintRows.Num(); ++i)
 	{
@@ -1088,33 +1462,79 @@ void ShowAerotelicOptimizationDialog(TFunction<void(const FText&)> Status)
 			})
 		];
 	}
+	TSharedRef<SWidget> StructureRows =
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth() [ Num(LOCTEXT("KsLimit", "Failure index (KS) <="), [D]() { return D->KsLimit; }, [D](double V) { D->KsLimit = V; }, 0.05, 10.0, 0.05) ]
+			+ SHorizontalBox::Slot().AutoWidth() [ Num(LOCTEXT("FMin", "First mode f1 >=  Hz"), [D]() { return D->FMin; }, [D](double V) { D->FMin = V; }, 0.0, 1000.0, 0.5) ]
+		]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0, 6, 0, 2)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 6, 0)
+			[ SNew(SCheckBox).IsChecked_Lambda([D]() { return D->bCmTol ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; }).OnCheckStateChanged_Lambda([D](ECheckBoxState St) { D->bCmTol = (St == ECheckBoxState::Checked); D->Write(); })
+				[ SNew(STextBlock).Text(LOCTEXT("CmTolOn", "Trim tolerance for this run:  |C_m| <=")) ] ]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+			[ SNew(SBox).WidthOverride(78.0f) [ SNew(SAerotelicNumericEntry).Value_Lambda([D]() { return D->CmTol; }).MinValue(0.0001).MaxValue(1.0).Delta(0.005).LiveUpdate(false).IsEnabled_Lambda([D]() { return D->bCmTol; }).OnValueCommitted_Lambda([D](double V, ETextCommit::Type) { D->CmTol = V; D->Write(); }) ] ]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8, 0, 0, 0) [ SNew(STextBlock).Text(LOCTEXT("CmTolOff", "(unticked: the project's own trim settings)")).ColorAndOpacity(FSlateColor(FLinearColor(0.6f, 0.6f, 0.6f))) ]
+		];
 	TSharedRef<SWidget> ConstraintsTab =
 		SNew(SVerticalBox)
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
 		[ SNew(STextBlock).AutoWrapText(true)
-			.Text(LOCTEXT("ConIntro", "Hold a derived quantity inside a band. Tick a function and set an absolute minimum and maximum (either may be blank = unbounded); a design whose value leaves the band is penalised, so the optimiser is steered back. Saved to the same <project>_optimization.json.")) ]
+			.Text(LOCTEXT("ConIntro", "Hold a derived quantity inside a band. Tick a function and set an absolute minimum and maximum (either may be blank = unbounded); a design whose value leaves the band is penalised, so the optimiser is steered back. The structural limits bound the inner sizing. All saved in the optimisation file.")) ]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
 		[ MakeGroup(LOCTEXT("ConFuncs", "Constraint functions"), ConRows) ]
 		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
 		[ MakeGroup(LOCTEXT("ConPresets", "Typical bands by class (Raymer Table 6.4) -- click to fill both"), CatWrap) ]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+		[ MakeGroup(LOCTEXT("ConStructure", "Structure and trim (the inner sizing's limits)"), StructureRows) ]
 		+ SVerticalBox::Slot().FillHeight(1.0f)
-		[ MakeGroup(LOCTEXT("ConHelpGroup", "Help"),
+		[ MakeFillGroup(LOCTEXT("ConHelpGroup", "Help"),
 			SNew(SScrollBox) + SScrollBox::Slot().Padding(2) [ SNew(STextBlock).AutoWrapText(true).Text(FText::FromString(kConstraintHelp)) ]) ];
 
-	// ---- Tab 3: Help ----
+	// ---- Tab: Load cases (which of the project's run; the cruise; the modes) ----
+	TSharedRef<SWidget> CasesTab =
+		SNew(SVerticalBox)
+		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+		[ SNew(STextBlock).AutoWrapText(true)
+			.Text(LOCTEXT("CasesIntro", "The load cases are defined in Model > Load Cases and saved with the project. Tick the ones this optimisation runs (every evaluation trims each one and sizes the structure to all of them), name the CRUISE (the range operating point: its span loading gives the induced drag, and it is a sizing case too) and the structural case that carries the MODAL analysis for the first-mode floor. Left automatic, the cruise is the V_C-anchored case or one named Cruise, and the modes go on the first other case.")) ]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+		[ MakeGroup(LOCTEXT("CasesGroup", "Cases of the project (ticked = run)"), SAssignNew(D->CaseBox, SVerticalBox)) ]
+		+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8)
+		[ MakeGroup(LOCTEXT("RolesGroup", "Roles"),
+			SNew(SVerticalBox)
+			+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0) [ SNew(SBox).WidthOverride(200.0f) [ SNew(STextBlock).Text(LOCTEXT("CruiseLbl", "Cruise (range operating point):")) ] ]
+				+ SHorizontalBox::Slot().AutoWidth() [ SNew(SBox).WidthOverride(260.0f) [ D->CaseCombo(true) ] ]
+			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 8, 0) [ SNew(SBox).WidthOverride(200.0f) [ SNew(STextBlock).Text(LOCTEXT("ModesLbl", "Carries the modal analysis:")) ] ]
+				+ SHorizontalBox::Slot().AutoWidth() [ SNew(SBox).WidthOverride(260.0f) [ D->CaseCombo(false) ] ]
+			]) ];
+
+	// ---- Tab: Help ----
 	TSharedRef<SWidget> HelpTab =
 		SNew(SScrollBox) + SScrollBox::Slot().Padding(4) [ SNew(STextBlock).AutoWrapText(true).Text(FText::FromString(kHelp)) ];
 
 	TArray<FAerotelicTab> TabList;
 	TabList.Add({ LOCTEXT("TabVars", "Design variables"), VarsTab });
+	TabList.Add({ LOCTEXT("TabConstraints", "Constraints"), ConstraintsTab });
+	TabList.Add({ LOCTEXT("TabCases", "Load cases"), CasesTab });
 	TabList.Add({ LOCTEXT("TabProcess", "Optimization process"), RunTab });
 	TabList.Add({ LOCTEXT("TabHelp", "Help"), HelpTab });
-	TabList.Add({ LOCTEXT("TabConstraints", "Constraints"), ConstraintsTab });
 
 	Window->SetContent(
 		SNew(SBorder).Padding(12)
 		[
 			SNew(SVerticalBox)
+			+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 8) [ FileBar ]
 			+ SVerticalBox::Slot().FillHeight(1.0f).Padding(0, 0, 0, 10)
 			[ SAssignNew(D->Tabs, SAerotelicTabStrip, TabList) ]
 			+ SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Right)
@@ -1129,8 +1549,14 @@ void ShowAerotelicOptimizationDialog(TFunction<void(const FText&)> Status)
 	Window->SetOnWindowClosed(FOnWindowClosed::CreateLambda([D](const TSharedRef<SWindow>&) { D->StopTicking(); }));
 
 	D->BuildTree();
-	D->RebuildSel();        // also builds the history-plot series picker (RebuildSeriesItems)
-	D->Write();
+	D->SyncWidgets();        // rows, cases, boxes from the loaded state (also builds the series picker)
+	if (LoadProblem.IsEmpty()) D->Write();
+	else
+	{
+		const FText Msg = FText::Format(LOCTEXT("OpenProblem2", "{0}: {1}"), FText::FromString(D->SpecPath), FText::FromString(LoadProblem));
+		if (D->Lbl.IsValid()) D->Lbl->SetText(Msg);
+		if (Status) Status(Msg);
+	}
 	// A click on either chart inspects the nearest evaluation.
 	if (D->ConvPlot.IsValid()) D->ConvPlot->SetOnClicked(FOnAerotelicPlotClicked::CreateLambda([D](double X) { D->InspectEval(X); }));
 	if (D->SeriesPlot.IsValid()) D->SeriesPlot->SetOnClicked(FOnAerotelicPlotClicked::CreateLambda([D](double X) { D->InspectEval(X); }));

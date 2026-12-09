@@ -52,6 +52,7 @@ ue/.vsconfig
 # directory per run, gigabytes of per-evaluation projects and meshes.
 /ue/Projects/my_drone_opt/
 /ue/Projects/my_drone_opt2/
+/ue/Projects/my_drone_opt*/
 /ue/Projects/range_opt/
 # DUST sample case + scratch PDFs at the repository root
 /build/

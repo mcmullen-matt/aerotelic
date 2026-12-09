@@ -56,6 +56,9 @@ add_library(aerotelic_core STATIC
 	# Load cases (2026-11-15): the V-n envelope, the aero and structural
 	# cases the analyses are run for, saved with the project.
 	src/load_cases.cpp
+	# The optimisation process file (2026-12-07): one standalone YAML per run
+	# of range_opt.py -- variables, constraints, load-case choice, run settings.
+	src/optimization_spec.cpp
 	src/colormaps.cpp
 	src/nacelle_model.cpp
 	src/lofted_nacelle_model.cpp
@@ -230,6 +233,9 @@ target_link_libraries(wing_propeller_roundtrip_check PRIVATE aerotelic_core)
 
 add_executable(project_yaml_check tests/project_yaml_check.cpp)
 target_link_libraries(project_yaml_check PRIVATE aerotelic_core)
+
+add_executable(optimization_spec_check tests/optimization_spec_check.cpp)
+target_link_libraries(optimization_spec_check PRIVATE aerotelic_core)
 
 add_executable(mesh_check tests/mesh_check.cpp)
 target_link_libraries(mesh_check PRIVATE aerotelic_core)

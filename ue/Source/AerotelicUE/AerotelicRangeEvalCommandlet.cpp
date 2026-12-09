@@ -921,16 +921,28 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 		LC.aero = Aero;
 		Doc->SetLoadCases(LC);   // design.yaml then carries the resolved envelope
 	}
-	// Which case is the cruise (the range operating point + span loading): a V_C
-	// anchor, or one named "Cruise". The modes go on the first non-cruise case.
+	// Which case is the cruise (the range operating point + span loading) and
+	// which carries the modal analysis. The optimisation file names them
+	// (design "cases": {"cruise": name, "modes": name}, 2026-12-07); without a
+	// name the cruise is the V_C-anchored case or one named "Cruise", and the
+	// modes go on the first non-cruise case.
+	const TSharedPtr<FJsonObject> CaseChoice = ObjectOr(Design, TEXT("cases"));
+	const FString CruiseName = StringOr(CaseChoice, TEXT("cruise"), FString());
+	const FString ModesName = StringOr(CaseChoice, TEXT("modes"), FString());
 	TArray<bool> IsCruise;
 	IsCruise.SetNum((int32)LC.aero.size());
 	int32 FirstNonCruise = -1;
 	for (int32 i = 0; i < (int32)LC.aero.size(); ++i)
 	{
-		IsCruise[i] = (LC.aero[i].anchor.speed == "VC") || FString(UTF8_TO_TCHAR(LC.aero[i].name.c_str())).Equals(TEXT("Cruise"), ESearchCase::IgnoreCase);
-		if (!IsCruise[i] && FirstNonCruise < 0) FirstNonCruise = i;
+		const FString Name = UTF8_TO_TCHAR(LC.aero[i].name.c_str());
+		IsCruise[i] = CruiseName.IsEmpty()
+			? ((LC.aero[i].anchor.speed == "VC") || Name.Equals(TEXT("Cruise"), ESearchCase::IgnoreCase))
+			: Name.Equals(CruiseName, ESearchCase::CaseSensitive);
+		if (!ModesName.IsEmpty()) { if (Name.Equals(ModesName, ESearchCase::CaseSensitive) && !IsCruise[i]) FirstNonCruise = i; }
+		else if (!IsCruise[i] && FirstNonCruise < 0) FirstNonCruise = i;
 	}
+	if (!CruiseName.IsEmpty() && !IsCruise.Contains(true)) UE_LOG(LogAerotelicRangeEval, Warning, TEXT("the named cruise case '%s' is not among the project's aero cases; no cruise will be run"), *CruiseName);
+	if (!ModesName.IsEmpty() && FirstNonCruise < 0) UE_LOG(LogAerotelicRangeEval, Warning, TEXT("the named modes case '%s' is not a structural case of the project; no modes will be computed"), *ModesName);
 	TArray<aerotelic::ResolvedAeroCase> Resolved;
 	for (const aerotelic::AeroLoadCaseSpec& A : LC.aero) Resolved.Add(aerotelic::ResolveAeroCase(A, Vn, Speeds));
 	{
