@@ -201,13 +201,15 @@ def serve_diagnose(a, inbox):
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", choices=("author", "diagnose"), required=True)
+    ap.add_argument("--mode", choices=("general", "author", "diagnose"), default="general")
     ap.add_argument("--run", default=None)
     ap.add_argument("--root", default=None)
     ap.add_argument("--session", default=None)
     ap.add_argument("--model", default="claude-opus-5")
     ap.add_argument("--effort", default="high")
     ap.add_argument("--max-turns", type=int, default=25)
+    ap.add_argument("--max-budget", default=None, help="general mode: the session's spending cap in USD")
+    ap.add_argument("--hosted", action="store_true", help="the application hosts this session (questions can be asked, live-scene tools exist)")
     ap.add_argument("--snapshot", action="store_true")
     a = ap.parse_args(argv[1:])
     # AEROTELIC_AGENT_STACKS=<seconds>: dump every thread's stack to stderr
@@ -230,14 +232,26 @@ def main(argv):
     except Exception as e:  # noqa: BLE001 -- the plot is optional; the numbers still flow
         sys.stderr.write("plotting unavailable: %s\n" % e)
     sys.stdout = LogCapture()
-    inbox = Inbox()
     try:
+        if a.mode == "general":
+            try:
+                import claude_agent_sdk  # noqa: F401
+            except ImportError:
+                emit("error", text="the Claude Agent SDK is not installed for this python (%s): pip install claude-agent-sdk in the diagnostic venv" % sys.executable)
+                emit("bye")
+                return 1
+            import asyncio
+            import agent_general
+            asyncio.run(agent_general.serve(a, emit, a.hosted))
+            emit("bye")
+            return 0
         try:
             import anthropic  # noqa: F401
         except ImportError:
             emit("error", text="the Anthropic SDK is not installed for this python (%s): run with the diagnostic venv (pip install anthropic)" % sys.executable)
             emit("bye")
             return 1
+        inbox = Inbox()
         if a.mode == "author":
             serve_author(a, inbox)
         else:

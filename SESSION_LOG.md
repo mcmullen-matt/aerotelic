@@ -1753,3 +1753,49 @@ OPENBLAS_NUM_THREADS=1. Third run: ready -> author_wing -> question (answered ov
 submission -> bye; 20 s, $0.08. The editor target builds. The window was NOT hand-driven (Matt's session owns the
 screen); to try it: close the snapshot app, refresh_snapshot.bat, run_aerotelic_snapshot.bat, Model > Agent...
 OPEN: diagnose mode is one diagnosis per message; a Window menu / dock tab if Matt prefers it docked.
+
+### 2026-12-09 -- TACS under MPI ranks: scoped and PARKED
+
+Matt asked (1) the optimisation flag of our TACS build -- none of ours: tacs 3.12.3 is the prebuilt smdogroup conda
+package (MPICH 5.0.2, OpenBLAS 0.3.34 pthreads, METIS 5.1.0, mpi4py 4.1.2); (2) why one MPI rank per job -- the driver
+launches python directly, the parallelism built is across jobs (process pool, BLAS threads capped), the job is
+assembly-dominated, and the driver reads TACS vectors with a single-rank map. Then the scope of changing it: TACS is a
+LIBRARY inside structural_fea_tacs.py, not a process; under mpirun N copies of our script each hold a partition, so the
+numpy whole-array physics (inertia relief, rigid-body projection, closed-form inertial gradient term, modes, result
+assembly; ~15 getArray sites, _local_index, DV ownership, rank-0 writes) must become distributed TACS operations or
+gathers -- 150-300 lines plus re-verification; the sizing pool's in-process run_job would need mpirun subprocesses or
+persistent MPI workers. Gain ~1-2 s of a 16 s job. Matt: "too much work without a lot of benefit -- put this in the
+parked list." Parked (open-issues item 14); the persistent-worker lever stays first.
+
+### 2026-12-09 -- the GENERAL assistant (Agent window, General mode) with LIVE-SCENE tools
+
+Matt: "I think we missed the mark on the AI agent... I was hoping that we would implement a general purpose AI agent
+that could more broadly address any relevant request" and "is there any way of exposing what is in the memory of the
+current application to the AI agent?" Both agreed and built.
+- claude-agent-sdk 0.2.190 installed in diag_venv; the Windows wheel BUNDLES claude.exe (_bundled/), contrary to the
+  docs page; smoke query over the repo: 8.7 s, $0.25 on Sonnet (it Read the whole README).
+- ue/tools/agent_briefing.md: the standing briefing (what Aerotelic is, where the knowledge lives, how things run,
+  Matt's rules, the tools, how to answer); agent_general.py appends the README's section index with line numbers at
+  every start. No code goes into the prompt: retrieval by Grep/Read, as a coding session does.
+- ue/tools/agent_general.py: ClaudeSDKClient with cwd = repo, system prompt = claude_code preset + briefing, an
+  in-process MCP server "aerotelic": file tools (list_runs, run_summary, diagnose_run, author_wing,
+  measure_wing_file, panel_check) and LIVE-SCENE tools (scene_summary, scene_yaml, entity_detail, measure_entity,
+  mass_report, load_cases, aero_results, optimization_status, select_entity, add_entity_from_project*,
+  save_project*) that send app_request over the pipe and await the window's app_response (Bridge: stdin thread ->
+  asyncio queue, futures by request id). Permissions: can_use_tool allows reads and the project's own commands
+  (both interpreters, the commandlet, *_check.exe, read-only git, listings; PowerShell is the shell tool's name on
+  Windows), asks for other commands, Edit/Write and the * tools through the window's question line; batch = deny.
+  GOTCHA: anything in allowed_tools is pre-approved and NEVER reaches can_use_tool ("CanUseToolShadowedWarning") --
+  Bash/PowerShell/Edit/Write and the write tools are deliberately not listed there.
+- agent_server.py: --mode general (default) + --hosted + --max-budget; the author/diagnose modes unchanged.
+- UE: UAerotelicDocumentSubsystem::BuildProjectFile(ForPath) const (the save routine's body, shared; SaveProjectToPath
+  calls it); AgentDialog: General mode radio (default), --hosted, HandleAppRequest/AppCall implementing the eleven
+  scene requests on the game thread (scene YAML via a temp file; measure_entity = MeasureWing on the live model and
+  its built bodies; mass_report over visible entities + mass items; load cases via EncodeLoadCases + YAML::Dump).
+  Editor build: Succeeded (41 files, ~25 min wall).
+- Scripted tests (a client standing in for the window): (1) scene question -> scene_summary over the bridge,
+  load_cases refused by the client and reported as such, correct answer, 12 s, $0.19; (2) gating: Write asked ->
+  declined -> no file; an unlisted command asked; (3) after the PowerShell fix: the WingDesigner python and the
+  git.exe path ran without a prompt, 8 s, $0.09. The window itself was not hand-driven.
+OPEN: running analyses (trim, FEA) from the agent; GUI driving; resumable sessions; a Window menu/dock tab if wanted.
+To try: close the snapshot app, refresh_snapshot.bat, run_aerotelic_snapshot.bat, Model > Agent... (General).

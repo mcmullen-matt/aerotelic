@@ -59,6 +59,12 @@ public:
 	// both call once they have a path; also lets headless tests exercise
 	// Save/Open without a native file picker in the loop.
 	bool SaveProjectToPath(const FString& Path);
+	// The open document as the project file it would be saved as (2026-12-09,
+	// the Agent window's live-scene tools): entities, booleans, mass items,
+	// load cases, units and scale, nothing written. `ForPath` is where it
+	// would be saved (reference-image paths are made relative to it; empty
+	// leaves them as they are).
+	aerotelic::project_yaml::ProjectFile BuildProjectFile(const FString& ForPath) const;
 
 	// ---- surface anchors (Transform dialog, 2026-12-03) ----
 	// A placement anchored to a point on another entity's surface. (u, v) are

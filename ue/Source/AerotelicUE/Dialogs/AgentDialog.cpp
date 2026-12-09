@@ -26,8 +26,17 @@
 #include "Entity/AerotelicMeshLib.h"
 #include "Entity/AerotelicDocumentSubsystem.h"
 #include "Entity/AerotelicEntityActor.h"
+#include "Entity/AerotelicBooleanModel.h"
+#include "Entity/AerotelicAeroLoads.h"
+#include "Entity/AerotelicMassProperties.h"
 
 #include "aerotelic/project_yaml.hpp"
+#include "aerotelic/wing_measure.hpp"
+#include "aerotelic/wing_model.hpp"
+
+#include <yaml-cpp/yaml.h>
+#include <cmath>
+#include <initializer_list>
 
 // A Windows header reached through the includes above defines
 // GetEnvironmentVariable as a macro (-> GetEnvironmentVariableW), which
@@ -66,6 +75,15 @@ namespace
 		return AerotelicMeshLib::FindPython();
 	}
 
+	using aerotelic::project_yaml::EntityType;
+
+	TArray<TSharedPtr<FJsonValue>> NumberArray(std::initializer_list<double> V)
+	{
+		TArray<TSharedPtr<FJsonValue>> Out;
+		for (double X : V) Out.Add(MakeShared<FJsonValueNumber>(std::isfinite(X) ? X : 0.0));
+		return Out;
+	}
+
 	FString JsonLine(const TSharedRef<FJsonObject>& Obj)
 	{
 		FString Text;
@@ -77,7 +95,7 @@ namespace
 	struct FAgent : public TSharedFromThis<FAgent>
 	{
 		TFunction<void(const FText&)> Status;
-		FString Mode = TEXT("author");
+		FString Mode = TEXT("general");
 		FString RunFolder;
 		TArray<TSharedPtr<FString>> Models;
 		TSharedPtr<FString> ModelChoice;
@@ -130,7 +148,7 @@ namespace
 			if (Python.IsEmpty()) { Row(TEXT("No python interpreter was found (set AEROTELIC_AGENT_PYTHON to the diagnostic venv's python.exe)."), kBad); return false; }
 			const FString Server = FPaths::Combine(ToolsDir(), TEXT("agent_server.py"));
 			if (!FPaths::FileExists(Server)) { Row(TEXT("tools/agent_server.py was not found at ") + Server, kBad); return false; }
-			FString Params = FString::Printf(TEXT("-u \"%s\" --mode %s --model %s"), *Server, *Mode, ModelChoice.IsValid() ? **ModelChoice : TEXT("claude-opus-5"));
+			FString Params = FString::Printf(TEXT("-u \"%s\" --mode %s --model %s --hosted"), *Server, *Mode, ModelChoice.IsValid() ? **ModelChoice : TEXT("claude-opus-5"));
 			if (Mode == TEXT("diagnose"))
 			{
 				if (RunFolder.IsEmpty()) { Row(TEXT("Give the run folder to diagnose (the Optimization dialog's output folder)."), kBad); return false; }
@@ -241,13 +259,18 @@ namespace
 				return;
 			}
 			const FString Type = Str(O, TEXT("type"));
-			if (Type == TEXT("ready"))
+			if (Type == TEXT("app_request"))
+			{
+				HandleAppRequest(Str(O, TEXT("id")), Str(O, TEXT("name")), O->HasTypedField<EJson::Object>(TEXT("args")) ? O->GetObjectField(TEXT("args")) : nullptr);
+			}
+			else if (Type == TEXT("ready"))
 			{
 				bReady = true;
 				SessionDir = Str(O, TEXT("session"));
 				SetStatus(FString::Printf(TEXT("ready (%s, %s)"), *Str(O, TEXT("mode")), *Str(O, TEXT("model"))));
 				Row(Mode == TEXT("author") ? TEXT("Describe the wing. The agent builds it, measures it, and adds the accepted wing to the scene; follow-ups change it.")
-					: TEXT("Ask about the run (or send an empty line for the default question). Each message is one diagnosis."), kTool);
+					: Mode == TEXT("diagnose") ? TEXT("Ask about the run (or send an empty line for the default question). Each message is one diagnosis.")
+					: TEXT("Ask anything about Aerotelic, the code, a project or a run; it can see this scene, read the repository and run the tools. Changes to files or the scene ask first."), kTool);
 				for (const FString& Q : Queued) SendText(Q);
 				Queued.Empty();
 			}
@@ -357,27 +380,271 @@ namespace
 		}
 
 		// ---- the accepted wing into the document ----
-		void AddToScene(const FString& ProjectPath)
+		// Returns the added entity's name, or empty with Err.
+		FString AddProjectEntity(const FString& ProjectPath, FString& Err)
 		{
-			if (ProjectPath.IsEmpty()) return;
 			UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get();
-			if (Doc == nullptr) return;
+			if (Doc == nullptr || ProjectPath.IsEmpty()) { Err = TEXT("no document or no path"); return FString(); }
 			try
 			{
 				const aerotelic::project_yaml::ProjectFile P = aerotelic::project_yaml::LoadProjectYaml(TCHAR_TO_UTF8(*ProjectPath));
-				if (P.entities.empty()) { Row(TEXT("The submitted project holds no entity."), kBad); return; }
-				FString Err;
+				if (P.entities.empty()) { Err = TEXT("the project holds no entity"); return FString(); }
 				AAerotelicEntityActor* A = Doc->AddEntityFromSpec(P.entities.front(), Err);
-				if (A == nullptr) { Row(TEXT("The wing could not be added: ") + Err, kBad); return; }
-				Row(FString::Printf(TEXT("Added '%s' to the scene%s"), *A->EntityName, Err.IsEmpty() ? TEXT(".") : *(TEXT(" (") + Err + TEXT(")"))), kGood);
+				if (A == nullptr) return FString();
 				if (Status) Status(FText::Format(LOCTEXT("AddedFmt", "Agent: added '{0}' to the scene"), FText::FromString(A->EntityName)));
+				return A->EntityName;
 			}
 			catch (const std::exception& E)
 			{
-				Row(TEXT("The submitted project could not be read: ") + FString(UTF8_TO_TCHAR(E.what())), kBad);
+				Err = FString(UTF8_TO_TCHAR(E.what()));
+				return FString();
 			}
 		}
+
+		void AddToScene(const FString& ProjectPath)
+		{
+			if (ProjectPath.IsEmpty()) return;
+			FString Err;
+			const FString Name = AddProjectEntity(ProjectPath, Err);
+			if (Name.IsEmpty()) Row(TEXT("The wing could not be added: ") + Err, kBad);
+			else Row(FString::Printf(TEXT("Added '%s' to the scene%s"), *Name, Err.IsEmpty() ? TEXT(".") : *(TEXT(" (") + Err + TEXT(")"))), kGood);
+		}
+
+		// ---- the live scene for the general agent (app_request -> app_response) ----
+		static FString YamlOf(const aerotelic::project_yaml::ProjectFile& P)
+		{
+			// The core writes files, not strings: through a temp file.
+			const FString Tmp = FPaths::CreateTempFilename(FPlatformProcess::UserTempDir(), TEXT("aerotelic_scene_"), TEXT(".yaml"));
+			aerotelic::project_yaml::SaveProjectYaml(P, TCHAR_TO_UTF8(*Tmp));
+			FString Text;
+			FFileHelper::LoadFileToString(Text, *Tmp);
+			IFileManager::Get().Delete(*Tmp);
+			return Text;
+		}
+
+		static AAerotelicEntityActor* FindEntity(UAerotelicDocumentSubsystem* Doc, const FString& Name)
+		{
+			for (const TWeakObjectPtr<AAerotelicEntityActor>& W : Doc->GetEntities())
+				if (W.IsValid() && W->EntityName == Name) return W.Get();
+			return nullptr;
+		}
+
+		TSharedPtr<FJsonValue> AppCall(const FString& Name, const TSharedPtr<FJsonObject>& Args, FString& Err)
+		{
+			UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get();
+			if (Doc == nullptr) { Err = TEXT("no document"); return nullptr; }
+			auto ArgStr = [&](const TCHAR* K) { return Args.IsValid() ? Str(Args, K) : FString(); };
+			try
+			{
+				if (Name == TEXT("scene_summary"))
+				{
+					TSharedRef<FJsonObject> S = MakeShared<FJsonObject>();
+					S->SetStringField(TEXT("project_path"), Doc->GetCurrentPath());
+					S->SetStringField(TEXT("length_unit"), UTF8_TO_TCHAR(Doc->GetUnits().LengthName()));
+					S->SetStringField(TEXT("mass_unit"), UTF8_TO_TCHAR(Doc->GetUnits().MassName()));
+					S->SetNumberField(TEXT("scale"), Doc->GetModelScale());
+					AAerotelicEntityActor* Sel = Doc->GetSelectedEntity();
+					S->SetStringField(TEXT("selected"), Sel ? Sel->EntityName : FString());
+					TArray<TSharedPtr<FJsonValue>> Ents;
+					for (const TWeakObjectPtr<AAerotelicEntityActor>& W : Doc->GetEntities())
+					{
+						if (!W.IsValid()) continue;
+						AAerotelicEntityActor* E = W.Get();
+						TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+						J->SetStringField(TEXT("name"), E->EntityName);
+						J->SetStringField(TEXT("type"), UTF8_TO_TCHAR(aerotelic::project_yaml::EntityTypeName(E->GetEntityType())));
+						J->SetBoolField(TEXT("hidden"), !E->IsEntityVisible());
+						J->SetBoolField(TEXT("mirror"), E->IsMirrored());
+						if (!E->GetBuildError().IsEmpty()) J->SetStringField(TEXT("build_error"), E->GetBuildError());
+						if (E->GetEntityType() == EntityType::Boolean)
+						{
+							if (const FAerotelicBooleanModel* M = static_cast<const FAerotelicBooleanModel*>(E->GetModel()))
+							{
+								J->SetStringField(TEXT("operation"), UTF8_TO_TCHAR(M->Operation.c_str()));
+								TArray<TSharedPtr<FJsonValue>> Ops;
+								for (const FAerotelicBooleanOperand& Op : M->Operands)
+									if (Op.Entity.IsValid()) Ops.Add(MakeShared<FJsonValueString>(Op.Entity->EntityName + (Op.bMirror ? TEXT(" (mirror)") : TEXT(""))));
+								J->SetArrayField(TEXT("operands"), Ops);
+							}
+						}
+						else
+						{
+							const aerotelic::Placement P = E->GetPlacement();
+							J->SetArrayField(TEXT("translation"), NumberArray({ P.translation[0], P.translation[1], P.translation[2] }));
+							J->SetArrayField(TEXT("rotation_axis"), NumberArray({ P.rotation_axis[0], P.rotation_axis[1], P.rotation_axis[2] }));
+							J->SetNumberField(TEXT("rotation_deg"), P.rotation_deg);
+							if (const TOptional<FAerotelicPlacementAnchor>& A = E->GetPlacementAnchor(); A.IsSet())
+								J->SetStringField(TEXT("anchor"), FString::Printf(TEXT("%s / %s at u %.4f v %.4f"), *A->Entity, *A->Body, A->U, A->V));
+						}
+						TArray<TSharedPtr<FJsonValue>> Bodies;
+						const TArray<FAerotelicBody>& Bs = E->GetBodies();
+						for (int32 i = 0; i < Bs.Num(); ++i)
+						{
+							TSharedRef<FJsonObject> B = MakeShared<FJsonObject>();
+							B->SetStringField(TEXT("name"), Bs[i].Name);
+							const aerotelic::BodyStructure& St = E->GetBodyStructure(i);
+							if (St.material.HasDensity()) B->SetStringField(TEXT("material"), UTF8_TO_TCHAR(St.material.name.c_str()));
+							if (St.skin_thickness > 0.0) B->SetNumberField(TEXT("skin_thickness"), St.skin_thickness);
+							if (St.asserted_mass) B->SetNumberField(TEXT("asserted_mass"), *St.asserted_mass);
+							Bodies.Add(MakeShared<FJsonValueObject>(B));
+						}
+						J->SetArrayField(TEXT("bodies"), Bodies);
+						Ents.Add(MakeShared<FJsonValueObject>(J));
+					}
+					S->SetArrayField(TEXT("entities"), Ents);
+					TArray<TSharedPtr<FJsonValue>> Masses;
+					for (const aerotelic::MassItem& M : Doc->GetMassItems())
+						Masses.Add(MakeShared<FJsonValueString>(FString::Printf(TEXT("%s: %.4g at (%.3f, %.3f, %.3f)"), UTF8_TO_TCHAR(M.name.c_str()), M.mass, M.position[0], M.position[1], M.position[2])));
+					S->SetArrayField(TEXT("mass_items"), Masses);
+					TArray<TSharedPtr<FJsonValue>> Aero, Structural;
+					for (const auto& C : Doc->GetLoadCases().aero) Aero.Add(MakeShared<FJsonValueString>(UTF8_TO_TCHAR(C.name.c_str())));
+					for (const auto& C : Doc->GetLoadCases().structural) Structural.Add(MakeShared<FJsonValueString>(UTF8_TO_TCHAR(C.name.c_str())));
+					S->SetArrayField(TEXT("aero_load_cases"), Aero);
+					S->SetArrayField(TEXT("structural_load_cases"), Structural);
+					S->SetNumberField(TEXT("trimmed_aero_cases_in_session"), Doc->GetAeroLoadCases().Num());
+					S->SetBoolField(TEXT("optimization_running"), Doc->IsOptimizationRunning());
+					S->SetStringField(TEXT("optimization_out_dir"), Doc->OptimizationOutDir());
+					return MakeShared<FJsonValueObject>(S);
+				}
+				if (Name == TEXT("scene_yaml"))
+				{
+					if (Doc->GetEntities().Num() == 0) { Err = TEXT("the scene is empty"); return nullptr; }
+					return MakeShared<FJsonValueString>(YamlOf(Doc->BuildProjectFile(Doc->GetCurrentPath())));
+				}
+				if (Name == TEXT("entity_detail"))
+				{
+					const std::string Want = TCHAR_TO_UTF8(*ArgStr(TEXT("name")));
+					aerotelic::project_yaml::ProjectFile P = Doc->BuildProjectFile(Doc->GetCurrentPath());
+					aerotelic::project_yaml::ProjectFile One;
+					One.units = P.units;
+					One.scale = P.scale;
+					for (const auto& E : P.entities) if (E.name == Want) One.entities.push_back(E);
+					for (const auto& B : P.booleans) if (B.name == Want) One.booleans.push_back(B);
+					if (One.entities.empty() && One.booleans.empty()) { Err = TEXT("no entity named '") + ArgStr(TEXT("name")) + TEXT("'"); return nullptr; }
+					return MakeShared<FJsonValueString>(YamlOf(One));
+				}
+				if (Name == TEXT("measure_entity"))
+				{
+					AAerotelicEntityActor* E = FindEntity(Doc, ArgStr(TEXT("name")));
+					if (E == nullptr) { Err = TEXT("no entity named '") + ArgStr(TEXT("name")) + TEXT("'"); return nullptr; }
+					if (E->GetEntityType() == EntityType::Wing)
+					{
+						const aerotelic::WingModel* W = E->GetModelAs<aerotelic::WingModel>();
+						const aerotelic::WingMeasurement M = aerotelic::MeasureWing(*W, &E->GetLastMeshes());
+						return MakeShared<FJsonValueString>(UTF8_TO_TCHAR(aerotelic::WingMeasurementToJson(M).c_str()));
+					}
+					TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+					J->SetStringField(TEXT("type"), UTF8_TO_TCHAR(aerotelic::project_yaml::EntityTypeName(E->GetEntityType())));
+					TArray<TSharedPtr<FJsonValue>> Bodies;
+					for (const aerotelic::NamedMesh& NM : E->GetLastMeshes())
+					{
+						TSharedRef<FJsonObject> B = MakeShared<FJsonObject>();
+						B->SetStringField(TEXT("name"), UTF8_TO_TCHAR(NM.name.c_str()));
+						B->SetNumberField(TEXT("triangles"), (double)NM.mesh.triangles.size());
+						B->SetBoolField(TEXT("closed"), NM.mesh.IsClosedManifold());
+						B->SetNumberField(TEXT("volume"), NM.mesh.SignedVolume());
+						B->SetNumberField(TEXT("surface_area"), NM.mesh.SurfaceArea());
+						const aerotelic::Box3 Bx = NM.mesh.Bounds();
+						B->SetArrayField(TEXT("bounds_min"), NumberArray({ Bx.min.x, Bx.min.y, Bx.min.z }));
+						B->SetArrayField(TEXT("bounds_max"), NumberArray({ Bx.max.x, Bx.max.y, Bx.max.z }));
+						Bodies.Add(MakeShared<FJsonValueObject>(B));
+					}
+					J->SetArrayField(TEXT("bodies"), Bodies);
+					return MakeShared<FJsonValueObject>(J);
+				}
+				if (Name == TEXT("mass_report"))
+				{
+					TArray<FAerotelicBooleanOperand> Ops;
+					for (const TWeakObjectPtr<AAerotelicEntityActor>& W : Doc->GetEntities())
+					{
+						if (!W.IsValid() || !W->IsEntityVisible()) continue;
+						FAerotelicBooleanOperand Op;
+						Op.Entity = W;
+						Ops.Add(Op);
+					}
+					if (Ops.Num() == 0) { Err = TEXT("nothing visible to weigh"); return nullptr; }
+					TArray<aerotelic::MassItem> Items = Doc->GetMassItems();
+					const FAerotelicMassReport R = ComputeAerotelicMassReport(Ops, 2e-3, Doc->GetUnits(), &Items);
+					return MakeShared<FJsonValueString>(FormatAerotelicMassReport(R, Doc->GetUnits()));
+				}
+				if (Name == TEXT("load_cases"))
+				{
+					return MakeShared<FJsonValueString>(UTF8_TO_TCHAR(YAML::Dump(aerotelic::project_yaml::EncodeLoadCases(Doc->GetLoadCases())).c_str()));
+				}
+				if (Name == TEXT("aero_results"))
+				{
+					TArray<TSharedPtr<FJsonValue>> Out;
+					for (const TSharedPtr<FAerotelicAeroLoadCase>& C : Doc->GetAeroLoadCases())
+					{
+						if (!C.IsValid()) continue;
+						TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+						J->SetStringField(TEXT("name"), C->Name);
+						J->SetNumberField(TEXT("dynamic_pressure_pa"), C->DynamicPressure);
+						J->SetNumberField(TEXT("alpha_deg"), C->AlphaDeg);
+						J->SetNumberField(TEXT("beta_deg"), C->BetaDeg);
+						J->SetNumberField(TEXT("delta_deg"), C->DeltaDeg);
+						J->SetNumberField(TEXT("CL"), C->CL);
+						J->SetNumberField(TEXT("Cm"), C->Cm);
+						J->SetNumberField(TEXT("pressure_samples"), (double)C->Samples.size());
+						Out.Add(MakeShared<FJsonValueObject>(J));
+					}
+					return MakeShared<FJsonValueArray>(Out);
+				}
+				if (Name == TEXT("optimization_status"))
+				{
+					TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+					J->SetBoolField(TEXT("running"), Doc->IsOptimizationRunning());
+					J->SetStringField(TEXT("out_dir"), Doc->OptimizationOutDir());
+					return MakeShared<FJsonValueObject>(J);
+				}
+				if (Name == TEXT("select_entity"))
+				{
+					AAerotelicEntityActor* E = FindEntity(Doc, ArgStr(TEXT("name")));
+					if (E == nullptr) { Err = TEXT("no entity named '") + ArgStr(TEXT("name")) + TEXT("'"); return nullptr; }
+					Doc->SetSelectedEntity(E);
+					return MakeShared<FJsonValueString>(TEXT("selected ") + E->EntityName);
+				}
+				if (Name == TEXT("add_entity_from_project"))
+				{
+					FString E2;
+					const FString Added = AddProjectEntity(ArgStr(TEXT("project")), E2);
+					if (Added.IsEmpty()) { Err = E2; return nullptr; }
+					Row(TEXT("Added '") + Added + TEXT("' to the scene."), kGood);
+					return MakeShared<FJsonValueString>(TEXT("added '") + Added + TEXT("'") + (E2.IsEmpty() ? TEXT("") : TEXT(" (") + E2 + TEXT(")")));
+				}
+				if (Name == TEXT("save_project"))
+				{
+					FString Path = ArgStr(TEXT("path"));
+					if (Path.IsEmpty()) Path = Doc->GetCurrentPath();
+					if (Path.IsEmpty()) { Err = TEXT("the document has no path yet: give one"); return nullptr; }
+					if (!Doc->SaveProjectToPath(Path)) { Err = TEXT("the save failed"); return nullptr; }
+					Row(TEXT("Saved ") + Path, kGood);
+					return MakeShared<FJsonValueString>(TEXT("saved ") + Path);
+				}
+			}
+			catch (const std::exception& E)
+			{
+				Err = FString(UTF8_TO_TCHAR(E.what()));
+				return nullptr;
+			}
+			Err = TEXT("unknown request '") + Name + TEXT("'");
+			return nullptr;
+		}
+
+		void HandleAppRequest(const FString& Id, const FString& Name, const TSharedPtr<FJsonObject>& Args)
+		{
+			FString Err;
+			TSharedPtr<FJsonValue> Result = AppCall(Name, Args, Err);
+			TSharedRef<FJsonObject> R = MakeShared<FJsonObject>();
+			R->SetStringField(TEXT("type"), TEXT("app_response"));
+			R->SetStringField(TEXT("id"), Id);
+			if (!Err.IsEmpty() || !Result.IsValid()) R->SetStringField(TEXT("error"), Err.IsEmpty() ? TEXT("no result") : Err);
+			else R->SetField(TEXT("result"), Result);
+			if (InWrite) FPlatformProcess::WritePipe(InWrite, JsonLine(R));
+			Row(FString::Printf(TEXT("   (scene: %s%s)"), *Name, Err.IsEmpty() ? TEXT("") : *(TEXT(" -- ") + Err)), kTool);
+		}
 	};
+
 }
 
 void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FString& Mode, const FString& RunFolder)
@@ -390,7 +657,7 @@ void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FStrin
 	}
 	TSharedRef<FAgent> A = MakeShared<FAgent>();
 	A->Status = Status;
-	A->Mode = Mode == TEXT("diagnose") ? TEXT("diagnose") : TEXT("author");
+	A->Mode = Mode == TEXT("diagnose") ? TEXT("diagnose") : Mode == TEXT("author") ? TEXT("author") : TEXT("general");
 	A->RunFolder = RunFolder;
 	if (A->RunFolder.IsEmpty())
 		if (UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get()) A->RunFolder = Doc->OptimizationOutDir();
@@ -413,6 +680,13 @@ void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FStrin
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
 			[
 				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 10, 0)
+				[
+					SNew(SCheckBox).Style(FCoreStyle::Get(), "RadioButton")
+					.IsChecked_Lambda([A]() { return A->Mode == TEXT("general") ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+					.OnCheckStateChanged_Lambda([A](ECheckBoxState S) { if (S == ECheckBoxState::Checked) A->Mode = TEXT("general"); })
+					[ SNew(STextBlock).Text(LOCTEXT("ModeGeneral", "General")) ]
+				]
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 10, 0)
 				[
 					SNew(SCheckBox).Style(FCoreStyle::Get(), "RadioButton")

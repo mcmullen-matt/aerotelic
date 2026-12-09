@@ -2158,10 +2158,27 @@ bool UAerotelicDocumentSubsystem::SaveProjectToPath(const FString& InPath)
 		return false;
 	}
 
+	ProjectFile Project = BuildProjectFile(Path);
+
+	try
+	{
+		SaveProjectYaml(Project, TCHAR_TO_UTF8(*Path));
+	}
+	catch (const std::exception& e)
+	{
+		AerotelicMessageBox(EAppMsgType::Ok,
+			FText::FromString(FString::Printf(TEXT("Save failed:\n%s"), UTF8_TO_TCHAR(e.what()))));
+		return false;
+	}
+	return true;
+}
+
+ProjectFile UAerotelicDocumentSubsystem::BuildProjectFile(const FString& Path) const
+{
 	ProjectFile Project;
 	Project.units = Units;
 	Project.scale = ModelScale;
-	for (auto& WeakEntity : Entities)
+	for (const auto& WeakEntity : Entities)
 	{
 		if (!WeakEntity.IsValid())
 		{
@@ -2260,18 +2277,7 @@ bool UAerotelicDocumentSubsystem::SaveProjectToPath(const FString& InPath)
 	}
 	// The load case definitions (2026-11-15), as they stand.
 	Project.load_cases = LoadCases;
-
-	try
-	{
-		SaveProjectYaml(Project, TCHAR_TO_UTF8(*Path));
-	}
-	catch (const std::exception& e)
-	{
-		AerotelicMessageBox(EAppMsgType::Ok,
-			FText::FromString(FString::Printf(TEXT("Save failed:\n%s"), UTF8_TO_TCHAR(e.what()))));
-		return false;
-	}
-	return true;
+	return Project;
 }
 
 bool UAerotelicDocumentSubsystem::SaveProject()

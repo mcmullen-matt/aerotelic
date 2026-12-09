@@ -4859,3 +4859,70 @@ given polyline; no spanwise camber or thickness law beyond the section
 blend. Nothing here evaluates a section above Mach 0.3. The diagnose mode
 runs one diagnosis per message (each a new episode) rather than a
 continuing conversation.
+
+## The general assistant: Model > Agent..., General mode (2026-12-09)
+
+The two narrow agents above were a first slice; the designer wanted what he
+has in a coding session: a general agent that can be asked anything about
+the application, read the repository, run the tools, diagnose, author, and
+-- the part a command line cannot do -- see the live scene. That is the
+Agent window's General mode, now the default, built on the Claude Agent
+SDK (the Claude Code harness as a Python library: the file and shell tools,
+sessions, permissions; `pip install claude-agent-sdk` in the diagnostic
+venv; the Windows wheel bundles the runtime it needs).
+
+**What the agent knows.** The working directory is the repository, and
+`tools/agent_briefing.md` is its standing briefing: what Aerotelic is and
+where its knowledge lives (this README, section by section, with a line
+index generated at every start; `SESSION_LOG.md`; the core headers; the
+commandlets; the Python tools; the project and run folders), how things
+run (the headless commandlet line, the two interpreters, the OCCT path, the
+snapshot workflow), the designer's rules (confirm before changing anything;
+shells only; booleans inherit skins; thickness bounds are manufacturing
+floors; the panel L/D is noise; keep the log), and how to answer (lead with
+the answer, cite `path:line`, say what is verified). It reads the rest on
+demand with Grep and Read, which is cheap because the briefing is cached
+and a question touches a few files. No copy of the code goes into the
+prompt: the README alone is 70,000 tokens and the sources run to millions;
+retrieval, not recall, is how it knows the code, the same way a coding
+session does.
+
+**Tools.** The built-in Read, Glob, Grep, LS and web tools run freely. Bash
+runs freely for the project's own commands (the two interpreters, the
+commandlet, the check executables, read-only git, listings) and asks for
+anything else; Edit and Write always ask; the question appears in the
+transcript and the next thing typed is the answer. An in-process MCP server
+(`tools/agent_general.py`) adds the domain tools: `list_runs`,
+`run_summary`, `diagnose_run` (the whole diagnostician as one tool),
+`author_wing`, `measure_wing_file`, `panel_check`. When the application
+hosts the session, eleven LIVE-SCENE tools exist as well, each answered by
+the Agent window from the document on the game thread over the same pipe
+(`app_request` / `app_response`): `scene_summary` (units, scale, path,
+every entity with placement, anchor, bodies, materials and skins, booleans
+with their operands, the selection, mass items, load cases, the
+optimisation's state), `scene_yaml` and `entity_detail` (the document, or
+one entity, as it would be saved -- through the new
+`UAerotelicDocumentSubsystem::BuildProjectFile`, which is what Save now
+calls), `measure_entity` (a wing as it stands, with its built bodies),
+`mass_report`, `load_cases`, `aero_results` (the trims stored this
+session), `optimization_status`, `select_entity`, and two that change the
+scene and ask first, `add_entity_from_project` and `save_project`. From a
+plain command line (`agent_server.py --mode general` without `--hosted`)
+those eleven are absent and the agent reads project files instead.
+
+**What the first sessions showed.** Asked what is in the scene and which
+load cases the project defines, with a scripted client standing in for the
+window, the agent called `scene_summary`, was refused `load_cases` by the
+client, and answered from what it had, naming the refusal: 12 s, $0.19 on
+Sonnet 5. One SDK rule learned on the way: a tool named in `allowed_tools`
+is pre-approved and never reaches the permission callback (the SDK warns
+"shadowed"), so Bash, Edit, Write and the scene-writing tools are
+deliberately NOT listed there. A session's spending is capped
+(`--max-budget`, the window passes none by default; the transcript shows
+the running cost). The author and diagnose modes remain as they were.
+
+**Not yet.** Running an analysis from the agent (a trim, an FEA case) is
+not exposed; the document's asynchronous analysis paths would carry it
+through the same bridge. The agent cannot drive the GUI. Sessions are not
+yet resumable across window openings (the SDK supports it; the window
+starts fresh).
