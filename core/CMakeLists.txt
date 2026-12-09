@@ -59,6 +59,11 @@ add_library(aerotelic_core STATIC
 	# The optimisation process file (2026-12-07): one standalone YAML per run
 	# of range_opt.py -- variables, constraints, load-case choice, run settings.
 	src/optimization_spec.cpp
+	# Build-and-measure for the wing-authoring agent (2026-12-08): a wing
+	# read back as the numbers a designer checks, and its JSON.
+	src/wing_measure.cpp
+	# and its translation layer: design quantities -> a wing spec.
+	src/wing_author.cpp
 	src/colormaps.cpp
 	src/nacelle_model.cpp
 	src/lofted_nacelle_model.cpp
@@ -236,6 +241,17 @@ target_link_libraries(project_yaml_check PRIVATE aerotelic_core)
 
 add_executable(optimization_spec_check tests/optimization_spec_check.cpp)
 target_link_libraries(optimization_spec_check PRIVATE aerotelic_core)
+
+add_executable(wing_measure_check tests/wing_measure_check.cpp)
+target_link_libraries(wing_measure_check PRIVATE aerotelic_core)
+
+add_executable(wing_author_check tests/wing_author_check.cpp)
+target_link_libraries(wing_author_check PRIVATE aerotelic_core)
+
+# The authoring agent's command line (ue/tools/wing_author.py runs it):
+# intent -> project file + measurement, without the application.
+add_executable(wing_author_cli tools/wing_author_cli.cpp)
+target_link_libraries(wing_author_cli PRIVATE aerotelic_core)
 
 add_executable(mesh_check tests/mesh_check.cpp)
 target_link_libraries(mesh_check PRIVATE aerotelic_core)

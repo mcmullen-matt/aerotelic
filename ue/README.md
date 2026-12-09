@@ -4726,3 +4726,105 @@ fuselage skin at the T-tail junction, the active constraint) and the
 first mode from 14.2 to 8.8 Hz. Cruise at 32 m/s: C_L 0.48, Trefftz
 C_Di 0.0126 (e 0.86), C_Df 0.0089, L/D 22.3 (the panel's own pressure
 drag would say 9.9). The run's figures are in the driver's `report.md`.
+## Authoring a wing from an English description (2026-12-08)
+
+The question was whether the application could produce a wing
+parameterisation from a paragraph of English -- "an elliptic planform
+wing with an aspect ratio of 6, washout of 2.5 degrees at the tips, 13%
+thick airfoils at the root blended to 6% at the tips". It can, and it
+proves what it built. Four pieces, bottom up.
+
+**Build and measure (`core/include/aerotelic/wing_measure.hpp`).**
+`MeasureWing` reads a `WingModel` back the way a designer reads a
+three-view: span, area (both halves), aspect ratio, root/kink/tip chords,
+taper, the mean aerodynamic chord and its station, the sweep of each
+STRAIGHT PANEL at the leading edge, quarter chord and trailing edge (a
+cranked wing has two panels; a polyline planform one per segment; a
+curved edge is one panel with a note), the kink, twist at root and tip
+(washout), dihedral, each section's thickness and camber ratios from the
+airfoil curves, each flap's extent, hinge, chord share and area, the
+bodies the mesh builder made (closed or not, volume), and the rms
+distance of the chord law from an ellipse and from a trapezoid. The
+planform outline is returned as arrays so a plot needs no application.
+`WingMeasurementToJson` writes it. `wing_measure_check` holds the known
+answers: the cranked wing of aspect ratio 10 (chords 1.672 / 1.217 / 0.487
+on a 10 m span), the constant-chord wing of aspect ratio 7 with two flap
+pairs and 3 degrees of dihedral, and an exact elliptic planform (rational
+quadratic edges, middle weight sqrt(2)/2) whose area is pi/2 s c_r.
+
+Headless, `-run=AerotelicMeasure -MeasureProject=<yaml> -Entity=<wing>
+-Out=<dir> [-Panel] [-Alpha=4]` opens the project as the application does
+and writes `measure.json`; with `-Panel` it adds one panel-method solve of
+the wing alone at alpha and alpha + 2 (C_L from the pressures and from the
+wake, the lift slope, the zero-lift angle, C_m about the origin, the span
+loading binned along y). `tools/wing_measure.py <project> <wing> [--panel]
+[--plot]` runs it, fits Glauert's series to the loading for the Trefftz
+span efficiency (the range driver's own fit), draws `planform.png` (plan
+view both halves with the flaps and the MAC, the chord law against an
+ellipse and a trapezoid, twist and dihedral along the span) and prints a
+one-screen summary. Two gotchas: `-Project=` is Unreal's own switch, hence
+`-MeasureProject=`; and `FJsonObject` keys are case-insensitive, so the
+roll moment is written as `C_roll`, not `Cl`, which would overwrite `CL`.
+
+**The translation layer (`core/include/aerotelic/wing_author.hpp`).** A
+language model should not do the geometry arithmetic, so it fills in a
+small INTENT form of design quantities and `AuthorWing` does the algebra:
+`kind` trapezoid / double_trap / elliptic; any two of span, area, aspect
+ratio, root chord (with a taper) -- the span prevails, then the chords,
+then area and aspect ratio, an over-determined set is honoured in that
+order and noted, and with no dimension at all the root chord is 1 and
+that is recorded; a sweep at a chord fraction; for a cranked wing the kink
+station, the leading-edge sweep, the inboard trailing-edge sweep and the
+tip (chord, outboard taper or taper ratio) -- the root chord is solved
+from the area in closed form; for an elliptic wing the chord law
+c_r sqrt(1 - eta^2) as exact rational quadratics on a straight line at a
+chosen chord fraction, the tip capped at 4% of the root so the loft has a
+section to end on; twist by root/tip or washout, dihedral by an angle;
+sections as "NACA 2412", as {thickness, camber} or {thickness, design_cl}
+rounded to the nearest four-digit code (the design C_l becomes camber by a
+thin-airfoil estimate, noted), or as a Selig `.dat` file; controls by
+chord fraction (the hinge at 1 - fraction), each getting its port copy on
+a symmetric wing. The result is the materialised `WingModelSpec` (built
+once through `WingModel`, so the model's own refusals -- overlapping
+flaps, a negative chord -- are the errors), the project entity with its
+bodies carrying the named material as a skin, and three lists: assumptions
+(what was filled in), notes (what was rounded or approximated), errors.
+`core/build/Release/wing_author_cli.exe author <intent.yaml> --project
+<out.yaml> --measure <out.json>` writes the project file and the
+measurement in well under a second, no application needed;
+`wing_author_cli measure <project> <entity> --measure <out.json>` measures
+an existing wing. `wing_author_check`: the three descriptions above as
+intents, a sized variant, refusals, the file round trip.
+
+**The agent (`tools/wing_author.py`, `wing_author.bat`).** Claude with the
+briefing `wing_author_briefing.md` and five tools: `author_wing` (the CLI
+above, returning the measurement summary, assumptions, notes and errors
+and writing `intent_N.yaml` / `wing_N.yaml` / `measure_N.json` /
+`planform_N.png` in the session folder), `find_airfoil` (a name search of
+the Selig library the application caches -- 1,665 sections including the
+NASA SC(2) family), `panel_check` (the commandlet above with `-Panel`, one
+to two minutes, for a low-speed claim), `ask_user` (one concrete question
+when a user is present; in batch mode it answers "proceed with your
+default and record it"), and `submit_wing` (the iteration to keep, a
+summary, the claims VERIFIED with their measured numbers, the claims NOT
+VERIFIABLE here and why, every assumption). The briefing's central rule is
+that split: geometry is verified by the measurement, low-speed lift by the
+panel method, and transonic behaviour, wave drag, stall and structural
+adequacy are not verifiable with these tools and must be said so rather
+than implied. `wing_author.bat "<description>" --out <wing.yaml>` writes
+the accepted wing as a one-entity project; `--into <project.yaml>` appends
+the entity to an existing project (a `.bak` is kept); `--interactive` lets
+the agent ask and takes follow-ups ("make it 12 m") on the same
+conversation. Each session is logged to `transcript.json` and one line in
+the per-user `wing_author_sessions.jsonl`. First runs: the elliptic wing
+above in one authoring call, 25 s, $0.08 (Opus 5), aspect ratio measured
+6.001, chord law 1.3% rms from the ellipse (the tip cap), washout 2.50,
+sections 0.130 / 0.060. `wing_author.bat tools` exercises the tools
+without a model or a key.
+
+**What it cannot do yet.** The in-application entry (an Author... button
+beside Diagnose...) is not built; it is a command line. A wing is placed at
+the origin; placement and anchors are the Transform dialog's. Twist and
+dihedral are linear or a given polyline; no spanwise camber or thickness
+law beyond the section blend. Nothing here evaluates a section above Mach
+0.3.

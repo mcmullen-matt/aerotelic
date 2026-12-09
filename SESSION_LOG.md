@@ -1680,3 +1680,46 @@ DONE:
   project_yaml.hpp comment.
 - Gotcha: kPi is file-local in each core .cpp (no shared header) -- a new .cpp needs its own constant.
 UE build pending at the time of writing; tests next; snapshot refresh is Matt's (his app is open).
+
+### 2026-12-08 (evening) -- the WING-AUTHORING AGENT: a wing from an English description
+
+Matt: "Ok - implement the AI agent we discussed earlier." Built in the agreed order (build-and-measure, translation
+layer, agent, conversation); the in-app entry is NOT built (command line only).
+1. BUILD-AND-MEASURE. core wing_measure.hpp/.cpp: MeasureWing(WingModel, meshes*) -> span, area (both halves), AR,
+   chords root/kink/tip, taper, MAC + station, sweeps per STRAIGHT PANEL (LE/qc/TE; a crank = an isolated turn of the
+   sampled edge, a curved edge = one panel + note), kink, twist/washout, dihedral, sections t/c + camber, flaps
+   extent/hinge/chord share/area, bodies closed/volume, outline arrays, rms from an ellipse / a trapezoid; JSON writer.
+   wing_measure_check 64/64 (cranked AR 10: 1.672/1.217/0.487 on 10 m; Hershey AR 7 + 2 flap pairs + 3 deg dihedral,
+   symmetric 5 bodies; exact elliptic planform, rational quadratics w = sqrt(2)/2, area pi/2 s c_r, MAC 8 c_r/3 pi).
+   UE AerotelicMeasureCommandlet (-MeasureProject= -Entity= -Out= [-Panel] [-Alpha] [-Bins]): the app's own project
+   open, MeasureWing on the entity's last meshes, with -Panel two solves (alpha, alpha+2) of the wing alone -> CL
+   (pressures + wake), slope, zero-lift alpha, Cm(origin), span loading. ue/tools/wing_measure.py runs it, fits
+   Trefftz e, draws planform.png, prints a summary. my_drone Wing: 108 s, e 0.986, CL_alpha 4.65/rad, kink at 0.5
+   (its polyline), Flap 2 pair. GOTCHA: FJsonObject keys are case-insensitive -- "Cl" overwrote "CL" -> "C_roll".
+2. TRANSLATION LAYER. core wing_author.hpp/.cpp: WingIntent (YAML/JSON form: kind trapezoid|double_trap|elliptic;
+   any two of span/area/AR/root_chord(+taper), span > chords > area/AR precedence, over-determination noted, no size
+   -> root chord 1 recorded; sweep_at le|qc|mid|te; kink/le_sweep/te_sweep_inboard/tip|outboard_taper with the root
+   chord solved in closed form; elliptic = quarter-ellipse rational quadratics on a straight line at straight_fraction,
+   tip capped 4%; twist/washout/dihedral or polylines; sections NACA | {thickness, camber} | {thickness, design_cl}
+   (camber ~ 0.08 Cl thin-airfoil, noted, rounded to a 4-digit code) | {dat}; controls by chord_fraction, port copies
+   on a symmetric wing) -> AuthorWing -> materialised WingModelSpec (the model's own ValidateFlaps/RequirePositiveChord
+   are the errors) + entity with bodies (preset material skin) + assumptions/notes/errors; ProjectForWing.
+   core/tools/wing_author_cli.cpp -> wing_author_cli.exe author|measure (yaml-cpp reads JSON too; needs the OCCT bin on
+   PATH). wing_author_check 57/57: the three descriptions as intents, sized variant, over-determined note, refusals
+   (overlap, unknown key/kind, a named non-4-digit section), project file round trip.
+3. AGENT. ue/tools/wing_author.py + wing_author.bat (diag_venv), briefing wing_author_briefing.md (the intent form, what
+   the measurement tells, VERIFIED by measurement / VERIFIED by panel_check (low speed) / NOT VERIFIABLE (transonic,
+   wave drag, stall, Re, structure) -- say which), tools author_wing / find_airfoil (Selig cache
+   %LOCALAPPDATA%\WingDesigner\selig_db, 1665 .dat incl. NASA SC(2)) / panel_check / ask_user / submit_wing; manual
+   loop as diagnose.py (same key lookup, cost table); session folder intent_N/wing_N/measure_N/planform_N +
+   transcript.json; per-user wing_author_sessions.jsonl; --out copies the one-entity project, --into appends the entity
+   to an existing project (.bak), --interactive for one question + follow-ups on the same conversation.
+RUNS (Opus 5, batch): elliptic AR 6 (description 3): 1 author call, 25 s, $0.077; AR 6.001, washout 2.50, t/c
+0.130/0.060, rms 0.013 from the ellipse; verified/unverifiable/assumed lists right. Transonic cranked AR 10
+(description 1): find_airfoil found SC(2)-0410, built with it -> body NOT CLOSED (the .dat's blunt TE), cross-checked
+the same planform with NACA 3410 (closed), kept the SC(2) and reported the open body + "Mach 0.9 not evaluable here";
+53 s, $0.187. Panel check on a CLI-authored wing through the commandlet: CL 0.453 at 2 deg, slope 4.90/rad, e 0.986,
+113 s (engine start + layer generation + 2 solves; a -NoStructure switch would cut most of it).
+OPEN: in-app Author... entry; a blunt-TE .dat section does not loft a closed body (close the TE on import or in the
+authoring); the measure commandlet's 113 s for a lone wing; sessions are a jsonl, not the diagnostician's episode DB.
+State: all built and tested in the working copy (core Release, UE editor target); nothing deployed to the snapshot.
