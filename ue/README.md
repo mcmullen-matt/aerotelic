@@ -1257,6 +1257,26 @@ was authored, so re-opening the dialog (or the project) comes back to
 the approach it was left on. Switching never moves the entity; each
 approach opens on the rotation already in effect, expressed its way.
 
+### Surface anchors (2026-12-03; every parameterised body a target, 2026-12-08)
+
+The Translation tab can tie each component of the translation to a point
+on ANOTHER entity's surface: tick X, Y or Z, choose the source body and a
+(u, v) on it -- picked on the small 3D view or typed -- and that component
+follows the point as the source reshapes (`placement.anchor` in the file;
+the translation is derived at load, in the dialog and when the optimiser
+re-opens the project). (u, v) are the body's own surface parameters, so
+they survive a remesh and a resize: a wing's (span fraction, chord-curve
+parameter); a fuselage's, a nacelle's or a lofted nacelle's (length
+fraction, around); a primitive's (fraction along x, angle round x as a
+fraction of a turn: +y 0, +z 0.25, -y 0.5, -z 0.75 -- `AssignAxisParameters`
+in structure_plan.cpp, carried on an otherwise empty plan that builds no
+layers). Which bodies may be targets is decided by the plans themselves
+(`CanAnchorToSource`: any plan with parameters), so propellers and boolean
+results, which carry none, are not. Any non-derived entity can be the
+driven one; my_drone ties its wing and booms to the fuselage, the HT to the
+VT and the cowlings to the booms, and the wing's anchor u is one of its
+optimisation's design variables.
+
 ### What was wrong with it
 
 The dialog kept no state of its own: every edit read the placement back
@@ -4631,6 +4651,65 @@ about its mass centre.
   = the commandlet + the sizing (+ a second pass when the sized weight
   moves the trims' weight by more than 2%); cached in
   `evaluations.json`, resumable, `history.csv`, `best/`, `report.md`.
+
+**One file per optimisation process (2026-12-07, Matt).** The driver no
+longer takes `--project`, `--groups`, `--config` and `--extra-design`: it
+takes ONE standalone YAML, `python range_opt.py <project>_optimization.yaml`,
+which Model > Optimization writes and edits (several may sit beside one
+project -- Open... / Save as... / New... -- and none touches the project).
+The schema is `core/include/aerotelic/optimization_spec.hpp` (read, write,
+validate; `optimization_spec_check`): `design_variables` (project-YAML paths
+with absolute bounds, `active`, and for a thickness its sizing `group`),
+`constraints` (the tail-volume bands, `structure: {ks_limit, f_min_hz}`, an
+optional `trim: {cm_tolerance}`), `load_cases` (which of the project's
+cases run, which is the `cruise`, which carries the `modes`) and `run` (the
+output folder, budget, passes, sizing on/off and its iterations). WHICH LOOP
+a variable belongs to is not a choice: a path ending in a shell thickness
+(`skin_thickness`, or `thickness` under a structure's ribs / spars / frames /
+stringers) is sized by the inner TACS adjoint -- the adjoint has
+sensitivities for thicknesses and nothing else, and a thickness left to the
+simplex would be overwritten by the sizing in the same evaluation -- and
+every other path is the simplex's. The sizing's component patterns are
+DERIVED from the paths (`range_opt.derive_groups`, verified against a real
+job: 40 of 40 components to exactly one group), and the sized values are
+written back into each evaluation's project copy by the same paths, so
+`design.json` carries no thickness any more and nothing can override them.
+The `groups.json` regexes and the extra file's `skins`/`trim_start` are
+gone: the booms and cowlings now carry their material IN `my_drone.yaml`
+(the extra file was patching a project defect), and the trim warm starts
+were always run state (`state.json`). The driver copies the file into the
+output folder as `optimization.yaml`, refuses to resume into a folder whose
+`state.json` lists other variables, and `--plan` prints the resolved
+variables, groups, cases and settings without running anything. The
+dialog's Run button now reports every refusal in the status line AND the
+log (its 2026-12-07 silence: the default groups path did not exist).
+
+**Diagnosing a run with a language model (2026-12-07, first cut).** `python
+tools/diagnose.py <run folder>` asks Claude to investigate a run the way a
+person would: `run_summary` first (the run's MANIFEST -- `diag_manifest.py`
+renders the artefacts in labelled terms with observations such as "the
+as-drawn mode is 7.1 Hz, the sizing spent that margin to 6.07 Hz, every
+neighbour is below the floor"), then the file that would confirm a hypothesis
+(`eval_detail`, `sizing_detail`, `project_summary`, `compare_runs`,
+`driver_log`, a bounded `read_text`), all read-only and sandboxed to a root
+(`diag_tools.py`), under a versioned briefing of the pipeline, its
+conventions and the verified failure patterns (`diag_briefing.md`). It ends
+with a structured report (findings with evidence and options) printed,
+written beside the run as `diagnosis_<time>.md`, and stored as an EPISODE in
+a local SQLite library (`diag_store.py`, per-user `diagnostics.sqlite`)
+together with the tool trace and cost. The user then records a verdict
+(`diagnose.py verdict <id> correct|partial|wrong`) and, after the next run,
+the outcome (`diagnose.py outcome <id> --next <run> --remedy "..."`); the
+agent retrieves similar past episodes by run SIGNATURE (which penalties
+dominated, which constraint was active, whether the baseline was feasible)
+and by words, verdicts and outcomes included. That retrieval loop -- not a
+trained model -- is how it improves with every diagnosis; a pooled library
+across users is the same schema. Needs `pip install anthropic` and
+`ANTHROPIC_API_KEY`; `--dry-run` and `diagnose.py tools <run>` work without
+either. Two conventions the manifest had to learn the hard way: the as-drawn
+structure is PASS 1's sizing baseline (a second pass starts from the thinned
+one), and a relaunch into the same folder re-copies `optimization.yaml`, so
+the copy's time is compared with evaluation 1's and flagged when later.
 
 **What the first runs taught.** my_drone's booms and motor cowlings
 carry no material in the file, so the fused Body 1 was left out of the

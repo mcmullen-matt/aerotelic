@@ -1366,3 +1366,317 @@ Done, two commits:
 Decisions I made without asking (reversible, all in `.gitignore`): run output and the slicer binaries are ignored
 rather than committed; the stray `ue/devel_1/` copy is ignored, NOT deleted -- Matt should decide whether it goes.
 Not done: no build or test run before committing (the working copy was committed as found).
+
+## 2026-12-07 -- ONE optimisation YAML per process (Matt's decisions, then built)
+
+Matt back after Sunday. He asked (in order): the last 10 minutes before the 12-05 git commit (pulled from the
+session transcripts), the END-OF-DAY resume note verbatim, which eval my_drone_opt2/best points to (eval_190, J 0.8723,
+VT volume on its 0.064 floor; the panel-pressure L/D column in report.md is junk), where the variables + bounds live
+(the JSON sidecar -- live, overwritten since opt2; a run folder did NOT keep its bounds), and WHY his Run in the
+Optimization dialog did nothing: the Run section's default groups path ue\Projects\groups.json does not exist (the real
+one was devel_1\aerotelic_opt\range\groups.json) and every Launch refusal only reached the small status line, not the
+log. The default output folder my_drone_opt also held a 7-variable run, which the driver would have refused to resume.
+
+DESIGN DISCUSSION (no code until his "get started"):
+- Groups file = the sizing's thickness groups (regex on TACS component labels, kind, bounds, apply map); extra file =
+  boom/cowling skins "like Wing/Main" (a PROJECT defect, the four bodies had no material) + trim warm starts (run state).
+- Matt: one set of design variables; structural widths in the inner loop, the rest in the outer. Me: agreed, and the
+  loop is NOT a user choice -- the adjoint sizing only has thickness sensitivities, a thickness left to the simplex is
+  overwritten by the sizing in the same evaluation. Routing by path leaf; the user supplies only the GROUP and bounds.
+- Merge the extra file: its contents are not design input -> delete (fix the project; warm starts live in state.json).
+- load_cases section = WHICH of the project's cases run (by name), which is the cruise, which carries the modes.
+- YAML not JSON ("we have a history with YAML"); STANDALONE file (not a section of my_drone.yaml) so several
+  optimisation processes can sit beside one project without touching it. "Sidecar" explained (companion file).
+
+BUILT (all green):
+- core: optimization_spec.hpp/.cpp -- OptimizationSpec (variables path/min/max/active/group; constraint functions;
+  ks_limit, f_min_hz, optional cm_tolerance; cases/cruise/modes; run output/max_evals/budget/passes/weight_tol/
+  sizing/iters/ftol), IsThicknessPath (skin_thickness, or thickness under structure), OptimizationShortLabel,
+  OptimizationProblem (validator), Write/ReadOptimizationYaml (Emitter, 12 digits), OptimizationResolvePath.
+  optimization_spec_check: 79/79 (routing, labels, validator, text round trip, hand-written file, refusals).
+- range_opt.py: `range_opt.py <file.yaml> [--out] [--max-evals] [--budget-hours] [--plan] [--baseline-only] [--x0]`;
+  --project/--groups/--config/--extra-design and the numeric flags are GONE. load_optimization_yaml, is_thickness_path,
+  component_pattern (path -> (kind, regex) over the TACS component strings), derive_groups (groups from the thickness
+  variables; bounds = intersection; mixed kinds -> no kind gate), sized thicknesses written INTO the per-evaluation
+  project copy by path (design.json carries no skins/wing_structures/frame_structures any more), aero cases filtered to
+  the named ones, design "cases": {cruise, modes}, tolerances only when the file sets one, ks_limit passed to the
+  sizing + used in the penalty, the file copied to <out>/optimization.yaml, state.json records optimization_file.
+  Verified: --plan resolves all 52 paths of the migrated my_drone file; the derived patterns match 40/40 components of
+  range_opt/eval_001/pass1/case1_job/job.json to exactly one group (same partition as groups.json).
+- AerotelicRangeEvalCommandlet: design "cases".cruise/.modes name the cruise and the modes case (legacy inference kept).
+- OptimizationDialog: file bar (Optimisation file: path, Open..., Save as..., New...; last file per project remembered
+  in GGameUserSettingsIni), Description, variable rows with on/off + loop tag (simplex/sizing) + sizing-group box
+  (thickness only), Constraints tab gains KS limit / f_min / optional C_m tolerance, NEW Load cases tab (tick the
+  project's cases; cruise + modes combos), Run section lost Groups/Extra and saves its settings in the file; Launch
+  validates via OptimizationProblem, refuses a folder whose state.json lists other variables, logs EVERY refusal
+  (LogAerotelicOptimization) and prints it in the status; a driver that dies before eval 1 shows driver_log's last line.
+  Command: python -u range_opt.py "<file>" --out "<out>" > driver_log.txt.
+- my_drone.yaml: Aft Boom, Front Boom, Front Motor Cowling, Aft Motor Cowling got bodies: Main with the wing's
+  Aluminium 2024-T3 at 1 mm (what the extra file injected per run). my_drone_optimization.json + my_drone_extra.json
+  git rm'd; ue/Projects/my_drone_optimization.yaml = the migration (Matt's 19 simplex paths from today's sidecar + the
+  12 groups' 33 thickness paths; constraints; cases Pull Up/Push Over/Cruise, cruise Cruise, modes Pull Up; output
+  my_drone_opt3). .gitignore: /ue/Projects/my_drone_opt*/. README: a paragraph under the range optimisation.
+- build_editor OK (29 s); run_tests 386/3 (known TACS) / 47/0 / 42/0; HEADLESS end-to-end --baseline-only with sizing
+  off: 3 cases + cruise trimmed, W 42.187 kg, L/D 14.82, 108 s, optimization.yaml copied, design.json = cruise + cases.
+- NOT done: refresh_snapshot (Matt's snapshot session is open, pid 22144) -> he must close it, refresh_snapshot.bat,
+  run_aerotelic_snapshot.bat. The dialog was not hand-driven.
+
+NOTES FOR MATT: his [0, 1] bounds on the wing/HT le_curve poles[0..1][1] clip the baseline (-0.0129, -0.0028, -0.0051
+-> 0), which is why the baseline mass is 42.19 not 42.39 kg; widen the minimum to e.g. -0.1 if the baseline should
+be reproduced. Thickness variables' bounds in the file are per path; a shared group takes the intersection.
+
+### 2026-12-07 (evening) -- open items 4 + 6 done while Matt's run (my_drone_opt5) executes
+
+Matt started a run from the dialog (my_drone_opt5, from the SNAPSHOT: range_opt.py, tools and UnrealEditor-Cmd all
+under aerotelic_snapshot, so the working copy is free to edit/build; only refresh_snapshot.bat must wait). He asked
+for the open-items list, then details of item 5 (mass model), then "do items 4 and 6", and mid-way: how to embed the
+kind of diagnosis I did into the APP rather than rely on the development tool.
+
+RUN DIAGNOSIS (reported to Matt, his call whether to stop): every evaluation infeasible on f1 (3.4-5.1 Hz vs the 6 Hz
+floor). Cause: his file set sizing_max_iter 4 and 0.2 mm thickness floors; SLSQP stops at its iteration cap (status 9)
+with nothing feasible and reports its last point -- skins/spars/ribs at 0.2 mm, structure 18.2 -> 10.5 kg, f1 7.1 ->
+3.8 Hz. The UNSIZED baseline is already 7.1 Hz (1 Dec model: 14.2 Hz) -- the model changed (masses/geometry).
+ITEM 5 DETAIL: point masses Misc 20 kg at x -0.076, 4 motors 1 kg at -0.33/+0.62; structure 18.2 kg at ~0.85 ->
+cg 0.346, ~0.15 m AHEAD of the wing LE (0.494). None of the 3 load cases names a control surface, so the trim driver
+balances LIFT ONLY (Converged() skips the moment with no control): cruise C_m -0.16, Pull Up -0.28 about the cg, the
+0.05 tolerance never applied, FEA loads non-equilibrium (inertia relief absorbs the moment as pitch acceleration), no
+trim drag in L/D, wing anchor.u a free variable with no stability penalty. Trimming -0.16 with V_H 0.945 would need
+HT C_L ~ -1.4: not reachable; the cg must move aft first. Proposed: real mass items (Matt), HT Flap 1 as the cases'
+control (Matt, project-side), a static-margin constraint function from two alpha solves (me, needs a UE build).
+
+DIAGNOSTICS-IN-THE-APP (Matt's question; proposal, not built): (1) the driver evaluates named checks per evaluation
+and per run and writes diagnostics.json (severity, evidence, remedy): sizing at its iteration cap; a group pinned at a
+bound N evaluations running; unsized baseline within x% of the f1 floor; no feasible point after the first simplex +
+the dominant penalty; a baseline clipped by its bounds; load cases without a control while a C_m tolerance is set; a
+constraint on its band edge; not-buildable rate. (2) a Diagnostics group on the Optimization-process tab + the top
+finding in the status line + per-evaluation findings in the inspector. (3) reference comparison of a new run's
+baseline against a chosen earlier run (mass, f1, L/D, cg, trims) -- item 12. An LLM explainer over the same bundle is
+possible but held back (network, key, cost, non-reproducible).
+
+ITEM 4 DONE -- the adjoint's inertial-load term (structural_fea_tacs.py). FIRST ATTEMPT WRONG: psi^T (dM/dt) a with
+`a` frozen (TACS addMatDVSensInnerProduct(1, MASS_MATRIX, psi, a)) made the FD check WORSE: KS Body 1 skin ratio
+0.9908 -> 1.0351, cross terms 0 -> -93x. Reason: in free flight a = G - R q with R^T M R q = R^T (F_ext + M G), so an
+added mass lowers the rigid-body acceleration and the inertial load stays balanced: dF/dt = [I - M R (R^T M R)^-1 R^T]
+(dM/dt) a, i.e. psi~^T (dM/dt) a with psi~ = psi - R (R^T M R)^-1 R^T M psi (the adjoint's mass-weighted rigid-body
+component removed). WITH THE PROJECTION every one of the 20 functions matches central FD to 4 digits on
+aerotelic_opt\case1 dv 10 (ratios 0.9998-1.0001; before: cross terms reported ~0 vs FD 0.03-14.6). _assemble_mass_load
+now returns (load, acc, {M, modes, m_rigid}); _inertial_gradient_terms does the projection; the adjoint log line
+prints the largest term. The adjoints come from problem.adjointList after evalFunctionsSens (pyTACS keeps them).
+Takes effect for the optimiser when the snapshot's tools/ is refreshed (after Matt's run).
+
+ITEM 6 DONE -- mesh boolean degenerate contacts (core mesh_boolean.cpp): (a) a vertex shared by the two bodies used
+to be a blanket early-out (meant for the rim of a welded wall) -> a point contact slipped through and the fuse died at
+the closure check with no diagnosis. Now a pre-pass classifies each shared vertex: rim of a dropped wall, or on a shared
+EDGE (mirrored halves meeting along the root polyline), or the surfaces CROSS there (some pair of triangles at the
+vertex each straddles the other's plane -- the P-38 wing root vertex on a fuselage vertex) -> legitimate; otherwise
+"two bodies touch at a point (...)" refused with the point. (b) coplanar pairs judged from either side and a new
+CoplanarEdgeContact refusal ("two bodies touch along an edge in a common plane"); (c) header doc updated. The near-
+degenerate-within-rounding case (G4) is still undiagnosed (surfaces as the closure error) -- noted in the header.
+mesh_boolean_check: new case "point and edge contacts" (shared corner refused; abutting boxes refused; a hair apart
+fuse as disjoint); 0 failures incl. mirror weld/overlap and the 9-body P-38 airframe. Two rule iterations were needed
+(the shared-edge rule alone still refused the P-38 wing-root/fuselage vertex). Core checks need the OCCT bin on PATH.
+
+build_editor pending at the time of writing (working copy; the snapshot refresh waits for opt5 to finish).
+
+### 2026-12-07 (night) -- the diagnostic agent, layer 1 built (Python, local SQLite); Matt's direction on learning
+
+Matt: not a rules list; a LANGUAGE MODEL hook, and beyond that a CENTRALISED model that learns from many users. My
+feedback (recorded in memory item 12): three substrates -- weights (fine-tuning/RL: not viable at this scale, no
+weight training on the Claude API), MEMORY (a shared episode library with verdicts + outcomes: the real mechanism),
+PROCEDURES (briefing + tools distilled with human approval). The episode library is also the future training set.
+Scope agreed: a Python CLI using Claude + a local DB first (C++ argued against: no official C++ SDK, but the packaged
+app ships no Python -- if diagnosis is for app users, port to the UE module later; not core). API key: free to get,
+pay-as-you-go, ~$1/diagnosis on Opus 5, separate from the Claude Code subscription; 30-day retention under the
+commercial terms. Matt chose Python. Two decisions he owes: ANTHROPIC_API_KEY, and the read root (I propose ue\Projects).
+
+BUILT (ue/tools, stdlib + PyYAML only; the SDK install is DEFERRED until opt6 finishes because the running driver
+lazily imports matplotlib at the end and the SDK pulls in pydantic/httpx):
+- diag_manifest.py -- run_manifest / eval_manifest / project_manifest / list_runs: the run's artefacts rendered as
+  a ~20 kB labelled manifest with OBSERVATIONS (facts, not causes): best still the baseline; nothing feasible / only
+  the baseline feasible; f1 floor missed in N of M; as-drawn vs sized mode margin; SLSQP status 9 in words; groups
+  pinned on bounds; clipped baselines; lift-only trims (delta exactly 0) + large |C_m|; configuration REWRITTEN after
+  start. Verified on opt5 (nothing feasible, cap 4) and opt6 (baseline feasible, every neighbour infeasible).
+  Two defects found and fixed while testing: (1) the as-drawn mode must come from PASS 1's f1_baseline (pass 2 starts
+  from pass 1's thinned structure; reading the last pass said 3.76 Hz for a 7.12 Hz airframe); (2) opt5's copied
+  optimization.yaml says 12 iterations because Matt relaunched into the folder at 19:48 -- the driver re-copies on
+  relaunch; the manifest now compares the copy's mtime with eval_001's creation and flags it.
+- diag_store.py -- SQLite episode library (per-user %LOCALAPPDATA%\MS2 Aerodynamics\WingDesigner\diagnostics.sqlite,
+  AEROTELIC_DIAG_DB overrides): episodes / verdicts (correct|partial|wrong) / outcomes (next run, remedy, before/after
+  progress), FTS5 full-text search (present in this Python), structured SIGNATURE similarity (project, dominant
+  penalties, active constraints, feasibility, cap hit, lift-only); describe() = bounded text for the agent. Tested:
+  opt5 episode retrieved for opt6 at 0.76 with the right reasons.
+- diag_tools.py -- the agent's READ-ONLY tools, sandboxed to a root (realpath containment; C:\Windows\win.ini
+  refused): list_runs, run_summary, eval_detail, sizing_detail, project_summary, compare_runs, driver_log, read_text
+  (12 kB cap), search_episodes, similar_episodes, episode; each answer names its source; a trace is kept.
+- diag_briefing.md (versioned, hashed) -- pipeline, artefacts + conventions, what Matt already knows (do not explain
+  back; thickness bounds are manufacturing floors, never to be tailored to the frequency floor), the verified failure
+  patterns (under-iterated sizing, floor binding at the baseline, lift-only trims, clipped baselines, mass model,
+  rewritten configuration, unbuildable), how to work (summary first, hypothesis, cite files, remedies as options,
+  submit_report once).
+- diagnose.py -- the agent: MANUAL tool loop (no beta dependency, full trace, bounded results, max 25 turns), Opus 5
+  default with adaptive thinking + effort, the briefing as a cached system block, a strict-schema submit_report tool
+  (findings: title/category/finding/inference/evidence/remedy/confidence + undetermined), cost from usage, report
+  printed + written as <run>/diagnosis_<time>.md + stored as an episode; subcommands tools / verdict / outcome /
+  episodes; --dry-run needs no SDK. Dry run and tools test green on opt6.
+NOT DONE: pip install anthropic (after opt6), a live diagnosis (needs Matt's key), the evaluation set, a Diagnose
+button in the dialog. Gotchas: PowerShell 5.1 re-encodes a piped stdout with a BOM (test inside one python process);
+mesh_boolean_check needs the OCCT bin on PATH (0xC0000135 otherwise).
+
+opt6 at 6 evaluations: baseline feasible (6.07 Hz, 37.7 kg), every neighbour infeasible on f1 -- the floor binds at
+the baseline (as-drawn 7.12 Hz, 19% margin, spent by the sizing); best is still evaluation 1. Matt's rule stands: the
+bounds are NOT to be tailored to the frequency floor; the structure or the floor is the question.
+
+### 2026-12-07 (late) -- FIRST LIVE DIAGNOSIS (my_drone_opt6, episode 1)
+
+Matt set ANTHROPIC_API_KEY at user scope (HKCU:\Environment; my tool shells inherit an older environment, so the
+key is read from the registry per command). SDK installed in an isolated venv over WingDesigner
+(devel_1\aerotelic_opt\diag_venv, anthropic 2.18.0) so the running optimisation's environment is untouched;
+ue\tools\diagnose.bat runs the tool with it; diagnose.py also reads %LOCALAPPDATA%\MS2 Aerodynamics\WingDesigner\
+anthropic.key as a fallback (for the app, whose child processes never see an interactive shell's variables).
+
+RESULT: `diagnose.bat ...\my_drone_opt6` -- claude-opus-5, 9 turns, 13 tool calls, 204 s, $1.04 (179k input of
+which 47k cached, 14k output). Report at my_drone_opt6\diagnosis_20261207_234241.md; stored as EPISODE 1.
+The agent's findings, in its order: (1) the improving neighbours (eval 7: wing root chord +0.1, raw range ratio
+0.959 = 4% better; eval 9 raw 0.981; eval 4 L/D +11%) are KILLED by the vt_volume lower band 0.064 -- the baseline
+sits at 0.0673 (5% margin), V_v scales as 1/(S_w b_w), every wing-growth move lowers it, and the VT is NOT a design
+variable, so nothing can compensate; penalty 0.274 > gain 0.04. I HAD NOT SEEN THIS. (2) the 6 Hz floor active at the
+baseline (as-drawn 7.12, sized 6.07; strength alone needs ~11-13 kg, the floor forces 13.7). (3) every sizing stopped
+at status 9 at nit 12, and in the FEASIBLE evaluations SLSQP did not move at all (from == to for all groups) while in
+the perturbed ones it descended onto KS=1 and stopped infeasible -> J is inconsistent across the simplex. (4) lift-only
+trims make the tail-volume bands the only stability surrogate. (5) 8 of 10 simplex vertices penalised 0.27-6.1 vs
+gains <= 0.12 -> it will contract onto eval 1; opt3 (sizing off) also never beat its baseline, 29 of 75 penalised on
+tail volume. Options given as options; it repeated Matt's rule (do NOT raise thickness floors for frequency).
+Undetermined list sensible (rerun one infeasible geometry with a higher cap; which component carries the 6 Hz mode).
+
+PLUMBING DEFECT found by the run: it passed the bare run name and the tools wanted a path under the root (3 wasted
+calls). Fixed: _run resolves a bare name under the root. Verdict on episode 1 is MATT'S to record.
+
+## 2026-12-08 -- WALL-TIME SURVEY of one outer iteration (Matt wants ~1 min/iteration; CPU load is low)
+
+Matt asked for the wall time of each code and each case in one outer-loop iteration. Source: opt6 eval 7 (one pass,
+455 s from the driver's stamps 22:08:26 -> 22:16:01), the UE log's own timestamps, result.json fea.seconds, and the
+sizing log; plus hand-timed runs of one TACS job on a temp copy of eval_007/pass1/case1_job (AEROTELIC_FEA_TIMING=1
+now stamps every structural_fea_tacs log line with elapsed seconds).
+
+UE COMMANDLET 114 s (one process, essentially ONE thread): engine start 5.0 | project load + structure layers 12.6
+(the layers are generated THREE times -- two redundant rebuilds, ~6 s) | fuse + weigh + V-n 1.1 | WSL interpreter
+probe 1.8 (the AEROTELIC_TACS_PYTHON pin would skip it; the dialog launch does not set it) | trim Pull Up 19.5 =
+3 panel solves x 6.5 s SERIAL | FEA Pull Up 21.0 (TACS in WSL, includes the modes 8.6 s -- computed here AND again
+in the sizing) | trim Push Over 12.5 (2 solves) | FEA Push Over 9.1 | trim Cruise 19.8 (3 solves) | FEA Cruise +
+span loading 11.0 | result write ~1.
+SIZING 339 s: 21 SLSQP function evaluations (12 iterations + 9 line-search backtracks) x 16.1 s; 3 WSL workers x 9
+threads; the critical path is job 0 (the modes job). ONE JOB, measured standalone with 9 threads (old code, i.e. the
+snapshot's): python+pyTACS import 2.0 | mesh read 1.1 | BDF write + assembler 1.7 | static GMRES solve 0.8 |
+post-processing 0.1 | adjoint 41 functions ~3-5 | Lanczos 3 modes 8.9 | VTK 0.35 (a 4.5 MB iterate.vtk per job per
+evaluation = ~215 MB of VTK per sizing, never read). Jobs 1 and 2 finish in ~5 s and WAIT for job 0.
+DRIVER overhead ~2 s. Shares of 455 s: sizing 75% (the modal solve alone ~40% of the iteration), panel trims 11%
+(8 serial solves), 3 FEA jobs 9% (serial, each paying a Python start), UE start + load + triple layer gen 4%.
+A second pass repeats all of it (worst eval in opt6: 23 min). Sizing times ranged 329-1254 s with the SLSQP count.
+Machine: i7-14700KF 20 cores / 28 threads, 32 GB; WSL has all 28 and 15 GB.
+
+REGRESSION CAUGHT BEFORE DEPLOYMENT: with yesterday's adjoint inertial-load term (TACS addMatDVSensInnerProduct per
+function) the adjoint phase took 35-39 s instead of ~5 (41 calls x 0.85 s over 28.7k shells), i.e. a sizing
+evaluation went 16 -> 51 s (measured with one SLSQP iteration of tacs_range_sizing on the 3 eval_007 jobs). FIXED:
+the term is bilinear, so compute u_d = (dM/dt_d) a ONCE PER THICKNESS (closed form: a linear triangle's consistent
+mass is rho t A/12 [2 1 1;1 2 1;1 1 2] (x) I, so (dM_e/dt) a = rho A/12 (2 a_i + a_j + a_k) per corner, numpy over
+all shells; rotary inertia dropped, ~1e-6 relative) and take 41 x 40 dot products with the projected adjoints.
+Adjoint phase now 3.3 s; job 16.8 s standalone (was 48.8); FD check on aerotelic_opt\case1 dv 10 unchanged: all 20
+functions within 2e-4 of central FD. AEROTELIC_INERTIAL_TERM=tacs keeps the exact-but-slow path for cross-checks.
+
+SPEED-UP LEVERS (proposed, NOT built; ranked by payoff / 455 s):
+1. Sizing (339 s). (a) Persistent workers holding the TACS assembler and updating thicknesses in place instead of
+   re-writing the BDF + re-creating the assembler every evaluation (3 s/eval). (b) Put the modal solve on its OWN
+   worker in parallel with the 3 statics -- the critical path drops from ~16 to ~9 s (the Lanczos). (c) Stop writing
+   iterate.vtk every evaluation. (d) Fewer SLSQP evaluations: 21 for 12 iterations means line-search backtracks;
+   better scaling (log thickness) / a trust region. (e) Cheaper modes: reuse the previous eigenvectors as the
+   Lanczos start, or a Rayleigh-quotient estimate of f1 between full solves. Together ~339 -> ~100 s.
+2. Panel trims (52 s): the trim Jacobian (dCL/dalpha, dCm/dalpha) is a property of the GEOMETRY in incompressible
+   potential flow, not of the case -> compute once per design and reuse for all cases (8 solves -> ~5); run the 3
+   cases' trims in parallel threads (independent); profile INSIDE the 6.5 s solve (influence matrix, wake routing,
+   LU) -- needs a C++ timing probe. ~52 -> ~15 s.
+3. FEA in the commandlet (41 s): a persistent WSL worker (no Python start per case, ~2 s x 3); do NOT compute the
+   modes here (the sizing recomputes them) ~9 s; the adjoint is not needed here either (the sizing recomputes it) ~4 s
+   x 3; run the 3 cases' FEA in parallel. ~41 -> ~10 s.
+4. UE process (18 s): a persistent commandlet serving evaluations over a file queue (no engine start, no project
+   reload, the WSL probe once); generate the structure layers once, not three times. ~18 -> ~3 s.
+5. Passes: skip pass 2 when pass 1's sized thicknesses changed less than the weight tolerance implies (eval 7's
+   pass 2 would have changed nothing).
+Realistic total after 1-4: ~130 s/iteration; 60 s needs the sizing's modal cost cut further (lever 1e) or fewer
+SLSQP evaluations. The low CPU average is structural: a serial chain with one thread for most of the iteration.
+
+### 2026-12-08 (midday) -- the sizing's convergence: log thicknesses + move limit + restoration; the EIGENSOLVER SHIFT
+
+Matt: is there a convergence criterion so the sizing is not a fixed iteration count? Yes (SLSQP ftol 1e-4; max_iter a
+ceiling) -- but every sizing of opt5/opt6 ended at the ceiling (status 9). Matt approved three proposals (he has used
+log variables before; "an oversight on my part"): (1) LOG THICKNESSES y = ln(t/1 mm) in tacs_range_sizing.py (TACS
+untouched; df/dy = t df/dt), (2) a MOVE LIMIT: each SLSQP call confined to a box (20%, widening x1.5 to a factor 2
+while the result presses on the box, re-centred and continued within the shared budget), (3) RESTORATION of an
+infeasible warm start first (nearest feasible point in log space, 0.5|y-y0|^2 under the real constraints), now also
+in widening re-centred rounds (the first version sat on its box). --move-limit / --no-restore on the CLI.
+
+THE REAL BLOCKER FOUND ON THE WAY: the first mode was NOT DETERMINISTIC. The same model gave f1 = 6.175, 5.877, 6.062
+(and over the day 5.88-6.20) on repeated solves -- 3% scatter against a constraint with a 1% margin, so no optimiser
+could converge, and some of opt5/opt6's feasible/infeasible verdicts were noise. Cause: the shift-invert Lanczos
+shift was 0.1 Hz, ON TOP of the free-free model's six rigid modes (eigenvalues 7e-4..0.024 vs sigma 0.39): in the
+shift-inverted spectrum the rigid modes (-2.54) dominate the elastic (7e-4) by 4 orders and the elastic Ritz values
+inherit their rounding. NOT the subspace size (40 and 60 Lanczos vectors changed neither time nor scatter). With the
+shift at 4 or 5.5 Hz three solves agree to every digit: 6.046, 6.417, 16.89 Hz (the true f1 of the eval_007 model).
+FIX: MODAL_SIGMA_HZ_DEFAULT = 2.0 Hz in structural_fea_tacs.py (clear of the rigid cluster, below the thinnest designs
+seen at 3.6 Hz -- a shift ON an eigenvalue is singular), job solver.sigma_hz overrides, env AEROTELIC_MODAL_SIGMA_HZ /
+AEROTELIC_MODAL_LANCZOS / AEROTELIC_MODAL_PRINT for probing. Deterministic at 2 Hz (3 solves identical).
+ALSO LEARNT from the solver print: "Lanczos computational time 1.39 s" -- the eigensolver is 1.4 s of the 8.8 s
+"modal" time; the rest is building a SECOND free-free pyTACS model (BDF without SPC, assembler, ILU). Reusing the
+static assembler with K and M assembled without BCs would save ~6 s per sizing evaluation (proposed, not built).
+
+RESULTS on the 3 eval_007 jobs (temp copies), 12 iterations:
+- old scheme (opt6 run): 21 evaluations, status 9, infeasible last point, warm start (37.85 kg) returned.
+- log + move limit, noisy f1 (A): 22 evals, status 9, 37.19 kg feasible -- moved but could not converge on a 3% noise.
+- log + move limit, deterministic f1 (A2): 13 evals; box 1 status 0 in 4, box 2 status 0 in 4, box 3 cut by the
+  budget; 37.85 -> 34.85 kg (-7.9%) FEASIBLE with KS 1.000 and f1 6.000 both ACTIVE. Groups: wing spars 0.67 -> 0.28,
+  ribs 0.99 -> 0.42, HT internals 1.35 -> 0.57, VT skin 2.12 -> 0.89, booms skin 0.61 -> 0.70 mm. 367 s wall.
+  Note: 12 iterations = 3 boxes; a budget of ~20, or a 30% first box, would let it finish.
+- infeasible 0.3 mm start (B, first restoration): KS 4.2 -> 2.6 in one step then stalled on the box; B2 with the
+  reworked restoration pending at the time of writing.
+All of this is in the WORKING copy; it reaches the optimiser at the next refresh_snapshot (after opt6).
+
+### 2026-12-08 (noon) -- restoration finished; the sizing now converges from feasible AND infeasible starts
+
+Restoration went through three forms before it worked: (1) "nearest point under the real constraints" in one 40% box
+-- sat on the box edge; (2) the same in re-centred rounds -- SLSQP re-evaluated one point 15 times because the
+linearised inequalities could not be met inside the box; (3) FINAL: minimise the squared constraint VIOLATION
+(violation / violation_grad, bounds only, no inequalities in the subproblem) in short 3-iteration rounds in the widest
+box (factor 2), re-centred, for as long as the point is infeasible; no mass phase until feasible.
+RESULTS on eval_007's three jobs, 12 iterations, deterministic f1 (2 Hz shift), all log thicknesses + 20% move limit:
+- A2, feasible warm start: 37.85 -> 34.85 kg FEASIBLE, KS 1.000 + f1 6.000 active, boxes status 0 in 4, 13 evals.
+- B4, REALISTIC infeasible start (A2's optimum x 0.85: KS 1.22, f1 5.51): restoration 2 rounds (6 it) -> feasible
+  36.57 kg; mass box 1 status 0 in 5 -> 34.88 kg FEASIBLE, KS 1.000, f1 6.000 -- the same optimum from the other
+  side; 13 evals, ~215 s.
+- B5, FAR infeasible start (0.3 mm everywhere: KS 4.2, f1 3.7): restoration 3 rounds (9 it) -> feasible 37.30 kg;
+  mass phase 3 it -> 35.74 kg FEASIBLE (budget exhausted; would reach ~34.85 with more); 15 evals.
+- For comparison the 2026-12-01 scheme from A2's start: 21 evals, status 9, the warm start (37.85 kg) returned.
+Recommendation for the YAML: sizing_max_iter ~20 (12 = 3 boxes; the last box was cut by the budget each time).
+State: working copy only (ue/tools: tacs_range_sizing.py, structural_fea_tacs.py). opt6 FINISHED at 05:56 (33 evals,
+7 feasible, best J 0.9213 at eval 23: 35.89 kg, L/D 15.35, f1 6.07, V_v 0.0641 right on its floor). Matt's snapshot
+app (pid 13232, since 16:19 yesterday) is still open -> he must close it, refresh_snapshot.bat, run_aerotelic_snapshot.bat
+to deploy today's work (sizing convergence, eigensolver shift, cheap adjoint term, boolean detector, dialog fixes).
+
+### 2026-12-08 (afternoon) -- surface anchors: every parameterised body is now a target
+
+Matt asked how many surface types support the placement linkage (Transform dialog anchor, 2026-12-03). Driven side:
+any non-derived entity (wing, fuselage, nacelle, lofted nacelle, primitive, propeller; booleans/mirrors have no
+placement). Target side was gated to Wing + Fuselage (CanAnchorToSource). Matt: "Fix the nacelle and lofted nacelle
+and bodies of revolution, and other primitives ... Go."
+DONE:
+- Nacelle + lofted nacelle: their PlanFrameStructure path already calls AssignLoftParameters (verified by two new
+  checks in frame_structure_check: plan.HasParameters() at every vertex) -- only the gate kept them out.
+- Primitives (sphere/ellipsoid, box, cylinder, revolution): new core AssignAxisParameters(plan, mesh, axis=x)
+  (structure_plan.hpp/.cpp) -- u = fraction along x, v = angle round x through the box centre as a fraction of a turn
+  (+y 0, +z 0.25, -y 0.5, -z 0.75; NaN on the axis), geometric so it survives remesh and resize. PrimitiveModel keeps
+  a mutable last_structure_ with one IsEmpty() plan per body carrying the parameters (copied with the model);
+  PlanFor() returns null for an empty plan so no layers are generated from it. primitive_fixture_check: new
+  CheckAnchorParameters over the four shapes (range, axis vertices, +y/+z readings, copy) -- 93/93.
+- UE CanAnchorToSource: judged by the plans (any HasParameters()), not the entity type -> wings, fuselages, nacelles,
+  lofted nacelles, primitives; propellers and booleans carry none. Transform dialog wording "choose a source body";
+  project_yaml.hpp comment.
+- Gotcha: kPi is file-local in each core .cpp (no shared header) -- a new .cpp needs its own constant.
+UE build pending at the time of writing; tests next; snapshot refresh is Matt's (his app is open).
