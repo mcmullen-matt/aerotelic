@@ -196,6 +196,35 @@ bool SegmentsMeet2(const Frame2& f, const Vec3& p, const Vec3& q, const Vec3& r,
 	return on(A, B, C) || on(A, B, D) || on(C, D, A) || on(C, D, B);
 }
 
+// Two coplanar triangles touch along a segment of positive length: an edge
+// of one collinear with an edge of the other, the two overlapping. The
+// contact point (the overlap's midpoint) in `where`. Shared vertices are
+// handled before this is reached (Intersector::Process), so this is the
+// T-junction of two bodies abutting in one plane with different vertices.
+bool CoplanarEdgeContact(const Frame2& f, const Vec3* t1, const Vec3* t2, Vec3* where) {
+	for (int i = 0; i < 3; ++i) {
+		const Vec3& a0 = t1[i];
+		const Vec3& a1 = t1[(i + 1) % 3];
+		auto A0 = f.Of(a0), A1 = f.Of(a1);
+		const Vec3 d = a1 - a0;
+		const double L2 = LengthSq(d);
+		if (L2 == 0.0) continue;
+		for (int j = 0; j < 3; ++j) {
+			const Vec3& b0 = t2[j];
+			const Vec3& b1 = t2[(j + 1) % 3];
+			auto B0 = f.Of(b0), B1 = f.Of(b1);
+			if (orient2d(A0.data(), A1.data(), B0.data()) != 0.0 || orient2d(A0.data(), A1.data(), B1.data()) != 0.0) continue;
+			const double t0 = Dot(b0 - a0, d) / L2, t1b = Dot(b1 - a0, d) / L2;
+			const double lo = std::max(0.0, std::min(t0, t1b)), hi = std::min(1.0, std::max(t0, t1b));
+			if (hi > lo) {
+				if (where) *where = a0 + d * (0.5 * (lo + hi));
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 // Two coplanar triangles overlap with positive area (touching along an
 // edge or at a point does not count).
 bool CoplanarOverlap(const Frame2& f, const Vec3* t1, const Vec3* t2) {
@@ -485,14 +514,15 @@ public:
 	VertexTable& table;
 	const std::vector<int>& ida;   // vertex -> table id
 	const std::vector<int>& idb;
+	const std::vector<char>& rim;  // table id -> on the rim of a dropped (welded) wall
 	const std::vector<int> rep_a, rep_b;
 	const double floor;
 	MeshBooleanStats& st;
 	// Segments per triangle of each mesh, as vertex-table ids.
 	std::vector<std::vector<std::array<int, 2>>> seg_a, seg_b;
 
-	Intersector(const TriMesh& a_, const TriMesh& b_, VertexTable& t_, const std::vector<int>& ida_, const std::vector<int>& idb_, double floor_, MeshBooleanStats& s_)
-		: a(a_), b(b_), table(t_), ida(ida_), idb(idb_), rep_a(PlaneRepresentatives(a_)), rep_b(PlaneRepresentatives(b_)), floor(floor_), st(s_) {
+	Intersector(const TriMesh& a_, const TriMesh& b_, VertexTable& t_, const std::vector<int>& ida_, const std::vector<int>& idb_, const std::vector<char>& rim_, double floor_, MeshBooleanStats& s_)
+		: a(a_), b(b_), table(t_), ida(ida_), idb(idb_), rim(rim_), rep_a(PlaneRepresentatives(a_)), rep_b(PlaneRepresentatives(b_)), floor(floor_), st(s_) {
 		seg_a.resize(a.triangles.size());
 		seg_b.resize(b.triangles.size());
 	}
@@ -563,10 +593,18 @@ public:
 	bool Process(int ta, int tb) {
 		const auto& A = a.triangles[ta];
 		const auto& B = b.triangles[tb];
-		// Triangles sharing a vertex meet there by construction (the rim of
-		// a welded wall, where the two halves share every vertex) and are
-		// not a contact to refuse nor a pair to cut.
-		for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) if (ida[A[i]] == idb[B[j]]) return false;
+		// Triangles sharing a vertex on the rim of a welded wall (where the
+		// two halves share every vertex and the wall itself was dropped) meet
+		// there by construction: not a contact to refuse nor a pair to cut.
+		// A vertex shared ANYWHERE ELSE is two different bodies touching at a
+		// point -- a degenerate contact (2026-12-07; this early-out used to
+		// swallow it, and the seam came out open at the closure check with no
+		// word of why).
+		for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) if (ida[A[i]] == idb[B[j]]) {
+			const int id = ida[A[i]];
+			if (id >= 0 && id < static_cast<int>(rim.size()) && rim[id]) return false;
+			Refuse("a vertex of one body coincides with a vertex of the other", table.points[id]);
+		}
 		Vec3 pa[3] = {a.vertices[A[0]], a.vertices[A[1]], a.vertices[A[2]]};
 		Vec3 pb[3] = {b.vertices[B[0]], b.vertices[B[1]], b.vertices[B[2]]};
 		// Each vertex against the other's plane, the plane taken through
@@ -580,10 +618,14 @@ public:
 		for (int k = 0; k < 3; ++k) { da[k] = orient3d(P(*rb[0]), P(*rb[1]), P(*rb[2]), P(pa[k])); sa[k] = Sign(da[k]); }
 		for (int k = 0; k < 3; ++k) { db[k] = orient3d(P(*ra[0]), P(*ra[1]), P(*ra[2]), P(pb[k])); sb[k] = Sign(db[k]); }
 		int za = (sa[0] == 0) + (sa[1] == 0) + (sa[2] == 0), zb = (sb[0] == 0) + (sb[1] == 0) + (sb[2] == 0);
-		if (za == 3) {
-			// Coplanar.
+		if (za == 3 || zb == 3) {
+			// Coplanar (judged from either side: the two representatives are
+			// different triangles). Positive-area overlap, or two bodies
+			// abutting along an edge in the plane, are degenerate contacts.
 			Frame2 f = FrameOf(pa[0], pa[1], pa[2]);
 			if (CoplanarOverlap(f, pa, pb)) Refuse("two triangles overlap in a common plane", (pa[0] + pa[1] + pa[2]) / 3.0);
+			Vec3 touch;
+			if (CoplanarEdgeContact(f, pa, pb, &touch)) Refuse("two bodies touch along an edge in a common plane", touch);
 			return false;
 		}
 		if (sa[0] == sa[1] && sa[1] == sa[2]) return false; // A entirely on one side
@@ -1227,9 +1269,73 @@ TriMesh MeshBoolean(const TriMesh& a, const TriMesh& b, MeshBooleanOp op, MeshBo
 		}
 	}
 
+	// The vertices the two bodies legitimately share: the rim of a dropped
+	// wall, and any vertex with a shared EDGE (both ends shared) -- the two
+	// surfaces then meet along a common polyline, as the mirrored halves of a
+	// wing with dihedral do along their root section on the symmetry plane
+	// (no wall is coplanar there, yet the seam is the shared edges
+	// themselves). A vertex shared with NO shared edge is two bodies touching
+	// at a point: a degenerate contact, refused in Process.
+	std::vector<char> rim(table.points.size(), 0);
+	for (size_t t = 0; t < a.triangles.size(); ++t) if (dropped_a[t]) for (int v : a.triangles[t]) rim[ida[v]] = 1;
+	for (size_t t = 0; t < b.triangles.size(); ++t) if (dropped_b[t]) for (int v : b.triangles[t]) rim[idb[v]] = 1;
+	{
+		auto edge_key = [](int u, int v) { return (static_cast<uint64_t>(static_cast<uint32_t>(std::min(u, v))) << 32) | static_cast<uint32_t>(std::max(u, v)); };
+		std::unordered_set<uint64_t> edges_a;
+		for (const auto& t : a.triangles) for (int k = 0; k < 3; ++k) edges_a.insert(edge_key(ida[t[k]], ida[t[(k + 1) % 3]]));
+		for (const auto& t : b.triangles) for (int k = 0; k < 3; ++k) {
+			const int u = idb[t[k]], v = idb[t[(k + 1) % 3]];
+			if (edges_a.count(edge_key(u, v))) { rim[u] = 1; rim[v] = 1; }
+		}
+		// A vertex shared with no shared edge: the two surfaces either CROSS
+		// there (the wing root's vertex on the symmetry plane sitting exactly
+		// on a fuselage vertex, with the wing's skin passing through the
+		// fuselage's -- the seam runs through the vertex and the cut is well
+		// defined) or only TOUCH there (my_drone's boom trailing-edge vertex
+		// on a cowling cap vertex, the boom entirely on one side of the cap:
+		// a point contact, degenerate). Two triangles at the vertex cross
+		// when each straddles the other's plane with its two far vertices;
+		// a shared vertex with no crossing pair anywhere around it is a
+		// contact and refused -- the old blanket exemption let it through
+		// and the seam came out open with no word of why.
+		std::unordered_map<int, std::vector<int>> at_a, at_b;
+		for (size_t t = 0; t < a.triangles.size(); ++t) if (!dropped_a[t]) for (int v : a.triangles[t]) at_a[ida[v]].push_back(static_cast<int>(t));
+		for (size_t t = 0; t < b.triangles.size(); ++t) if (!dropped_b[t]) for (int v : b.triangles[t]) at_b[idb[v]].push_back(static_cast<int>(t));
+		for (const auto& kv : at_b) {
+			const int id = kv.first;
+			if (rim[id]) continue;
+			auto ita = at_a.find(id);
+			if (ita == at_a.end()) continue;
+			bool crosses = false;
+			for (int ta : ita->second) {
+				const auto& A = a.triangles[ta];
+				Vec3 pa[3] = {a.vertices[A[0]], a.vertices[A[1]], a.vertices[A[2]]};
+				int ka = ida[A[0]] == id ? 0 : (ida[A[1]] == id ? 1 : 2);
+				for (int tb : kv.second) {
+					const auto& B = b.triangles[tb];
+					Vec3 pb[3] = {b.vertices[B[0]], b.vertices[B[1]], b.vertices[B[2]]};
+					int kb = idb[B[0]] == id ? 0 : (idb[B[1]] == id ? 1 : 2);
+					const int sa1 = Sign(orient3d(P(pb[0]), P(pb[1]), P(pb[2]), P(pa[(ka + 1) % 3])));
+					const int sa2 = Sign(orient3d(P(pb[0]), P(pb[1]), P(pb[2]), P(pa[(ka + 2) % 3])));
+					const int sb1 = Sign(orient3d(P(pa[0]), P(pa[1]), P(pa[2]), P(pb[(kb + 1) % 3])));
+					const int sb2 = Sign(orient3d(P(pa[0]), P(pa[1]), P(pa[2]), P(pb[(kb + 2) % 3])));
+					if (sa1 * sa2 < 0 && sb1 * sb2 < 0) { crosses = true; break; }
+				}
+				if (crosses) break;
+			}
+			if (!crosses) {
+				const Vec3& p = table.points[id];
+				char buf[300];
+				std::snprintf(buf, sizeof buf, "two bodies touch at a point (a vertex of one coincides with a vertex of the other, the surfaces not crossing there) at (%.6g, %.6g, %.6g)", p.x, p.y, p.z);
+				throw MeshBooleanError(buf, p);
+			}
+			rim[id] = 1;   // the surfaces cross through the shared vertex: the seam passes through it
+		}
+	}
+
 	// 2. Intersections.
 	const double floor = 1e-9 * diagonal;
-	Intersector inter(a, b, table, ida, idb, floor, st);
+	Intersector inter(a, b, table, ida, idb, rim, floor, st);
 	{
 		TriTree tree_b(b);
 		std::vector<int> hits;

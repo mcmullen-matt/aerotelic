@@ -129,8 +129,9 @@ using ProjectBooleanBody = ProjectBody;
 // point at parametric surface coordinates (u, v) on `entity`'s body `body`, so
 // the body follows that point as the source reshapes. (u, v) are the loft's own
 // coordinates -- for a wing (span fraction, chord-curve parameter), for a
-// fuselage (length fraction, around) -- so they are scale-invariant and survive
-// a remesh; they are picked on the 3D view or typed. Serialised under
+// fuselage or a nacelle (length fraction, around), for a primitive (fraction
+// along x, angle round it; 2026-12-08) -- so they are scale-invariant and
+// survive a remesh; they are picked on the 3D view or typed. Serialised under
 // `placement: {anchor: {entity, body, u, v}}`; absent means the translation is
 // the authored absolute. The anchor is resolved to a translation at load and
 // whenever the dialog or the optimiser re-opens the project.

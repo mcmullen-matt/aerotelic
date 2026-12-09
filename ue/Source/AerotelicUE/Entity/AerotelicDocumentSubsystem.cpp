@@ -1941,12 +1941,19 @@ namespace
 
 bool UAerotelicDocumentSubsystem::CanAnchorToSource(const AAerotelicEntityActor* Source)
 {
-	if (Source == nullptr || Source->GetLastStructurePlans().empty()) return false;
-	// A parameterised loft carrying per-vertex (u, v): a wing (span fraction,
-	// chord-curve parameter) or a fuselage (length fraction, around). More loft
-	// types (nacelles) can join here as they are wanted.
-	const EntityType T = Source->GetEntityType();
-	return T == EntityType::Wing || T == EntityType::Fuselage;
+	if (Source == nullptr) return false;
+	// Any body whose mesh carries per-vertex (u, v): a wing (span fraction,
+	// chord-curve parameter), a fuselage, a nacelle or a lofted nacelle (length
+	// fraction, around -- their frame plans assign the loft's parameters), and
+	// since 2026-12-08 a primitive (length fraction along x, angle round it:
+	// AssignAxisParameters), so a motor mount can follow a cowling. Judged by
+	// the plans themselves, not by the entity type; a propeller and a boolean
+	// result carry none.
+	for (const aerotelic::BodyStructurePlan& P : Source->GetLastStructurePlans())
+	{
+		if (P.HasParameters()) return true;
+	}
+	return false;
 }
 
 bool UAerotelicDocumentSubsystem::SurfaceAnchorPoint(const AAerotelicEntityActor* Source, const FString& Body, double U, double V, FVector& OutPoint) const

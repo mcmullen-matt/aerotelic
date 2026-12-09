@@ -191,6 +191,37 @@ int main() {
 		Check(refused, "coplanar: two identical boxes are refused");
 	});
 
+	// ---- the other degenerate contacts (2026-12-07): a shared vertex off any
+	// welded rim, and two bodies abutting along an edge in one plane ----
+	Case("point and edge contacts", [] {
+		// two boxes sharing exactly one corner: (1, 0.5, 0.25)
+		TriMesh a = BoxMesh(2.0, 1.0, 0.5);
+		TriMesh b = BoxMesh(2.0, 1.0, 0.5);
+		b.Translate({2.0, 1.0, 0.5});
+		bool refused = false;
+		std::string what;
+		try { MeshBoolean(a, b, MeshBooleanOp::Fuse); } catch (const MeshBooleanError& e) { refused = true; what = e.what(); std::printf("contacts: refused as expected: %s\n", e.what()); }
+		Check(refused && what.find("coincides with a vertex") != std::string::npos, "contacts: two boxes sharing one corner vertex are refused as a vertex contact");
+		// two boxes side by side whose faces x = 1 are coplanar and meet along
+		// the line y = 0.5 over z in [-0.2, 0.2] -- an edge contact with no
+		// shared vertex (b's edge is a sub-segment of a's)
+		TriMesh c = BoxMesh(1.0, 1.0, 0.4);
+		c.Translate({1.5, 1.0, 0.0});
+		refused = false;
+		what.clear();
+		try { MeshBoolean(a, c, MeshBooleanOp::Fuse); } catch (const MeshBooleanError& e) { refused = true; what = e.what(); std::printf("contacts: refused as expected: %s\n", e.what()); }
+		// which pair is tested first decides the wording: the coplanar x = 1
+		// faces give the edge contact, the perpendicular faces meeting at b's
+		// corner (1, 0.5, +-0.2) give a vertex on a face; both are the contact
+		Check(refused && (what.find("touch along an edge") != std::string::npos || what.find("lies exactly on a face") != std::string::npos), "contacts: two boxes abutting along an edge in a common plane are refused as a contact");
+		// moved clear of the contact, the same pair is an ordinary disjoint fuse
+		TriMesh d = BoxMesh(1.0, 1.0, 0.4);
+		d.Translate({1.5, 1.2, 0.0});
+		MeshBooleanStats s;
+		TriMesh fuse = MeshBoolean(a, d, MeshBooleanOp::Fuse, &s);
+		Check(fuse.IsClosedManifold() && std::fabs(fuse.SignedVolume() - a.SignedVolume() - d.SignedVolume()) <= 1e-9 * a.SignedVolume(), "contacts: the same boxes a hair apart fuse as two disjoint bodies");
+	});
+
 	// ---- mirrored halves welded along the shared cap: the tailplane (no
 	// dihedral, so its root cap lies in the symmetry plane) ----
 	Case("mirror weld", [] {

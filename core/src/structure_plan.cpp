@@ -139,6 +139,36 @@ void AssignLoftParameters(BodyStructurePlan& plan, size_t vertex_count, const Lo
 	AssignLoftParameters(plan, vertex_count, std::vector<LoftRings>{rings});
 }
 
+void AssignAxisParameters(BodyStructurePlan& plan, const TriMesh& mesh, int axis) {
+	const double nan = std::numeric_limits<double>::quiet_NaN();
+	const size_t n = mesh.vertices.size();
+	plan.vertex_u.assign(n, nan);
+	plan.vertex_v.assign(n, nan);
+	if (n == 0) return;
+	axis = std::min(std::max(axis, 0), 2);
+	const int a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
+	double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+	for (const Vec3& p : mesh.vertices) {
+		for (int k = 0; k < 3; ++k) { lo[k] = std::min(lo[k], p[k]); hi[k] = std::max(hi[k], p[k]); }
+	}
+	const double span = hi[axis] - lo[axis];
+	const double c1 = 0.5 * (lo[a1] + hi[a1]), c2 = 0.5 * (lo[a2] + hi[a2]);
+	// on the axis = within a sliver of the body's cross size (a cap centre's
+	// rounding, not a real offset)
+	const double tiny = 1e-9 * std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 1e-300});
+	for (size_t i = 0; i < n; ++i) {
+		const Vec3& p = mesh.vertices[i];
+		plan.vertex_u[i] = span > 0.0 ? (p[axis] - lo[axis]) / span : 0.0;
+		const double d1 = p[a1] - c1, d2 = p[a2] - c2;
+		if (std::sqrt(d1 * d1 + d2 * d2) <= tiny) continue;   // v stays NaN
+		constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+		double v = std::atan2(d2, d1) / kTwoPi;
+		if (v < 0.0) v += 1.0;
+		if (v >= 1.0) v -= 1.0;
+		plan.vertex_v[i] = v;
+	}
+}
+
 // ---------------------------------------------------------------------
 // PlanFrameStructure
 // ---------------------------------------------------------------------

@@ -24,6 +24,7 @@
 
 #include "aerotelic/nurbs.hpp"
 #include "aerotelic/solid_model.hpp"
+#include "aerotelic/structure_plan.hpp"
 
 namespace aerotelic {
 
@@ -78,10 +79,18 @@ public:
 	// of mesh.hpp (the box flagged flat), the revolved profile as rings.
 	std::vector<NamedLoft> BuildLofts() const override;
 
+	// A primitive has no structure to plan, but BuildMeshes leaves one plan
+	// per body carrying the surface parameters (u along x, v round it --
+	// AssignAxisParameters) so another entity can anchor its placement to a
+	// point on it (2026-12-08, Matt: the cowlings as anchor targets).
+	// IsEmpty() on it is true: nothing builds layers from it.
+	const std::vector<BodyStructurePlan>& LastStructurePlans() const override { return last_structure_; }
+
 private:
 	// The revolved profile as the chain of rings TriangulateLoft takes.
 	LoftSource RevolutionLoft() const;
 	std::unique_ptr<NurbsCurve> rev_curve_;
+	mutable std::vector<BodyStructurePlan> last_structure_;
 };
 
 PrimitiveShape ParseShape(const std::string& s);

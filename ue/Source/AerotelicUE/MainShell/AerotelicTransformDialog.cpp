@@ -282,8 +282,9 @@ void OpenAerotelicTransformDialog(AAerotelicEntityActor* Entity)
 		Draft->V = Existing->V;
 	}
 
-	// The entities this one can anchor TO: built wings, not itself (they carry
-	// the per-vertex (u, v) the resolve and pick need).
+	// The entities this one can anchor TO: every built body whose mesh carries
+	// the per-vertex (u, v) the resolve and pick need -- wings, fuselages,
+	// nacelles, primitives (CanAnchorToSource) -- not itself.
 	TArray<FText> SourceLabels;
 	TArray<FString> SourceNames;
 	if (UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get())
@@ -313,7 +314,7 @@ void OpenAerotelicTransformDialog(AAerotelicEntityActor* Entity)
 	{
 		UAerotelicDocumentSubsystem* D = UAerotelicDocumentSubsystem::Get();
 		AAerotelicEntityActor* Src = FindSource(Draft->AnchorEntity);
-		if (D == nullptr || Src == nullptr) { Draft->AnchorNote = TEXT("choose a source wing"); return; }
+		if (D == nullptr || Src == nullptr) { Draft->AnchorNote = TEXT("choose a source body"); return; }
 		FVector Pt;
 		if (D->SurfaceAnchorPoint(Src, Draft->AnchorBody, Draft->U, Draft->V, Pt))
 		{

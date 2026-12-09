@@ -187,6 +187,8 @@ int main() {
 		Check(annuli, "lofted nacelle: every frame is the annulus between the outer rim and the inner skin's ring");
 		Check(planar, "lofted nacelle: both rings of every frame lie in the plane x = station x length");
 		Check(plan.stringers.size() == 4, F("lofted nacelle: four stringers along the outer skin (%g)", plan.stringers.size()));
+		// the loft's (u, v) at the vertices: what a surface anchor on the nacelle resolves against (2026-12-08)
+		Check(plan.HasParameters() && plan.vertex_u.size() == body.vertices.size(), "lofted nacelle: the plan carries the loft parameters at every vertex (anchorable)");
 		for (const ShellPlan& st : plan.stringers) {
 			const int on = CountOnBody(body, st.mesh);
 			Check(!st.mesh.IsEmpty() && on >= static_cast<int>(st.mesh.vertices.size()) / 2, st.name + ": feet on the body (" + std::to_string(on) + " of " + std::to_string(st.mesh.vertices.size()) + ")");
@@ -214,6 +216,7 @@ int main() {
 		for (const RibPlan& rib : plan.ribs) annuli = annuli && rib.holes.size() == 1 && rib.rim.size() >= 16 && rib.height == 0.1;
 		Check(annuli, F("nacelle: two annular frames with the default band height (%g frames)", plan.ribs.size()));
 		Check(plan.stringers.size() == 4 && plan.notes.empty(), F("nacelle: four stringers, no notes (%g stringers)", plan.stringers.size()));
+		Check(plan.HasParameters() && plan.vertex_u.size() == bodies[0].mesh.vertices.size(), "nacelle: the plan carries the loft parameters at every vertex (anchorable)");
 		NacelleSpec back = DecodeNacelleSpec(Encode(nacelle.Serialize()));
 		Check(back.structure.frames.between == 2 && back.structure.stringers.size() == 4, "nacelle: the structure survives a YAML round trip");
 	}

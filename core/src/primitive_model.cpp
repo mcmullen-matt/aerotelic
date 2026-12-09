@@ -116,7 +116,7 @@ PrimitiveModel::PrimitiveModel() : rev_curve_(NurbsCurve::Create(DefaultRevoluti
 PrimitiveModel::PrimitiveModel(const PrimitiveModel& other)
 	: ISolidModel(other), shape(other.shape), name(other.name), radius(other.radius), stretch(other.stretch), size(other.size),
 	  cyl_radius(other.cyl_radius), cyl_length(other.cyl_length), rev_length(other.rev_length),
-	  rev_curve_(NurbsCurve::Create(other.rev_curve_->Serialize())) {}
+	  rev_curve_(NurbsCurve::Create(other.rev_curve_->Serialize())), last_structure_(other.last_structure_) {}
 
 PrimitiveModel& PrimitiveModel::operator=(const PrimitiveModel& other) {
 	if (this == &other) return *this;
@@ -124,6 +124,7 @@ PrimitiveModel& PrimitiveModel::operator=(const PrimitiveModel& other) {
 	shape = other.shape; name = other.name; radius = other.radius; stretch = other.stretch; size = other.size;
 	cyl_radius = other.cyl_radius; cyl_length = other.cyl_length; rev_length = other.rev_length;
 	rev_curve_ = NurbsCurve::Create(other.rev_curve_->Serialize());
+	last_structure_ = other.last_structure_;
 	return *this;
 }
 
@@ -293,38 +294,45 @@ void PrimitiveModel::Validate() const {
 
 std::vector<NamedMesh> PrimitiveModel::BuildMeshes(double tolerance) const {
 	Validate();
+	TriMesh m;
 	if (shape == PrimitiveShape::Sphere) {
 		// The loft, with the entity's grid over EllipsoidMesh's defaults.
 		auto a = SemiAxes();
 		LoftOptions base;
 		base.min_v = 12;
 		base.min_u = 5;
-		return {{"Main", TriangulateLoft(EllipsoidLoft(a[0], a[1], a[2]), mesh.Apply(base, tolerance))}};
-	}
-	if (shape == PrimitiveShape::Cylinder) {
+		m = TriangulateLoft(EllipsoidLoft(a[0], a[1], a[2]), mesh.Apply(base, tolerance));
+	} else if (shape == PrimitiveShape::Cylinder) {
 		int around = 0, along = 0, cap_rings = 0;
 		CylinderCounts(cyl_radius, cyl_length, tolerance, around, along, cap_rings);
 		if (mesh.around > 0) around = mesh.around;
 		if (mesh.stations > 0) along = mesh.stations;
 		if (mesh.cap_rings > 0) cap_rings = mesh.cap_rings;
-		return {{"Main", CylinderMesh(cyl_radius, cyl_length, around, along, cap_rings)}};
-	}
-	if (shape == PrimitiveShape::Revolution) {
+		m = CylinderMesh(cyl_radius, cyl_length, around, along, cap_rings);
+	} else if (shape == PrimitiveShape::Revolution) {
 		// The spinner's loft defaults (propeller_model.cpp).
 		LoftOptions base;
 		base.min_v = 16;
 		base.min_u = 6;
 		base.apex_tolerance = 1e-5;
-		return {{"Main", TriangulateLoft(RevolutionLoft(), mesh.Apply(base, tolerance))}};
+		m = TriangulateLoft(RevolutionLoft(), mesh.Apply(base, tolerance));
+	} else {
+		// The box: the entity's cells, or cells about as long as the shortest
+		// side (one cell per side was 12 triangles, which no analysis can use).
+		const double shortest = std::max(std::min({size[0], size[1], size[2]}), 1e-300);
+		int n[3];
+		for (int i = 0; i < 3; ++i) {
+			n[i] = mesh.cells[i] > 0 ? mesh.cells[i] : std::clamp(static_cast<int>(std::lround(size[i] / shortest)), 1, 200);
+		}
+		m = BoxMesh(size[0], size[1], size[2], n[0], n[1], n[2]);
 	}
-	// The box: the entity's cells, or cells about as long as the shortest
-	// side (one cell per side was 12 triangles, which no analysis can use).
-	const double shortest = std::max(std::min({size[0], size[1], size[2]}), 1e-300);
-	int n[3];
-	for (int i = 0; i < 3; ++i) {
-		n[i] = mesh.cells[i] > 0 ? mesh.cells[i] : std::clamp(static_cast<int>(std::lround(size[i] / shortest)), 1, 200);
-	}
-	return {{"Main", BoxMesh(size[0], size[1], size[2], n[0], n[1], n[2])}};
+	// The surface parameters for anchoring (u along x, v round it); no
+	// structure -- the plan is IsEmpty() and builds no layers.
+	BodyStructurePlan plan;
+	plan.body = "Main";
+	AssignAxisParameters(plan, m, 0);
+	last_structure_.assign(1, plan);
+	return {{"Main", std::move(m)}};
 }
 
 std::vector<NamedLoft> PrimitiveModel::BuildLofts() const {

@@ -84,6 +84,19 @@ struct BodyStructurePlan {
 void AssignLoftParameters(BodyStructurePlan& plan, size_t vertex_count, const LoftRings& rings);
 void AssignLoftParameters(BodyStructurePlan& plan, size_t vertex_count, const std::vector<LoftRings>& rings);
 
+// Fills plan.vertex_u / vertex_v for a body that is NO loft (a primitive:
+// sphere, box, cylinder, body of revolution; 2026-12-08) from its geometry
+// alone: u the fraction along `axis` (0 at the least coordinate, 1 at the
+// greatest), v the angle round that axis through the box centre, as a
+// fraction of a turn in [0, 1) measured from the second axis toward the
+// third (for axis x: 0 at +y, 0.25 at +z, 0.5 at -y, 0.75 at -z) -- the same
+// "length fraction, around" reading as a fuselage's. A vertex ON the axis
+// (a cap's centre, a sphere's pole) has no angle and gets NaN for v, as a
+// loft's unreached cap vertex does. Geometric, so it survives a remesh and a
+// resize alike, which is what a surface anchor (project_yaml.hpp
+// PlacementAnchor) needs.
+void AssignAxisParameters(BodyStructurePlan& plan, const TriMesh& mesh, int axis = 0);
+
 // ---------------------------------------------------------------------
 // Frames and stringers of a body lofted along its length (a fuselage, a
 // nacelle): the stations are fractions of the length (0 at the nose or

@@ -52,12 +52,16 @@
 //      budget and refused if it would invert a triangle, break the
 //      manifold or exceed the budget.
 //   6. Refused configurations, reported as MeshBooleanError with where:
-//      two triangles overlapping in a common plane; a vertex of one body
-//      exactly on a face of the other; an edge of one exactly in a face of
-//      the other. The exact predicates make these exact findings. Chords
-//      that only touch (an edge of one body crossing an edge of the other
-//      exactly, as mirror-image edges do on a symmetry plane) are point
-//      contacts and not refused. No vertex is nudged.
+//      two triangles overlapping in a common plane; two bodies touching
+//      along an edge in a common plane; a vertex of one body exactly on a
+//      face of the other; a vertex of one body coinciding with a vertex of
+//      the other anywhere but on the rim of a welded wall (2026-12-07); an
+//      edge of one exactly in a face of the other. The exact predicates
+//      make these exact findings. Chords that only touch (an edge of one
+//      body crossing an edge of the other exactly, as mirror-image edges do
+//      on a symmetry plane) are point contacts and not refused. No vertex is
+//      nudged. A contact degenerate only to within rounding (not exactly)
+//      is still not diagnosed: it surfaces as the closure error.
 //
 // Chained operations fold left to right: (A op B) op C.
 
@@ -76,7 +80,7 @@ enum class MeshBooleanOp { Fuse, Cut, Common };
 MeshBooleanOp ParseMeshBooleanOp(const std::string& name);
 const char* MeshBooleanOpName(MeshBooleanOp op);
 
-// A degenerate contact between the two surfaces (5 above). `where` is a
+// A degenerate contact between the two surfaces (6 above). `where` is a
 // point of it.
 class MeshBooleanError : public std::runtime_error {
 public:
