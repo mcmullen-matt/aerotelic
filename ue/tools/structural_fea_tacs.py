@@ -96,12 +96,35 @@ import gmsh_common as tg  # noqa: E402  (the readers and the failure convention;
 import structural_fea as sf  # noqa: E402  (the job contract, the rigid-body bookkeeping, the VTK writer)
 
 np = tg.np
-log = tg.log
 JobError = tg.JobError
+
+# With AEROTELIC_FEA_TIMING set, every log line carries the seconds since the
+# script started, so a job's phases (model write, solve, adjoint, modes, VTK)
+# can be read off the log -- the 2026-12-08 speed survey needed this split.
+_T0 = time.time()
+_TIMING = bool(os.environ.get("AEROTELIC_FEA_TIMING"))
+
+
+def log(msg):
+    if _TIMING:
+        tg.log("[+%7.2fs] %s" % (time.time() - _T0, msg))
+    else:
+        tg.log(msg)
 G0 = sf.G0
 
 LINEAR_SOLVER = "gmres"
 EIGENSOLVER = "tacs_lanczos"
+MODAL_LANCZOS_DEFAULT = 0         # 0: TACS's default subspace (20); set after the 2026-12-08 scatter probe
+# The shift of the shift-invert Lanczos, Hz (2026-12-08). It was 0.1 Hz, on
+# top of a free-free model's six rigid modes: in the shift-inverted spectrum
+# those then dominate the elastic modes by four orders of magnitude and the
+# elastic Ritz values inherit their rounding -- the same model gave f1 from
+# 5.88 to 6.20 Hz on repeated solves (random start vector). At 2 Hz the rigid
+# cluster is 158 (rad/s)^2 away and the elastic modes converge to every printed
+# digit (6.046 Hz, three solves at 4 Hz and three at 5.5 Hz identical). 2 Hz
+# rather than 4: the thinned designs of a sizing reached 3.6 Hz, and a shift ON
+# an eigenvalue makes K - sigma M singular. A job may set solver.sigma_hz.
+MODAL_SIGMA_HZ_DEFAULT = 2.0
 KS_WEIGHT = 100.0                 # the KS aggregate of the failure index per component
 AXIS_BIN = 0.1                    # a laminate's reference axis is binned to this (unit-vector components; ~6 degrees)
 MAX_COMPONENTS = 400              # distinct laminate components per region before the axis bins are coarsened
@@ -334,7 +357,7 @@ def build_model(job_dir, job):
     """Everything the solve needs, from the job (validated the way the
     Kratos script validates it, with its helpers)."""
     outputs = job["outputs"]
-    solver_opts = {"echo_level": 0, "modes": 0, "ks_weight": KS_WEIGHT, "pc_fill_level": None, "subspace_size": None, "f5": False}
+    solver_opts = {"echo_level": 0, "modes": 0, "ks_weight": KS_WEIGHT, "pc_fill_level": None, "subspace_size": None, "f5": False, "sigma_hz": None}
     solver_opts.update(job.get("solver", {}))
     loads = {"load_factor": 0.0, "pressure": 0.0, "pressure_file": None, "point_forces": None}
     loads.update(job.get("loads", {}))
@@ -792,7 +815,7 @@ def _assemble_mass_load(fea, problem, model, local_of, external=None):
         acc = field_vec(model["nodal_acceleration"], -model["alpha"])
         load = assembler.createVec()
         M.mult(acc, load)
-        return load
+        return load, acc, None
 
     cg = np.asarray(model["cg"], dtype=np.float64)
     gravity = np.asarray(model["gravity"], dtype=np.float64)
@@ -839,7 +862,141 @@ def _assemble_mass_load(fea, problem, model, local_of, external=None):
     load = f_gravity
     for k in range(6):
         load.axpy(-float(q[k]), m_modes[k])
-    return load
+    # the acceleration field itself, and the rigid-body machinery, for the
+    # adjoint's inertial-load term (_inertial_gradient_terms)
+    acc = field_vec(model["nodal_acceleration"], -alpha)
+    return load, acc, {"M": M, "modes": modes, "m_rigid": m_rigid}
+
+
+def _inertial_gradient_terms(problem, model, local_of, dv_table, acc, rigid):
+    """The adjoint's inertial-load term for every function, psi~^T (dM/dt) a,
+    computed ONCE PER THICKNESS, not once per function (2026-12-08).
+
+    The first version called TACS's addMatDVSensInnerProduct for each of the
+    41 adjoints; each call walks every shell's mass-matrix derivative and
+    cost ~0.85 s on 28,700 shells, so the term alone took 35 s per job and
+    would have tripled every sizing evaluation (measured: 16 s -> 51 s).
+
+    The quantity is bilinear, so turn it round: for each thickness design
+    variable d, u_d = (dM/dt_d) a is one VECTOR over the nodes, and every
+    function's term is the dot product psi~_f . u_d -- 41 x 40 dot products.
+    And u_d has a closed form: a shell's consistent mass is linear in its
+    thickness, M_e = rho t A / 12 [2 1 1; 1 2 1; 1 1 2] (x) I_3 for a linear
+    triangle under exact integration (what Tri3Shell integrates), so
+    (dM_e/dt) a = rho A / 12 (2 a_i + a_j + a_k, ...) per corner -- a few
+    numpy lines over all shells at once, milliseconds. The shell's rotary
+    inertia (rho t^3/12, derivative 3 rho t^2/12) is dropped: against the
+    translational part it is of order t^2 alpha / a ~ 1e-6 here. Mass items
+    and bar masses carry no thickness. Verified against central finite
+    differences on aerotelic_opt\\case1 (the same check that accepted the
+    TACS-exact version): see the session log of 2026-12-08.
+
+    psi~ is the adjoint with its mass-weighted rigid-body component removed
+    (free flight; see the derivation kept below), psi itself when clamped.
+    AEROTELIC_INERTIAL_TERM=tacs selects the exact-but-slow TACS path for
+    cross-checking. Returns {short name: np.array over the design variables}."""
+    if os.environ.get("AEROTELIC_INERTIAL_TERM", "").lower() == "tacs":
+        return _inertial_gradient_terms_tacs(problem, acc, rigid)
+    assembler = problem.assembler
+    vpn = assembler.getVarsPerNode()
+    nodes = np.asarray(model["nodes"], dtype=np.float64)
+    n_nodes = len(nodes)
+    shells = np.asarray(model["shells"], dtype=np.int64)
+    area = np.asarray(model["shell_area"], dtype=np.float64)
+    prop = np.asarray(model["shell_prop"], dtype=np.int64)
+    acc_nodes = np.asarray(model["nodal_acceleration"], dtype=np.float64)[:n_nodes]
+    dv_of_prop = {int(r["prop"]): int(r["dv"]) for r in dv_table}
+    rho_of_prop = {int(c["prop"]): float(c["iso"]["rho"]) for c in model["components"] if c.get("iso")}
+    n_dv = (max(dv_of_prop.values()) + 1) if dv_of_prop else 0
+    adjoints = getattr(problem, "adjointList", None) or {}
+    if n_dv == 0 or not adjoints:
+        return {name: np.zeros(n_dv) for name in adjoints}
+    shell_dv = np.array([dv_of_prop.get(int(p), -1) for p in prop], dtype=np.int64)
+    shell_rho = np.array([rho_of_prop.get(int(p), 0.0) for p in prop], dtype=np.float64)
+    keep = shell_dv >= 0
+    a_c = [acc_nodes[shells[:, k]] for k in range(3)]
+    w = (shell_rho * area / 12.0)[:, None]
+    # u[d] = sum over the shells of variable d of (dM_e/dt) a_e, per corner
+    u = np.zeros((n_dv, n_nodes, 3))
+    for k in range(3):
+        f_k = w * (2.0 * a_c[k] + a_c[(k + 1) % 3] + a_c[(k + 2) % 3])
+        np.add.at(u, (shell_dv[keep], shells[keep, k]), f_k[keep])
+    loc = np.asarray(local_of[:n_nodes], dtype=np.int64)
+    modes = rigid["modes"] if rigid else None
+    m_rigid = rigid["m_rigid"] if rigid else None
+    M = rigid["M"] if rigid else None
+    mode_arrays = [np.asarray(v.getArray(), dtype=np.float64) for v in modes] if rigid else None
+    out = {}
+    for name, psi in adjoints.items():
+        p = assembler.createVec()
+        p.copyValues(psi)
+        assembler.applyBCs(p)
+        if rigid is not None:
+            mp = assembler.createVec()
+            M.mult(p, mp)
+            mp_arr = np.asarray(mp.getArray(), dtype=np.float64)
+            c = np.array([float(r @ mp_arr) for r in mode_arrays])
+            q = np.linalg.solve(m_rigid, c) if np.linalg.cond(m_rigid) < 1e12 else np.linalg.lstsq(m_rigid, c, rcond=None)[0]
+            for k in range(6):
+                p.axpy(-float(q[k]), modes[k])
+        psi_t = np.asarray(np.real(p.getArray()), dtype=np.float64).reshape(-1, vpn)[loc, :3]
+        out[name] = np.einsum("dnk,nk->d", u, psi_t)
+    return out
+
+
+def _inertial_gradient_terms_tacs(problem, acc, rigid):
+    """The term the fixed-vector inertial load hides from the adjoint
+    (2026-12-07). The load is F = M(t) a, applied to TACS as a constant
+    vector, so pyTACS's evalFunctionsSens (df/dt = df/dt|u - psi^T dR/dt
+    with K psi = df/du) leaves out psi^T dF/dt. The README's measurement:
+    the two large KS gradients within 1% of finite differences, the small
+    cross terms reported as ~0 when they were 0.05-15 per metre.
+
+    Clamped: a is fixed, dF/dt = (dM/dt) a, and the term is psi^T (dM/dt) a
+    -- TACS's addMatDVSensInnerProduct(scale, MASS_MATRIX, psi, a, dfdx).
+
+    Free flight: a = G - R q with q from R^T M R q = R^T (F_ext + M G) (the
+    six rigid modes R about the mass centre), so an added mass also lowers
+    the rigid-body acceleration and the inertial load stays in balance with
+    the aero load. Differentiating, dq/dt = (R^T M R)^-1 R^T (dM/dt) a and
+        dF/dt = [I - M R (R^T M R)^-1 R^T] (dM/dt) a,
+    the mass-matrix term with its rigid-body resultant projected out. Its
+    adjoint product is psi~^T (dM/dt) a with
+        psi~ = psi - R (R^T M R)^-1 R^T M psi,
+    the adjoint with its mass-weighted rigid-body component removed. The
+    frozen-a version (no projection) was checked by finite differences
+    first and over-counts by ~5x on the big terms and by 100x with the
+    wrong sign on the small ones; this one is what the check accepts.
+    The adjoints persist on the problem after evalFunctionsSens
+    (adjointList, keyed by the short function name); the boundary rows are
+    zeroed as addAdjointResProducts does. Returns {short name: np.array over
+    the design variables}."""
+    import tacs
+    assembler = problem.assembler
+    out = {}
+    adjoints = getattr(problem, "adjointList", None) or {}
+    modes = rigid["modes"] if rigid else None
+    m_rigid = rigid["m_rigid"] if rigid else None
+    M = rigid["M"] if rigid else None
+    mode_arrays = [np.asarray(v.getArray(), dtype=np.float64) for v in modes] if rigid else None
+    for name, psi in adjoints.items():
+        p = assembler.createVec()
+        p.copyValues(psi)
+        assembler.applyBCs(p)
+        if rigid is not None:
+            # psi~ = psi - R (R^T M R)^-1 (R^T M psi)
+            mp = assembler.createVec()
+            M.mult(p, mp)
+            mp_arr = np.asarray(mp.getArray(), dtype=np.float64)
+            c = np.array([float(r @ mp_arr) for r in mode_arrays])
+            q = np.linalg.solve(m_rigid, c) if np.linalg.cond(m_rigid) < 1e12 else np.linalg.lstsq(m_rigid, c, rcond=None)[0]
+            for k in range(6):
+                p.axpy(-float(q[k]), modes[k])
+        dfdx = assembler.createDesignVec()
+        dfdx.zeroEntries()
+        assembler.addMatDVSensInnerProduct(1.0, tacs.TACS.MASS_MATRIX, p, acc, dfdx)
+        out[name] = np.array(np.real(dfdx.getArray()), dtype=np.float64).copy()
+    return out
 
 
 def run_job(job_dir):
@@ -905,7 +1062,7 @@ def run_job(job_dir):
         F6[:, :3] = nodal_load[loaded]
         problem.addLoadToNodes([int(v) + 1 for v in loaded], F6, nastranOrdering=True)
     external_now = np.asarray(problem.F.getArray(), dtype=np.float64).copy() if free_flight else None
-    inertial = _assemble_mass_load(fea, problem, model, local_of, external=external_now)
+    inertial, inertial_acc, inertial_rigid = _assemble_mass_load(fea, problem, model, local_of, external=external_now)
     inertial_arr = inertial.getArray().copy()
     problem.addLoadToRHS(inertial)
     # What the mass matrix put on the model, against m (g - a0): a check of
@@ -1102,19 +1259,34 @@ def run_job(job_dir):
     sensitivities = {"design_variables": dv_table, "functions": []}
     try:
         funcs, sens = {}, {}
+        log("  adjoint: solving %d function(s)..." % len(getattr(problem, "functionList", {}) or {}))
         problem.evalFunctions(funcs)
         problem.evalFunctionsSens(sens, includeDVSens=True, includeXptSens=False)
         var_name = problem.getVarName() if hasattr(problem, "getVarName") else "struct"
+        # the inertial load's own thickness dependence (see _inertial_gradient_terms)
+        inertial_terms = {}
+        try:
+            inertial_terms = _inertial_gradient_terms(problem, model, local_of, dv_table, inertial_acc, inertial_rigid)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append("the adjoint's inertial-load term could not be added: %s: %s" % (type(exc).__name__, exc))
+            log("  WARNING: " + warnings[-1])
+        largest_term = 0.0
         for key, value in funcs.items():
             short = key.split("_", 1)[1] if key.startswith("aerotelic_") else key
             grad = sens.get(key, {}).get(var_name)
+            if grad is not None and short in inertial_terms:
+                g = np.asarray(np.real(grad), dtype=np.float64).reshape(-1)
+                t = inertial_terms[short].reshape(-1)
+                if t.shape == g.shape:
+                    grad = g + t
+                    largest_term = max(largest_term, float(np.abs(t).max()) if t.size else 0.0)
             entry = {"name": short, "value": float(np.real(value)), "gradient": [float(np.real(v)) for v in np.asarray(grad).reshape(-1)] if grad is not None else []}
             if short.startswith("ks_"):
                 prop = int(short[3:])
                 comp = next(c for c in model["components"] if int(c["prop"]) == prop)
                 entry.update({"component": comp["label"], "region": int(comp["region"]), "kind": comp["kind"], "name": "ks_failure"})
             sensitivities["functions"].append(entry)
-        log("  adjoint: %d function(s) over %d thickness variable(s)" % (len(sensitivities["functions"]), len(dv_table)))
+        log("  adjoint: %d function(s) over %d thickness variable(s); inertial-load term added (largest %.3g per m)" % (len(sensitivities["functions"]), len(dv_table), largest_term))
     except Exception as exc:  # noqa: BLE001 -- the gradients are a bonus on a solved case
         warnings.append("the adjoint sensitivities could not be evaluated: %s: %s" % (type(exc).__name__, exc))
         log("  WARNING: " + warnings[-1])
@@ -1136,8 +1308,33 @@ def run_job(job_dir):
             else:
                 fea_m = fea
                 ask = n_modes
-            sigma = (2.0 * np.pi * 0.1) ** 2
-            modal = fea_m.createModalProblem("modes", sigma, ask, options={"writeSolution": False, "printLevel": 0})
+            # The shift of the shift-invert Lanczos. 0.1 Hz (the 2026-12-01 choice)
+            # sits on top of the rigid modes of a free-free model, so K - sigma M is
+            # nearly singular there and the inner GMRES solves are inexact.
+            # AEROTELIC_MODAL_SIGMA_HZ moves it (probe of 2026-12-08).
+            sigma_hz = float(os.environ.get("AEROTELIC_MODAL_SIGMA_HZ") or solver_opts.get("sigma_hz") or MODAL_SIGMA_HZ_DEFAULT)
+            sigma = (2.0 * np.pi * sigma_hz) ** 2
+            print_level = 2 if os.environ.get("AEROTELIC_MODAL_PRINT") else 0
+            modal = fea_m.createModalProblem("modes", sigma, ask, options={"writeSolution": False, "printLevel": print_level})
+            # The Lanczos subspace (2026-12-08). pyTACS leaves TACS's max_lanczos
+            # at its default (20 vectors) and asks for 9 eigenpairs of a free-free
+            # model shift-inverted about 0.1 Hz: the six rigid modes converge
+            # first and the two close elastic modes at ~6.05 and ~6.45 Hz are the
+            # worst-converged of the set -- the same model gave f1 anywhere from
+            # 5.88 to 6.20 Hz on repeated solves (random start vector), a 3%
+            # scatter against a constraint with a 1% margin, which no optimiser
+            # can converge on. AEROTELIC_MODAL_LANCZOS=N rebuilds the solver with
+            # N vectors (the probe of 2026-12-08 chose the default below).
+            n_lanczos = int(os.environ.get("AEROTELIC_MODAL_LANCZOS") or MODAL_LANCZOS_DEFAULT or 0)
+            if n_lanczos > 0:
+                import tacs
+                try:
+                    modal.freqSolver = tacs.TACS.FrequencyAnalysis(
+                        modal.assembler, sigma, modal.M, modal.K, modal.gmres, max_lanczos=n_lanczos, num_eigs=ask,
+                        eig_tol=modal.getOption("L2Convergence"), eig_atol=modal.getOption("L2Convergence"), eig_rtol=modal.getOption("L2ConvergenceRel"))
+                    log("  modal: Lanczos subspace %d vectors for %d eigenpairs" % (n_lanczos, ask))
+                except (TypeError, AttributeError) as exc:
+                    log("  modal: could not set the Lanczos subspace (%s: %s); TACS's default stands" % (type(exc).__name__, exc))
             modal.solve()
             local_m = _local_index(fea_m, np.arange(1, n_nodes + 1))
             vpn_m = modal.assembler.getVarsPerNode()

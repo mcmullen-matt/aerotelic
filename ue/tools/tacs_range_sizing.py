@@ -6,6 +6,17 @@ is tacs_thickness_opt.py, whose scheme this keeps).
                                 [--start <thicknesses.json>] [--ks-limit 1.0] [--f-min 6.0]
                                 [--modes-job 0] [--modes 3] [--t-min 0.0003] [--t-max 0.01]
                                 [--max-iter 15] [--ftol 1e-4] [--workers N]
+                                [--move-limit 0.2] [--no-restore]
+
+SLSQP works in LOG THICKNESSES (2026-12-08, Matt: "I've used log variables in
+the past"): y = ln(t / 1 mm), so a step is a relative change of every group
+alike and the floors are approached, not hit; each SLSQP call is confined to
+a move-limited box (--move-limit, 20% at first, widening while the solution
+presses on it) and continued from its result; an INFEASIBLE warm start first
+goes through a restoration phase (the nearest feasible point in log space)
+unless --no-restore. The 2026-12-01 scheme (millimetres, one SLSQP call) hit
+the iteration cap on every evaluation of the first runs and reported the
+warm start back. TACS is untouched: it is handed t, and df/dt is chain-ruled.
 
 The jobs of each evaluation are independent and run in PARALLEL, one worker
 process per job by default (--workers caps it; --workers 1 forces serial),
@@ -271,46 +282,176 @@ class MultiCaseSizing:
             json.dump({"jobs": self.jobs, "groups": self.group_names, "ks_limit": self.ks_limit, "f_min": self.f_min, "history": self.history,
                        "best_feasible": None if self.best is None else {"mass": self.best["mass"], "thicknesses": self.best["thicknesses"]}}, f, indent=1)
 
-    # ---- SLSQP in millimetres ----
-    def objective(self, x):
-        return self.evaluate(x * 1e-3)["mass"]
+    # ---- SLSQP in LOG thicknesses, with a move limit and a restoration phase (2026-12-08) ----
+    #
+    # The variable SLSQP sees is y = ln(t / T_REF). A step of 0.1 in y is a 10%
+    # change of every group alike, whether it sits at 0.2 mm or 2 mm, so one
+    # linearisation serves all of them and the lower bound is approached, not
+    # hit. In millimetres (the 2026-12-01 scheme) the first step from a warm
+    # start threw the thin skins onto their floors, the first mode fell to 3.9
+    # Hz, and every remaining iteration was a line-search backtrack that never
+    # regained feasibility: every sizing of opt5 and opt6 ended at the
+    # iteration cap (status 9) and the driver fell back to the warm start.
+    # TACS itself is untouched -- it is handed t, and its df/dt is chain-ruled
+    # here: df/dy = t df/dt.
+    T_REF = 1.0e-3
 
-    def objective_grad(self, x):
-        return self.evaluate(x * 1e-3)["mass_grad"] * 1e-3
+    def _t(self, y):
+        return self.T_REF * np.exp(np.asarray(y, dtype=np.float64))
 
-    def ks_constraints(self, x):
-        e = self.evaluate(x * 1e-3)
+    def _y(self, t):
+        return np.log(np.maximum(np.asarray(t, dtype=np.float64), 1e-7) / self.T_REF)
+
+    def objective(self, y):
+        return self.evaluate(self._t(y))["mass"]
+
+    def objective_grad(self, y):
+        t = self._t(y)
+        return self.evaluate(t)["mass_grad"] * t
+
+    def ks_constraints(self, y):
+        e = self.evaluate(self._t(y))
         return np.array([self.ks_limit - k["value"] for k in e["ks"]])
 
-    def ks_jac(self, x):
-        e = self.evaluate(x * 1e-3)
-        return np.array([-k["grad"] * 1e-3 for k in e["ks"]])
+    def ks_jac(self, y):
+        t = self._t(y)
+        e = self.evaluate(t)
+        return np.array([-k["grad"] * t for k in e["ks"]])
 
-    def f_constraint(self, x):
-        e = self.evaluate(x * 1e-3)
+    def f_constraint(self, y):
+        e = self.evaluate(self._t(y))
         return np.array([(e["f1"] - self.f_min) / self.f_min if np.isfinite(e["f1"]) else 1.0])
 
-    def f_jac(self, x):
-        e = self.evaluate(x * 1e-3)
-        return np.array([e["f1_grad"] * 1e-3 / self.f_min if np.isfinite(e["f1"]) else np.zeros(len(x))])
+    def f_jac(self, y):
+        t = self._t(y)
+        e = self.evaluate(t)
+        return np.array([e["f1_grad"] * t / self.f_min if np.isfinite(e["f1"]) else np.zeros(len(y))])
 
-    def run(self, max_iter, ftol):
+    def _is_feasible(self, e):
+        worst = max((k["value"] for k in e["ks"]), default=0.0)
+        f_ok = not np.isfinite(e["f1"]) or e["f1"] >= self.f_min * (1.0 - 1e-3)
+        return worst <= self.ks_limit * (1.0 + 1e-3) and f_ok
+
+    # The restoration objective: the squared constraint VIOLATION, smooth and
+    # zero exactly on the feasible set, with bounds only -- no inequalities in
+    # SLSQP's subproblem, so it cannot be inequality-infeasible inside a box
+    # (the first restoration, "stay near y0 under the real constraints", sat
+    # on one point for 15 evaluations when the box could not reach feasibility).
+    def violation(self, y):
+        e = self.evaluate(self._t(y))
+        v = [max(0.0, k["value"] - self.ks_limit) / self.ks_limit for k in e["ks"]]
+        vf = max(0.0, (self.f_min - e["f1"]) / self.f_min) if np.isfinite(e["f1"]) and self.f_min > 0.0 else 0.0
+        return 0.5 * float(np.dot(v, v)) + 0.5 * vf * vf
+
+    def violation_grad(self, y):
+        t = self._t(y)
+        e = self.evaluate(t)
+        g = np.zeros(len(y))
+        for k in e["ks"]:
+            v = max(0.0, k["value"] - self.ks_limit) / self.ks_limit
+            if v > 0.0:
+                g += v * k["grad"] * t / self.ks_limit
+        if np.isfinite(e["f1"]) and self.f_min > 0.0:
+            vf = max(0.0, (self.f_min - e["f1"]) / self.f_min)
+            if vf > 0.0:
+                g -= vf * e["f1_grad"] * t / self.f_min
+        return g
+
+    def run(self, max_iter, ftol, move_limit=0.2, restore=True):
+        """Minimise the mass from the warm start in log thicknesses, in a
+        sequence of MOVE-LIMITED boxes: each SLSQP call may change no group by
+        more than the box (20% at first, widening by 1.5 each time the solution
+        presses on the box, to a factor 2), and is re-centred and continued
+        while it does press, within the shared iteration budget. A warm start
+        that is INFEASIBLE (every perturbed design of the outer loop: the
+        planform moved, the thicknesses did not) first goes through a
+        RESTORATION phase: the nearest feasible point in log space (minimise
+        0.5 |y - y0|^2 under the real constraints), so the mass phase starts
+        from a feasible point instead of SLSQP's merit function having to find
+        one along its own line search. The iteration cap stays as the safety
+        net; the convergence criterion (ftol, on the mass) is meant to be the
+        normal exit."""
         if minimize is None:
             raise SystemExit("scipy is needed: micromamba install -n tacs scipy")
-        x0 = np.array([min(max(v, self.lo(g)), self.hi(g)) for v, g in zip(self.t0, self.group_names)]) * 1e3
-        bounds = [(self.lo(g) * 1e3, self.hi(g) * 1e3) for g in self.group_names]
+        lo = np.array([max(self.lo(g), 1e-7) for g in self.group_names])
+        hi = np.array([self.hi(g) for g in self.group_names])
+        t0 = np.minimum(np.maximum(np.asarray(self.t0, dtype=np.float64), lo), hi)
+        y_lo, y_hi = self._y(lo), self._y(hi)
+        y = self._y(t0)
         cons = [{"type": "ineq", "fun": self.ks_constraints, "jac": self.ks_jac}]
         if self.f_min > 0.0:
             cons.append({"type": "ineq", "fun": self.f_constraint, "jac": self.f_jac})
-        _log("SLSQP from %s mm" % ", ".join("%.3g" % v for v in x0))
-        res = minimize(self.objective, x0, jac=self.objective_grad, method="SLSQP", bounds=bounds, constraints=cons,
-                       options={"maxiter": max_iter, "ftol": ftol, "disp": True})
-        final = self.evaluate(res.x * 1e-3, label="final")
-        worst = max((k["value"] for k in final["ks"]), default=0.0)
-        f_ok = not np.isfinite(final["f1"]) or final["f1"] >= self.f_min * (1.0 - 1e-3)
-        if self.best is not None and (worst > self.ks_limit * (1.0 + 1e-3) or not f_ok or self.best["mass"] < final["mass"]):
+        _log("SLSQP in log thicknesses from %s mm (move limit %.0f%% per box, restoration %s)"
+             % (", ".join("%.3g" % v for v in 1e3 * t0), 100 * move_limit, "on" if restore else "off"))
+        phases = []
+        iters_left = int(max_iter)
+        delta = float(np.log1p(move_limit))
+        delta_max = float(np.log(2.0))
+
+        def box(center, d):
+            return [(float(max(a, c - d)), float(min(b, c + d))) for a, b, c in zip(y_lo, y_hi, center)]
+
+        def record(name, res, d):
+            phases.append({"phase": name, "status": int(res.status), "message": str(res.message), "nit": int(res.nit),
+                           "box_fraction": float(np.expm1(d))})
+            _log("  %s: %s (status %d, %d iteration(s))" % (name, res.message, res.status, res.nit))
+
+        start = self.evaluate(t0, label="start")
+        res = None
+        if restore and not self._is_feasible(start) and iters_left > 0:
+            # Drive the squared constraint violation to zero (violation /
+            # violation_grad: bounds only, so the subproblem is always
+            # feasible), in widening boxes re-centred on each round's result.
+            # Two earlier forms failed on the 0.3 mm start of 2026-12-08: one
+            # box of 40% sat on its edge, and "nearest point under the real
+            # constraints" re-evaluated one point 15 times because the
+            # linearised inequalities could not be met inside the box. At most
+            # half the iteration budget.
+            # Short rounds (3 iterations) in the widest box, re-centred each
+            # time, for as long as the point is infeasible: a long round sat
+            # on the box edge for its whole budget and the widening never
+            # happened. The mass phase is pointless on an infeasible point, so
+            # restoration may use the whole budget if it has to.
+            d = delta_max
+            current = start
+            round_r = 0
+            while iters_left > 0 and not self._is_feasible(current) and round_r < 8:
+                round_r += 1
+                res = minimize(self.violation, y, jac=self.violation_grad, method="SLSQP",
+                               bounds=box(y, d), options={"maxiter": min(iters_left, 3), "ftol": 1e-10, "disp": False})
+                record("restoration %d" % round_r, res, d)
+                iters_left -= max(int(res.nit), 1)
+                y = np.asarray(res.x, dtype=np.float64)
+                current = self.evaluate(self._t(y))
+            if not self._is_feasible(current):
+                _log("  restoration did not reach feasibility within the budget (worst KS %.3f, f1 %.3f Hz): no mass phase"
+                     % (max((k["value"] for k in current["ks"]), default=0.0), current["f1"]))
+                iters_left = 0
+        rounds = 0
+        while iters_left > 0 and rounds < 6:
+            rounds += 1
+            b = box(y, delta)
+            res = minimize(self.objective, y, jac=self.objective_grad, method="SLSQP", bounds=b, constraints=cons,
+                           options={"maxiter": iters_left, "ftol": ftol, "disp": False})
+            record("mass, box %d" % rounds, res, delta)
+            iters_left -= max(int(res.nit), 1)
+            y_new = np.asarray(res.x, dtype=np.float64)
+            # pressing on the box (not on a true bound) means the step wanted to be
+            # longer: re-centre, widen, continue
+            pressing = any(abs(v - edge) < 1e-9 and abs(edge - true) > 1e-9
+                           for v, (lo_b, hi_b), lo_t, hi_t in zip(y_new, b, y_lo, y_hi) for edge, true in ((lo_b, lo_t), (hi_b, hi_t)))
+            y = y_new
+            if not pressing:
+                break
+            delta = min(delta * 1.5, delta_max)
+        final = self.evaluate(self._t(y), label="final")
+        if self.best is not None and (not self._is_feasible(final) or self.best["mass"] < final["mass"]):
+            worst = max((k["value"] for k in final["ks"]), default=0.0)
             _log("SLSQP's last point: worst KS %.4f, f1 %.3f Hz at %.4f kg; reporting the best feasible iterate instead (%.4f kg)" % (worst, final["f1"], final["mass"], self.best["mass"]))
             final = self.evaluate(np.array(self.best["thicknesses"]), label="best feasible")
+        # the summary carries the LAST phase's status and the total iterations
+        res.nit = int(sum(p["nit"] for p in phases))
+        res.phases = phases
         return res, final
 
     def write(self, res, final):
@@ -333,14 +474,17 @@ class MultiCaseSizing:
             "worst_ks": worst["value"], "worst_component": worst["component"], "worst_job": worst["job"],
             "f1": final["f1"], "frequencies": final["frequencies"], "f1_baseline": base["f1"],
             "per_job": per_job, "ks": [{"job": k["job"], "component": k["component"], "value": k["value"]} for k in final["ks"]],
-            "slsqp": {"status": int(res.status), "message": str(res.message), "nit": int(res.nit), "success": bool(res.success)},
+            "slsqp": {"status": int(res.status), "message": str(res.message), "nit": int(res.nit), "success": bool(res.success),
+                      "variables": "log thickness", "phases": getattr(res, "phases", [])},
             "evaluations": len(self.history), "seconds": sum(h["seconds"] for h in self.history),
             "warnings": final["warnings"], "balanced": final["balanced"],
         }
         with open(os.path.join(self.out_dir, "sizing.json"), "w", encoding="utf-8") as f:
             json.dump(out, f, indent=1)
         lines = ["multi-case sizing: %d job(s), KS <= %g, f1 >= %g Hz" % (len(self.jobs), self.ks_limit, self.f_min),
-                 "SLSQP: %s (status %d, %d iterations, %d evaluations)" % (res.message, res.status, res.nit, len(self.history)),
+                 "SLSQP: %s (status %d, %d iterations, %d evaluations; log thicknesses, %d phase(s): %s)" % (
+                     res.message, res.status, res.nit, len(self.history), len(getattr(res, "phases", [])),
+                     "; ".join("%s -> status %d in %d" % (p["phase"], p["status"], p["nit"]) for p in getattr(res, "phases", []))),
                  "mass %.4f kg -> %.4f kg (%+.2f%%); worst KS %.4f (%s, job %d); f1 %.3f -> %.3f Hz; %s" % (
                      base["mass"], final["mass"], 100 * (final["mass"] / base["mass"] - 1), worst["value"], str(worst["component"]).replace("BoolOp 1 / ", ""), worst["job"],
                      base["f1"], final["f1"], "FEASIBLE" if feasible else "NOT FEASIBLE"),
@@ -362,6 +506,7 @@ def main(argv):
         return 2
     jobs, groups_path, out_dir, start_path = [], None, None, None
     ks_limit, f_min, modes_job, n_modes, t_min, t_max, max_iter, ftol, workers = 1.0, 6.0, 0, 3, 0.0003, 0.01, 15, 1e-4, 0
+    move_limit, restore = 0.2, True
     while args:
         a = args.pop(0)
         if a == "--jobs":
@@ -391,6 +536,10 @@ def main(argv):
             ftol = float(args.pop(0))
         elif a == "--workers":
             workers = int(args.pop(0))   # 0: one per job, capped at the core count; 1: serial
+        elif a == "--move-limit":
+            move_limit = float(args.pop(0))   # the first box, as a fraction of each thickness (0.2 = 20%)
+        elif a == "--no-restore":
+            restore = False
         else:
             raise SystemExit("unknown option %s" % a)
     if not jobs or not groups_path or not out_dir:
@@ -403,7 +552,7 @@ def main(argv):
             start = json.load(f)
     s = MultiCaseSizing(jobs, groups, out_dir, ks_limit, f_min, modes_job, n_modes, t_min, t_max, start, workers=workers)
     try:
-        res, final = s.run(max_iter, ftol)
+        res, final = s.run(max_iter, ftol, move_limit=move_limit, restore=restore)
         s.write(res, final)
     finally:
         if s.pool is not None:
