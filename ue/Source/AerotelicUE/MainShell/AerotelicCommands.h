@@ -36,6 +36,8 @@ public:
 	// Model > Optimization (2026-12-03): which design variables the range
 	// optimiser may change, and each one's min/max/baseline.
 	TSharedPtr<FUICommandInfo> Optimization;
+	// Model > Agent (2026-12-08): the language-model agents in a chat window.
+	TSharedPtr<FUICommandInfo> Agent;
 
 	// Analysis
 	TSharedPtr<FUICommandInfo> MassProperties;

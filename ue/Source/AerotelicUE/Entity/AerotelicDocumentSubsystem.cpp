@@ -1580,6 +1580,49 @@ AAerotelicEntityActor* UAerotelicDocumentSubsystem::AddWing(const FString& Planf
 	}
 }
 
+AAerotelicEntityActor* UAerotelicDocumentSubsystem::AddEntityFromSpec(const ProjectEntity& Entity, FString& OutError)
+{
+	OutError.Empty();
+	try
+	{
+		std::unique_ptr<ISolidModel> Model = ModelFromEntitySpec(Entity.type, Entity.model);
+		if (Model == nullptr) { OutError = TEXT("the entity's model could not be built from its spec"); return nullptr; }
+		Model->mesh = Entity.mesh;
+		const FString Name = UniqueLabel(UTF8_TO_TCHAR(Entity.name.c_str()));
+		AAerotelicEntityActor* Actor = SpawnEntity(Entity.type, std::move(Model), Name);
+		if (Actor == nullptr) { OutError = TEXT("the entity could not be spawned"); return nullptr; }
+		Actor->ApplyPlacement(Entity.placement);
+		Actor->RefreshProxy();
+		if (!Actor->GetBuildError().IsEmpty()) OutError = Actor->GetBuildError();
+		{
+			FAerotelicMirrorPlane Plane;
+			Plane.Normal = FVector(Entity.mirror_normal[0], Entity.mirror_normal[1], Entity.mirror_normal[2]);
+			Plane.Offset = Entity.mirror_offset;
+			Actor->SetMirrorPlane(Plane, Entity.mirror);
+		}
+		if (Entity.color)
+		{
+			const auto& C = *Entity.color;
+			Actor->SetColorOverride(FLinearColor((float)C[0], (float)C[1], (float)C[2]));
+		}
+		if (Entity.hidden) Actor->SetEntityVisible(false);
+		ApplyProjectBodies(Actor, Entity.bodies, Entity.mass);
+		for (const ProjectBody& Body : Entity.bodies)
+		{
+			if (!Body.structure.IsSkin()) continue;
+			FString Err;
+			if (!GenerateBodyStructure(Actor, UTF8_TO_TCHAR(Body.name.c_str()), Err) && OutError.IsEmpty()) OutError = Err;
+		}
+		SetSelectedEntity(Actor);
+		return Actor;
+	}
+	catch (const std::exception& e)
+	{
+		OutError = UTF8_TO_TCHAR(e.what());
+		return nullptr;
+	}
+}
+
 AAerotelicEntityActor* UAerotelicDocumentSubsystem::AddFuselage()
 {
 	try

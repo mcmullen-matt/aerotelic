@@ -271,6 +271,17 @@ class Session:
         self.usage = {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
         self.cost = 0.0
         self.client = None
+        # An embedding host (agent_server.py, the application's Agent tab) sets
+        # this to receive events instead of console prints: on_event(kind, payload)
+        # with kinds "assistant" (text), "tool" (name, brief, error), "authored"
+        # (the author_wing result dict), "turn" (usage/cost).
+        self.on_event = None
+
+    def emit(self, kind, payload):
+        if self.on_event is not None:
+            self.on_event(kind, payload)
+            return True
+        return False
 
     def run(self, user_text):
         """One request from the user (the description, or a follow-up) to one submission."""
@@ -303,17 +314,22 @@ class Session:
             texts = [b.text for b in response.content if b.type == "text"]
             if texts:
                 final_text = "\n".join(texts)
-                print("\n" + final_text, flush=True)
+                if not self.emit("assistant", {"text": final_text}):
+                    print("\n" + final_text, flush=True)
             if not tool_uses:
                 break
             results = []
             for tu in tool_uses:
                 out, is_err = self.tools.call(tu.name, tu.input)
                 brief = ", ".join("%s=%s" % (k, (str(v)[:60] + "...") if len(str(v)) > 60 else str(v)) for k, v in (tu.input or {}).items() if k != "intent")
-                log("  %s(%s) -> %d chars%s" % (tu.name, brief, len(out), " ERROR" if is_err else ""))
+                if not self.emit("tool", {"name": tu.name, "brief": brief, "chars": len(out), "error": is_err}):
+                    log("  %s(%s) -> %d chars%s" % (tu.name, brief, len(out), " ERROR" if is_err else ""))
                 if tu.name == "author_wing" and not is_err:
                     try:
                         r = json.loads(out)
+                    except ValueError:
+                        r = None
+                    if r is not None and not self.emit("authored", r):
                         if r.get("ok"):
                             print(r["measurement"], flush=True)
                             for s in r.get("assumptions") or []:
@@ -323,17 +339,18 @@ class Session:
                         else:
                             for s in r.get("errors") or []:
                                 print("  error: " + s, flush=True)
-                    except ValueError:
-                        pass
                 results.append({"type": "tool_result", "tool_use_id": tu.id, "content": out, "is_error": is_err})
             self.messages.append({"role": "user", "content": results})
             if self.tools.submission is not None:
                 # let the model close with a sentence, then stop
                 break
         seconds = time.time() - t0
-        log("%.0f s, %d turn(s), tokens in %d (cache read %d) out %d, cost so far $%.3f" % (
-            seconds, turns, self.usage["input_tokens"] + self.usage["cache_read_input_tokens"] + self.usage["cache_creation_input_tokens"],
-            self.usage["cache_read_input_tokens"], self.usage["output_tokens"], self.cost))
+        turn = {"seconds": seconds, "turns": turns, "cost_usd": self.cost,
+                "tokens_in": self.usage["input_tokens"] + self.usage["cache_read_input_tokens"] + self.usage["cache_creation_input_tokens"],
+                "tokens_out": self.usage["output_tokens"]}
+        if not self.emit("turn", turn):
+            log("%.0f s, %d turn(s), tokens in %d (cache read %d) out %d, cost so far $%.3f" % (
+                seconds, turns, turn["tokens_in"], self.usage["cache_read_input_tokens"], self.usage["output_tokens"], self.cost))
         self.save_transcript()
         return self.tools.submission, final_text
 

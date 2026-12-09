@@ -19,6 +19,7 @@
 #include "Dialogs/MaterialLibraryDialog.h"
 #include "Dialogs/LoadCasesDialog.h"
 #include "Dialogs/OptimizationDialog.h"
+#include "Dialogs/AgentDialog.h"
 #include "Dialogs/StructuralFeaDialog.h"
 #include "Dialogs/TacsCheckDialog.h"
 #include "Dialogs/DustDialog.h"
@@ -454,6 +455,7 @@ void SAerotelicMainShell::BindCommands()
 	Commands->MapAction(C.MaterialLibrary, FExecuteAction::CreateLambda([this]() { ShowAerotelicMaterialLibraryDialog([this](const FText& T) { SetStatus(T); }); }));
 	Commands->MapAction(C.LoadCases, FExecuteAction::CreateLambda([this]() { ShowAerotelicLoadCasesDialog([this](const FText& T) { SetStatus(T); }); }));
 	Commands->MapAction(C.Optimization, FExecuteAction::CreateLambda([this]() { ShowAerotelicOptimizationDialog([this](const FText& T) { SetStatus(T); }); }));
+	Commands->MapAction(C.Agent, FExecuteAction::CreateLambda([this]() { ShowAerotelicAgentDialog([this](const FText& T) { SetStatus(T); }); }));
 
 	// Analysis
 	Commands->MapAction(C.MassProperties, FExecuteAction::CreateLambda([this]() { ShowAerotelicMassPropertiesDialog([this](const FText& T) { SetStatus(T); }); }));
@@ -613,6 +615,9 @@ void SAerotelicMainShell::FillModelMenu(FMenuBuilder& Menu)
 	// optimiser may change, with each one's min/max/baseline, saved as a
 	// sidecar JSON the driver reads with --config.
 	Menu.AddMenuEntry(C.Optimization);
+	// Model > Agent (2026-12-08): the wing author and the diagnostician in a
+	// chat window (Dialogs/AgentDialog.h).
+	Menu.AddMenuEntry(C.Agent);
 	Menu.AddMenuSeparator();
 	// Model > Units: length and mass chosen separately, time fixed. A
 	// radio per unit, reading the document each time the menu opens.

@@ -1723,3 +1723,33 @@ the same planform with NACA 3410 (closed), kept the SC(2) and reported the open 
 OPEN: in-app Author... entry; a blunt-TE .dat section does not loft a closed body (close the TE on import or in the
 authoring); the measure commandlet's 113 s for a lone wing; sessions are a jsonl, not the diagnostician's episode DB.
 State: all built and tested in the working copy (core Release, UE editor target); nothing deployed to the snapshot.
+
+### 2026-12-08 (night) -- the AGENT WINDOW (Model > Agent...): the agents inside the application
+
+Matt: "Build the in-app version of the command line interface." (Earlier: "Where is the chat interface within the
+app?" -- there was none.) Built as a modeless window, not a dock tab (the right column's dock is a single-tab layout
+with tear-off special cases; a window is what every other tool uses).
+- ue/tools/agent_server.py: the agents as a child process; JSON lines in (user / answer / stop) and out (ready,
+  assistant, tool, log, authored, question, submission, report, turn, error, bye); stdout is captured so every print
+  becomes a log event; stdin read on a thread; author mode wraps wing_author.Session with on_event hooks (added to
+  wing_author.py) and an ask_user that waits for the answer line; diagnose mode runs diagnose.diagnose per message.
+- Dialogs/AgentDialog.h/.cpp: ShowAerotelicAgentDialog(Status, Mode, RunFolder): mode radios, run folder box, model
+  combo (opus-5 / sonnet-5), Start/Stop, SScrollBox transcript (colour per role, mono for logs, ScrollToEnd),
+  SMultiLineEditableTextBox (Enter sends), status line with the session cost. FBridge: CreatePipe x2 (the second with
+  bWritePipeLocal for the child's stdin), CreateProc(..., OutWrite, InRead, OutWrite), 0.1 s ticker pumping ReadPipe
+  and splitting lines, WritePipe for sending; Stop writes {"type":"stop"} then TerminateProc(tree). FIRST use of
+  WritePipe/child stdin in the repo. The python: AEROTELIC_AGENT_PYTHON, else ..\..\aerotelic_opt\diag_venv, else
+  AerotelicMeshLib::FindPython. GOTCHA: the GetEnvironmentVariable macro (#undef as the Optimization dialog does).
+- UAerotelicDocumentSubsystem::AddEntityFromSpec(ProjectEntity, OutError): OpenProjectPath's per-entity path for one
+  entity (ModelFromEntitySpec, mesh, UniqueLabel, SpawnEntity, placement, mirror, colour, hidden, ApplyProjectBodies,
+  GenerateBodyStructure for each skin, SetSelectedEntity). The submission's wing_N.yaml goes through it.
+- Model menu: Agent... (AerotelicCommands Agent); Optimization dialog: Diagnose... button -> the window in diagnose
+  mode on the run's output folder.
+PIPE TEST (scripted client, no GUI): first run failed (replacement ask_user had no docstring; definitions() builds
+tool descriptions from docstrings); second run STALLED at zero CPU -- faulthandler stacks (AEROTELIC_AGENT_STACKS=<s>)
+showed `import matplotlib` blocked while loading numpy's native library with the stdin thread alive (OpenBLAS thread
+pool at DLL load); FIXED by importing numpy + matplotlib on the main thread before the reader thread, with
+OPENBLAS_NUM_THREADS=1. Third run: ready -> author_wing -> question (answered over the pipe) -> submit_wing ->
+submission -> bye; 20 s, $0.08. The editor target builds. The window was NOT hand-driven (Matt's session owns the
+screen); to try it: close the snapshot app, refresh_snapshot.bat, run_aerotelic_snapshot.bat, Model > Agent...
+OPEN: diagnose mode is one diagnosis per message; a Window menu / dock tab if Matt prefers it docked.

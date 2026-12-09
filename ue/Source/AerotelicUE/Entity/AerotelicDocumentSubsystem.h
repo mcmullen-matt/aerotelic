@@ -159,6 +159,13 @@ public:
 	TArray<std::shared_ptr<aerotelic::Airfoil>> GatherProjectAirfoils() const;
 
 	AAerotelicEntityActor* AddWing(const FString& PlanformMode);
+	// An entity from a project-file spec (2026-12-08, the Agent window's
+	// accepted wing): built, placed, its bodies' structure applied and the
+	// skins' layers generated, selected -- the OpenProjectPath per-entity
+	// path for one entity into the open document. The name is made unique.
+	// Null with OutError when the model cannot be built; a build or
+	// generation problem of a spawned entity is reported in OutError too.
+	AAerotelicEntityActor* AddEntityFromSpec(const aerotelic::project_yaml::ProjectEntity& Entity, FString& OutError);
 	AAerotelicEntityActor* AddFuselage();
 	AAerotelicEntityActor* AddNacelle();
 	AAerotelicEntityActor* AddLoftedNacelle();

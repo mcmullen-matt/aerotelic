@@ -4822,9 +4822,40 @@ above in one authoring call, 25 s, $0.08 (Opus 5), aspect ratio measured
 sections 0.130 / 0.060. `wing_author.bat tools` exercises the tools
 without a model or a key.
 
-**What it cannot do yet.** The in-application entry (an Author... button
-beside Diagnose...) is not built; it is a command line. A wing is placed at
-the origin; placement and anchors are the Transform dialog's. Twist and
-dihedral are linear or a given polyline; no spanwise camber or thickness
-law beyond the section blend. Nothing here evaluates a section above Mach
-0.3.
+**In the application: Model > Agent... (2026-12-08 late).** A chat window
+(`Dialogs/AgentDialog.cpp`) over the same agents: a transcript, an input
+box (Enter sends, Shift+Enter breaks a line), two modes -- Author a wing,
+Diagnose a run (the run folder defaults to the Optimization dialog's
+output; that dialog's new Diagnose... button opens the window on it) -- a
+model choice, Start and Stop. The window launches
+`tools/agent_server.py` as a child process with pipes on both ends and
+exchanges JSON lines: the server emits `ready`, `assistant`, `tool`, `log`
+(every print the tools make, so the stream stays parseable), `authored`
+(the measurement, assumptions and notes), `question` (the agent asks; the
+next thing typed is the answer), `submission`, `report` (a diagnosis), `turn`
+(the running cost) and `error`; the window sends `user`, `answer` and
+`stop`. Nothing in the repository wrote to a child's stdin before this; the
+pump is a 0.1 s ticker over `FPlatformProcess::ReadPipe`. An accepted wing
+is added to the open document at once through the new
+`UAerotelicDocumentSubsystem::AddEntityFromSpec` (the per-entity path of
+OpenProjectPath for one entity: built, placed, bodies' skins applied and
+their layers generated, selected), so it appears in the scene tree and the
+3D view under a unique name; a follow-up typed into the same window
+changes it and adds the revision. The python is the diagnostic venv's
+(`AEROTELIC_AGENT_PYTHON`, else `..\..\aerotelic_opt\diag_venv` beside the
+repository); without the Anthropic SDK the server says so in the
+transcript. Two things the first pipe test taught: the tool definitions
+are built from docstrings, so a replacement `ask_user` needs one; and with
+the stdin reader thread alive, `import matplotlib` deadlocked at zero CPU
+while Windows loaded numpy's native library (OpenBLAS starting its thread
+pool at load), so the server imports numpy and matplotlib on the main
+thread before that thread exists, with `OPENBLAS_NUM_THREADS=1`. Verified
+over the pipes with a scripted client (ready, author, question, answer,
+submission, exit; $0.08); the window itself was not hand-driven.
+
+**What it cannot do yet.** A wing is placed at the origin; placement and
+anchors are the Transform dialog's. Twist and dihedral are linear or a
+given polyline; no spanwise camber or thickness law beyond the section
+blend. Nothing here evaluates a section above Mach 0.3. The diagnose mode
+runs one diagnosis per message (each a new episode) rather than a
+continuing conversation.
