@@ -210,6 +210,26 @@ def build_tools(bridge, session_dir):
         return text_result(wing_measure.summary(m))
     tools.append(panel_check)
 
+    @tool("airfoil_library", "Search and rank the Selig airfoil library the application caches (1,600+ UIUC sections, each measured: max thickness ratio and its chord station, max camber, trailing-edge gap -- 'sharp' means the file closes, which the loft needs). Filter by a name fragment, a thickness range (fractions, e.g. 0.15 to 0.25), sharp only; sort by thickness (default), camber or name. Returns the matching count and the top rows with the .dat path stems.",
+          schema({"query": ("string", "a name fragment, e.g. 'naca 64', 'goe', 'sc2'"), "min_tc": ("number", "minimum t/c as a fraction"), "max_tc": ("number", "maximum t/c as a fraction"),
+                  "sharp_only": ("boolean", "only sections whose trailing edge closes exactly"), "sort": ("string", "thickness | camber | name"), "limit": ("integer", "rows to return (default 20)")}))
+    async def airfoil_library(args):
+        import airfoil_library as al
+        def go():
+            secs = al.scan()
+            if not secs:
+                return None
+            total, rows = al.select(secs, args.get("query"), args.get("min_tc"), args.get("max_tc"), bool(args.get("sharp_only")), args.get("sort") or "thickness", args.get("limit") or 20)
+            return "%d of %d sections match; showing %d\n%s" % (total, len(secs), len(rows), al.format_rows(rows))
+        try:
+            text = await asyncio.get_running_loop().run_in_executor(None, go)
+        except Exception as e:  # noqa: BLE001
+            return error_result("%s: %s" % (type(e).__name__, e))
+        if text is None:
+            return error_result("the Selig library is not downloaded (Airfoil browser > Download in the application)")
+        return text_result(text)
+    tools.append(airfoil_library)
+
     # ---- live scene (answered by the window) ----
     def app_tool(name, description, props=None, required=(), write=False):
         @tool(name, description + ("" if not write else " CHANGES THE SCENE: confirm with the designer first."), schema(props or {}, required))

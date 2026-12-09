@@ -20,4 +20,5 @@
 // (AEROTELIC_AGENT_PYTHON, else ..\..\aerotelic_opt\diag_venv relative to the
 // ue folder, else the WingDesigner interpreter, which then reports that the
 // Anthropic SDK is missing). The API key as the tools find it.
-void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FString& Mode = TEXT("author"), const FString& RunFolder = FString());
+// `Mode` is "general" (the default: the general assistant), "author" or "diagnose".
+void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FString& Mode = TEXT("general"), const FString& RunFolder = FString());

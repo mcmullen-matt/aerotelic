@@ -1799,3 +1799,23 @@ current application to the AI agent?" Both agreed and built.
   git.exe path ran without a prompt, 8 s, $0.09. The window itself was not hand-driven.
 OPEN: running analyses (trim, FEA) from the agent; GUI driving; resumable sessions; a Window menu/dock tab if wanted.
 To try: close the snapshot app, refresh_snapshot.bat, run_aerotelic_snapshot.bat, Model > Agent... (General).
+
+### 2026-12-09 (afternoon) -- the in-app agent answered "garbage": wrong default mode; airfoil_library tool
+
+Matt asked the in-app agent for the 5 thickest sections in the airfoil library and got garbage (the same question to
+me, answered by scanning the Selig cache, was right). Diagnosis from the snapshot's logs: every launch of the Agent
+window ran `agent_server.py --mode author` -- ShowAerotelicAgentDialog's DEFAULT ARGUMENT was still "author" and the
+menu passed nothing, so my "General by default" (the FAgent member) was overridden a line later; his question went
+to the wing-author agent (briefing + tools about building a wing). No General session existed on disk. Also the
+general briefing never said where the airfoil library lives. FIXED: header default + menu call = "general"; the
+author briefing refuses off-topic requests and points at General; new ue/tools/airfoil_library.py (scan of the
+Selig cache: t/c, its station, camber, TE gap, sharp, cached beside the index as library_measured.json; CLI with
+--min/--max/--sharp/--query/--sort) exposed as the general agent's `airfoil_library` tool and described in the
+briefing. Scripted test of Matt's question in General mode: one tool call, the right five (FX 79-W-660A 66.4% ...
+E863 35.7%) with the trailing-edge-gap warning volunteered, 8.5 s, $0.19 on Sonnet. Build Succeeded. Matt must
+refresh the snapshot again (its DLL and agent_general.py predate these fixes).
+Earlier today, also for Matt: the five thickest / the 15-25% band (351 sections, list in %TEMP%) / sharp ~20%
+sections (29; GOE 460 symmetric 20.5% the like-for-like swap for the 0012) / my_drone.yaml's GOE 383 swap builds
+OPEN bodies because the pasted curve's end poles sit at y = +-0.0016 (open TE): close the four poles (verified on a
+copy: all bodies closed) or re-import; parked item 13b (close small TE gaps on import) is the durable fix; where
+aluminium is used in my_drone.yaml: cowlings (0.75 mm skins) and propeller spinners/blades only, the rest CFRP/GFRP.
