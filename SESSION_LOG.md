@@ -1830,3 +1830,18 @@ diagnose_run are tools it chooses, reading the specialist briefings on demand. S
 InitialMessage): the Optimization dialog's Diagnose... button seeds "Diagnose the optimisation run at <folder>..."
 into the input box (an open window gets it too, via a weak pointer to the input). wing_author.bat / diagnose.bat
 and agent_server.py --mode author|diagnose stay for scripts and tests. Build Succeeded. Snapshot refresh is Matt's.
+
+### 2026-12-10 -- Section plane "does not work" in the snapshot: missing materials
+
+Matt: the cross-sectional view mode does not work on the current my_drone. Not the project: the snapshot's log says
+"/Game/Materials/M_AerotelicSurface not found (run setup_materials.bat); bodies use BasicShapeMaterial" -- the section
+cut is a clip plane (ClipPoint/ClipNormal) inside that material (AerotelicMaterialSetupCommandlet AddClipPlane), so
+with the fallback material nothing is cut; View > Surface and the edge styles are dead for the same reason, on any
+project. Cause: refresh_snapshot.bat never copied Content\Materials (its comment "Content is empty" predates the
+materials of 2026-11-07), so the snapshot has had no materials since it was made on 11-09. FIXED: the script now
+copies Content\Materials (and says so if setup_materials.bat has not been run). Matt: close the app, refresh, run.
+Also today, for Matt: electric Breguet ranges over all runs (281 feasible = sized AND penalty 0; best comparable run
+optimization11 eval 143 at 195.8 km; the 12-03 range_opt run's 28 L/D is an older model and not comparable); the
+1.45 kg between optimization11's and opt10's bests is all structure -- 0.3 vs 0.2 mm floors, and the fuselage skin at
+0.95 mm vs 0.51 because optimization11's fuselage has no longerons (opt10: four at around 0.125/0.375/0.625/0.875,
+full length, ~32 mm deep, 0.2 mm, 90 g total) so the 6 Hz mode had to be carried by the skin (+1.3 kg).
