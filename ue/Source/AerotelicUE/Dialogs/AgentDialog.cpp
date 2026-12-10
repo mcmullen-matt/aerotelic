@@ -53,6 +53,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogAerotelicAgent, Log, All);
 namespace
 {
 	TWeakPtr<SWindow> GWindow;
+	TWeakPtr<SMultiLineEditableTextBox> GInput;   // to pre-fill a request into an open window
 
 	const FLinearColor kUser(0.85f, 0.92f, 1.0f);
 	const FLinearColor kAssistant(0.95f, 0.95f, 0.95f);
@@ -95,8 +96,7 @@ namespace
 	struct FAgent : public TSharedFromThis<FAgent>
 	{
 		TFunction<void(const FText&)> Status;
-		FString Mode = TEXT("general");
-		FString RunFolder;
+		const FString Mode = TEXT("general");   // one assistant; the narrow agents are its tools
 		TArray<TSharedPtr<FString>> Models;
 		TSharedPtr<FString> ModelChoice;
 
@@ -104,8 +104,6 @@ namespace
 		TSharedPtr<SVerticalBox> Rows;
 		TSharedPtr<SMultiLineEditableTextBox> Input;
 		TSharedPtr<STextBlock> StatusText;
-		TSharedPtr<SEditableTextBox> RunBox;
-		TSharedPtr<SCheckBox> DiagnoseCheck;
 
 		FProcHandle Proc;
 		void* OutRead = nullptr;   // the child's stdout, our end
@@ -148,12 +146,7 @@ namespace
 			if (Python.IsEmpty()) { Row(TEXT("No python interpreter was found (set AEROTELIC_AGENT_PYTHON to the diagnostic venv's python.exe)."), kBad); return false; }
 			const FString Server = FPaths::Combine(ToolsDir(), TEXT("agent_server.py"));
 			if (!FPaths::FileExists(Server)) { Row(TEXT("tools/agent_server.py was not found at ") + Server, kBad); return false; }
-			FString Params = FString::Printf(TEXT("-u \"%s\" --mode %s --model %s --hosted"), *Server, *Mode, ModelChoice.IsValid() ? **ModelChoice : TEXT("claude-opus-5"));
-			if (Mode == TEXT("diagnose"))
-			{
-				if (RunFolder.IsEmpty()) { Row(TEXT("Give the run folder to diagnose (the Optimization dialog's output folder)."), kBad); return false; }
-				Params += FString::Printf(TEXT(" --run \"%s\""), *FPaths::ConvertRelativePathToFull(RunFolder));
-			}
+			const FString Params = FString::Printf(TEXT("-u \"%s\" --mode %s --model %s --hosted"), *Server, *Mode, ModelChoice.IsValid() ? **ModelChoice : TEXT("claude-opus-5"));
 			FPlatformProcess::CreatePipe(OutRead, OutWrite);
 			FPlatformProcess::CreatePipe(InRead, InWrite, /*bWritePipeLocal*/ true);
 			Proc = FPlatformProcess::CreateProc(*Python, *Params, /*bLaunchDetached*/ false, /*bLaunchHidden*/ true, /*bLaunchReallyHidden*/ true,
@@ -268,9 +261,7 @@ namespace
 				bReady = true;
 				SessionDir = Str(O, TEXT("session"));
 				SetStatus(FString::Printf(TEXT("ready (%s, %s)"), *Str(O, TEXT("mode")), *Str(O, TEXT("model"))));
-				Row(Mode == TEXT("author") ? TEXT("Describe the wing. The agent builds it, measures it, and adds the accepted wing to the scene; follow-ups change it.")
-					: Mode == TEXT("diagnose") ? TEXT("Ask about the run (or send an empty line for the default question). Each message is one diagnosis.")
-					: TEXT("Ask anything about Aerotelic, the code, a project or a run; it can see this scene, read the repository and run the tools. Changes to files or the scene ask first."), kTool);
+				Row(TEXT("Ready."), kTool);
 				for (const FString& Q : Queued) SendText(Q);
 				Queued.Empty();
 			}
@@ -374,7 +365,7 @@ namespace
 			if (!Input.IsValid()) return;
 			FString Text = Input->GetText().ToString();
 			Text.TrimStartAndEndInline();
-			if (Text.IsEmpty() && Mode != TEXT("diagnose")) return;
+			if (Text.IsEmpty()) return;
 			Input->SetText(FText::GetEmpty());
 			SendText(Text);
 		}
@@ -647,20 +638,21 @@ namespace
 
 }
 
-void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FString& Mode, const FString& RunFolder)
+void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FString& InitialMessage)
 {
 	if (TSharedPtr<SWindow> Existing = GWindow.Pin())
 	{
 		Existing->BringToFront();
 		FSlateApplication::Get().SetKeyboardFocus(Existing);
+		if (!InitialMessage.IsEmpty() && GInput.IsValid())
+		{
+			GInput.Pin()->SetText(FText::FromString(InitialMessage));
+			FSlateApplication::Get().SetKeyboardFocus(GInput.Pin());
+		}
 		return;
 	}
 	TSharedRef<FAgent> A = MakeShared<FAgent>();
 	A->Status = Status;
-	A->Mode = Mode == TEXT("diagnose") ? TEXT("diagnose") : Mode == TEXT("author") ? TEXT("author") : TEXT("general");
-	A->RunFolder = RunFolder;
-	if (A->RunFolder.IsEmpty())
-		if (UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get()) A->RunFolder = Doc->OptimizationOutDir();
 	A->Models = { MakeShared<FString>(TEXT("claude-opus-5")), MakeShared<FString>(TEXT("claude-sonnet-5")) };
 	A->ModelChoice = A->Models[0];
 
@@ -676,38 +668,12 @@ void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FStrin
 		SNew(SBorder).Padding(10)
 		[
 			SNew(SVerticalBox)
-			// the mode row
+			// the top row: the model, Start (restart), Stop
 			+ SVerticalBox::Slot().AutoHeight().Padding(0, 0, 0, 6)
 			[
 				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 10, 0)
-				[
-					SNew(SCheckBox).Style(FCoreStyle::Get(), "RadioButton")
-					.IsChecked_Lambda([A]() { return A->Mode == TEXT("general") ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-					.OnCheckStateChanged_Lambda([A](ECheckBoxState S) { if (S == ECheckBoxState::Checked) A->Mode = TEXT("general"); })
-					[ SNew(STextBlock).Text(LOCTEXT("ModeGeneral", "General")) ]
-				]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 10, 0)
-				[
-					SNew(SCheckBox).Style(FCoreStyle::Get(), "RadioButton")
-					.IsChecked_Lambda([A]() { return A->Mode == TEXT("author") ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-					.OnCheckStateChanged_Lambda([A](ECheckBoxState S) { if (S == ECheckBoxState::Checked) A->Mode = TEXT("author"); })
-					[ SNew(STextBlock).Text(LOCTEXT("ModeAuthor", "Author a wing")) ]
-				]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 10, 0)
-				[
-					SNew(SCheckBox).Style(FCoreStyle::Get(), "RadioButton")
-					.IsChecked_Lambda([A]() { return A->Mode == TEXT("diagnose") ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-					.OnCheckStateChanged_Lambda([A](ECheckBoxState S) { if (S == ECheckBoxState::Checked) A->Mode = TEXT("diagnose"); })
-					[ SNew(STextBlock).Text(LOCTEXT("ModeDiagnose", "Diagnose a run")) ]
-				]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 4, 0) [ SNew(STextBlock).Text(LOCTEXT("RunLabel", "run folder:")) ]
 				+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(0, 0, 10, 0)
-				[
-					SAssignNew(A->RunBox, SEditableTextBox).Text(FText::FromString(A->RunFolder))
-					.IsEnabled_Lambda([A]() { return A->Mode == TEXT("diagnose"); })
-					.OnTextCommitted_Lambda([A](const FText& T, ETextCommit::Type) { A->RunFolder = T.ToString().TrimStartAndEnd(); })
-				]
+				[ SNew(STextBlock).AutoWrapText(true).ColorAndOpacity(FSlateColor(kTool)).Text(LOCTEXT("Blurb", "The Aerotelic assistant: ask anything about the application, the code, a project or a run. It sees this scene, reads the repository and runs the tools; a change to a file or the scene asks first.")) ]
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0, 0, 10, 0)
 				[
 					SNew(SComboBox<TSharedPtr<FString>>).OptionsSource(&A->Models).InitiallySelectedItem(A->ModelChoice)
@@ -716,7 +682,7 @@ void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FStrin
 					[ SNew(STextBlock).Text_Lambda([A]() { return FText::FromString(A->ModelChoice.IsValid() ? *A->ModelChoice : TEXT("")); }) ]
 				]
 				+ SHorizontalBox::Slot().AutoWidth().Padding(0, 0, 6, 0)
-				[ SNew(SButton).Text(LOCTEXT("Start", "Start")).ToolTipText(LOCTEXT("StartTip", "Start (or restart) the agent in the chosen mode")).OnClicked_Lambda([A]() { if (A->RunBox.IsValid()) A->RunFolder = A->RunBox->GetText().ToString().TrimStartAndEnd(); A->Start(); return FReply::Handled(); }) ]
+				[ SNew(SButton).Text(LOCTEXT("Start", "Restart")).ToolTipText(LOCTEXT("StartTip", "Start the assistant afresh (a new session, the chosen model)")).OnClicked_Lambda([A]() { A->Start(); return FReply::Handled(); }) ]
 				+ SHorizontalBox::Slot().AutoWidth()
 				[ SNew(SButton).Text(LOCTEXT("Stop", "Stop")).OnClicked_Lambda([A]() { A->Stop(false); return FReply::Handled(); }) ]
 			]
@@ -738,7 +704,7 @@ void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FStrin
 					SNew(SBox).HeightOverride(72)
 					[
 						SAssignNew(A->Input, SMultiLineEditableTextBox).AutoWrapText(true)
-						.HintText(LOCTEXT("InputHint", "Describe the wing, answer the agent, or ask for a change -- Enter sends, Shift+Enter for a new line"))
+						.HintText(LOCTEXT("InputHint", "Ask, answer, or request -- Enter sends, Shift+Enter for a new line"))
 						.OnKeyDownHandler_Lambda([A](const FGeometry&, const FKeyEvent& E) -> FReply
 						{
 							if (E.GetKey() == EKeys::Enter && !E.IsShiftDown()) { A->SendFromInput(); return FReply::Handled(); }
@@ -750,7 +716,7 @@ void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FStrin
 				[ SNew(SButton).Text(LOCTEXT("Send", "Send")).IsEnabled_Lambda([A]() { return !A->bBusy; }).OnClicked_Lambda([A]() { A->SendFromInput(); return FReply::Handled(); }) ]
 			]
 			+ SVerticalBox::Slot().AutoHeight()
-			[ SAssignNew(A->StatusText, STextBlock).AutoWrapText(true).ColorAndOpacity(FSlateColor(FLinearColor(0.8f, 0.9f, 0.8f))).Text(LOCTEXT("Idle", "not started -- type a message or press Start")) ]
+			[ SAssignNew(A->StatusText, STextBlock).AutoWrapText(true).ColorAndOpacity(FSlateColor(FLinearColor(0.8f, 0.9f, 0.8f))).Text(LOCTEXT("Idle", "not started")) ]
 		]);
 
 	Window->SetOnWindowClosed(FOnWindowClosed::CreateLambda([A](const TSharedRef<SWindow>&)
@@ -760,11 +726,12 @@ void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FStrin
 		A->Scroll.Reset();
 		A->Input.Reset();
 		A->StatusText.Reset();
-		A->RunBox.Reset();
 	}));
 	GWindow = Window;
+	GInput = A->Input;
 	ShowAerotelicDialogWindow(Window, Size);
 	A->Start();
+	if (!InitialMessage.IsEmpty() && A->Input.IsValid()) A->Input->SetText(FText::FromString(InitialMessage));
 	if (A->Input.IsValid()) FSlateApplication::Get().SetKeyboardFocus(A->Input);
 }
 

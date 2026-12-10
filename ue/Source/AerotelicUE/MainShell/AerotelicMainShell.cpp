@@ -455,7 +455,7 @@ void SAerotelicMainShell::BindCommands()
 	Commands->MapAction(C.MaterialLibrary, FExecuteAction::CreateLambda([this]() { ShowAerotelicMaterialLibraryDialog([this](const FText& T) { SetStatus(T); }); }));
 	Commands->MapAction(C.LoadCases, FExecuteAction::CreateLambda([this]() { ShowAerotelicLoadCasesDialog([this](const FText& T) { SetStatus(T); }); }));
 	Commands->MapAction(C.Optimization, FExecuteAction::CreateLambda([this]() { ShowAerotelicOptimizationDialog([this](const FText& T) { SetStatus(T); }); }));
-	Commands->MapAction(C.Agent, FExecuteAction::CreateLambda([this]() { ShowAerotelicAgentDialog([this](const FText& T) { SetStatus(T); }, TEXT("general")); }));
+	Commands->MapAction(C.Agent, FExecuteAction::CreateLambda([this]() { ShowAerotelicAgentDialog([this](const FText& T) { SetStatus(T); }); }));
 
 	// Analysis
 	Commands->MapAction(C.MassProperties, FExecuteAction::CreateLambda([this]() { ShowAerotelicMassPropertiesDialog([this](const FText& T) { SetStatus(T); }); }));

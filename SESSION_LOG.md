@@ -1819,3 +1819,14 @@ sections (29; GOE 460 symmetric 20.5% the like-for-like swap for the 0012) / my_
 OPEN bodies because the pasted curve's end poles sit at y = +-0.0016 (open TE): close the four poles (verified on a
 copy: all bodies closed) or re-import; parked item 13b (close small TE gaps on import) is the durable fix; where
 aluminium is used in my_drone.yaml: cowlings (0.75 mm skins) and propeller spinners/blades only, the rest CFRP/GFRP.
+
+### 2026-12-09 (evening) -- ONE assistant, no modes
+
+Matt: "What is the value in having different modes. In your current form, you don't have a state machine that
+changes depending on the context or question." Agreed: the modes were an artefact of the build order (narrow agents
+first), and the stale default had already routed a general question into the wing-author agent. REMOVED the mode
+radios and the run-folder box from the Agent window: it always runs the general assistant; author_wing and
+diagnose_run are tools it chooses, reading the specialist briefings on demand. ShowAerotelicAgentDialog(Status,
+InitialMessage): the Optimization dialog's Diagnose... button seeds "Diagnose the optimisation run at <folder>..."
+into the input box (an open window gets it too, via a weak pointer to the input). wing_author.bat / diagnose.bat
+and agent_server.py --mode author|diagnose stay for scripts and tests. Build Succeeded. Snapshot refresh is Matt's.

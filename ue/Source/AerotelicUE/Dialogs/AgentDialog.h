@@ -2,23 +2,20 @@
 
 #include "CoreMinimal.h"
 
-// Model > Agent... (2026-12-08): the language-model agents inside the
-// application. A chat window -- transcript, input box, Send -- over a child
-// process running tools/agent_server.py with pipes (JSON lines both ways):
+// Model > Agent... (2026-12-08; one assistant since 2026-12-09): the
+// Aerotelic assistant inside the application. A chat window -- transcript,
+// input box, Send -- over a child process running tools/agent_server.py
+// (the general agent, tools/agent_general.py: the Claude Agent SDK over the
+// repository with the briefing, the domain tools, and the live-scene tools
+// this window answers from the document) with pipes, JSON lines both ways.
+// Authoring a wing and diagnosing a run are tools of that one assistant,
+// chosen by the model from the request, not modes of the window.
 //
-//   Author a wing   the wing-authoring agent (tools/wing_author.py): an
-//                   English description -> a wing built and measured; the
-//                   accepted wing is added to the open document as a new
-//                   entity; follow-ups continue the same conversation.
-//   Diagnose a run  the optimisation diagnostician (tools/diagnose.py) on a
-//                   run folder (the Optimization dialog's output by default);
-//                   each message is a question, the report comes back as the
-//                   transcript and a diagnosis_<time>.md beside the run.
-//
-// One window at a time. `Mode` is "author" or "diagnose"; `RunFolder` seeds
-// the diagnose mode's folder. The python is the diagnostic venv's
-// (AEROTELIC_AGENT_PYTHON, else ..\..\aerotelic_opt\diag_venv relative to the
-// ue folder, else the WingDesigner interpreter, which then reports that the
-// Anthropic SDK is missing). The API key as the tools find it.
-// `Mode` is "general" (the default: the general assistant), "author" or "diagnose".
-void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FString& Mode = TEXT("general"), const FString& RunFolder = FString());
+// One window at a time. `InitialMessage`, when given, is placed in the
+// input box (the Optimization dialog's Diagnose... button seeds "diagnose
+// the run at <folder>") for the user to send or edit. The python is the
+// diagnostic venv's (AEROTELIC_AGENT_PYTHON, else ..\..\aerotelic_opt\
+// diag_venv relative to the ue folder, else the WingDesigner interpreter,
+// which then reports that the SDK is missing). The API key as the tools
+// find it.
+void ShowAerotelicAgentDialog(TFunction<void(const FText&)> Status, const FString& InitialMessage = FString());

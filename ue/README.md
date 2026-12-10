@@ -4926,3 +4926,19 @@ not exposed; the document's asynchronous analysis paths would carry it
 through the same bridge. The agent cannot drive the GUI. Sessions are not
 yet resumable across window openings (the SDK supports it; the window
 starts fresh).
+
+**One assistant, no modes (2026-12-09, later).** The designer asked what
+the modes were for: "in your current form, you don't have a state machine
+that changes depending on the context or question". They were an artefact
+of the build order -- the narrow agents came first -- and the first day's
+use showed their cost: the window opened in the wing-author mode by a stale
+default argument, and a general question got a wing-author answer. The
+mode selection and the run-folder box are gone. The window always runs the
+general assistant; authoring a wing and diagnosing a run are tools it calls
+when the request calls for them, reading `wing_author_briefing.md` or
+`diag_briefing.md` on demand as a coding session reads a specialist
+document. The Optimization dialog's Diagnose... button now opens the window
+with "Diagnose the optimisation run at <folder>..." placed in the input box
+for the designer to send or edit. `wing_author.bat` and `diagnose.bat`
+remain as command lines for scripts and tests, and `agent_server.py`
+keeps `--mode author|diagnose` for them.
