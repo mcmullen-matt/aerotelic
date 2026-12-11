@@ -1939,3 +1939,34 @@ BUILT, all three fixes, plus one found on the way:
  wing 0.3033, HT 0.0169, front boom 0.0339, 64 strips/8 routed, 2682 unknowns in 4.6 s; in-house 0.6538 (wake
  0.6606), wing 0.5093, 5103 unknowns in 11.1 s. Suites: DocumentTest 386/3 (the three pre-existing TACS
  Tri3Shell checks), RealProjectTest 47/0, LicenceTest 42/0. Matt: refresh_snapshot.bat then run_aerotelic_snapshot.bat.
+
+### 2026-12-11 (night) -- Go on the gradient optimiser: the kernel survey
+
+Matt: the simplex is too slow (optimization11 161 evals for 8%, optimization15 200 evals/23 feasible for 3%, ~7 min
+each); "enter adjoint based gradients" -- a NEW single-level process on aero (MachLine adjoint) and structural (TACS)
+sensitivities with a directed search; the point sensitivities dotted with geometry sensitivities from AUTOMATIC
+DIFFERENTIATION of our own kernel (he rejected my finite-difference-on-a-frozen-(u,v)-grid and FFD framings; no
+OCCT on the path; no C_m trim in the current configurations). "Go" = the survey first.
+SURVEY WRITTEN: core/docs/geometry_ad_survey.md (four parallel read-only agents over the wing loft, the other bodies
+and the YAML path, the boolean, the structure/TACS, plus my MachLine tests). Headlines: every loft vertex is one
+`section(u_i, v_j)` evaluation (mesh.cpp:931-997) -- ~250 lines of mathematics behind ~2x as many lines of frozen
+decisions; the mesh path is OCCT-free for every model (OCCT only in BuildSolid/export; chevroned nacelles excepted);
+the boolean keeps every coordinate in one VertexTable and at fixed combinatorics every output vertex is an operand
+vertex, a 5-vertex rational seam formula, or a midpoint -- provenance = a parallel array at five call sites; skin
+nodes = surface vertices exactly, rib rims = vertex-id rings, spar/stringer = lerps, rib INTERIORS = gmsh (no source
+map, connectivity jumps) -> fixed-topology rib discs in core; TACS Xpt sensitivities exist in pyTACS but are disabled
+(includeXptSens=False) and the pressure load's dF/dX is not differentiated; Dual<N> exists (dual.hpp, IBL closures)
+but no geometry type is templated; the fuselage/lofted-nacelle read their curves through a 200-sample linear
+interpolant (ZAtEta) -- replace by the exact inverse; the (u,v) anchor is a barycentric interpolant over the source
+MESH (piecewise smooth) -- re-express through the source's section closure. Estimate for the wing path: ~150
+functions, 1,400-1,700 lines to template, 3,100-3,400 untouched; ten phases listed in the doc.
+MACHLINE ADJOINT (branch adjoint-dev, 505 commits since the 2023-10 fork, main frozen): checked out as worktree
+devel_1\machline_spike\MachLine_adjoint, built after the format-comma patch (27 strings); key
+geometry.adjoint_sensitivities.calc_adjoint; d_CFx/y/z per vertex in report.json + VTK point vectors. VERIFIED on the
+my_drone wing: dCz/dz(vertex 232) 0.342031 adjoint vs 0.342027 central difference. LIMITS: dirichlet-source-free
+only (refuses morino), refuses a mirrored mesh (full tip-to-tip body needed), forces only, 575 s for 889 vertices
+single-threaded (534 s in dAIC/dX; no -fopenmp in its Makefile) vs 0.14 s forward -- the cost on the 3,300-vertex
+airframe must be measured before the plan leans on it; our 4 patches need porting (surface_mesh.f90 +2,890 lines).
+NEXT (awaiting Matt): phase 1 of the doc -- MatT/Vec3T/NurbsCurveT/AirfoilT/PlanformT + TriangulateLoft on frozen
+(u,v), BuildMesh on a plain wing checked against central differences -- in parallel with the adjoint-dev OpenMP
+build and timing on the fused airframe.

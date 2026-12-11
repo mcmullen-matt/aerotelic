@@ -1,0 +1,271 @@
+# Geometry kernel survey for automatic differentiation (2026-12-11)
+
+The gradient-based optimiser needs, for every mesh vertex x_i and every YAML
+parameter p_k, the Jacobian dx_i/dp_k, to be dotted with the point sensitivities
+dF/dx_i that MachLine's adjoint and TACS return. The Jacobian is to come from
+forward-mode automatic differentiation (dual numbers) of our own geometry
+kernel -- the spline utilities, the lofts, the boolean, the structure plans --
+with every discrete decision frozen for the evaluation. This document records
+what the kernel looks like along that path, what the solvers provide, and the
+estimate. Nothing here is built yet. Line numbers are as of commit 94f16fd.
+
+## 1. The shape of the path
+
+Every vertex of every lofted body is produced by one expression, in
+`TriangulateLoft` (`src/mesh.cpp:931-997`): `p = section(u_i, v_j)`, where
+`section` is the body's `LoftSource::section` closure. Nothing else in the loft
+creates a coordinate: strips, caps, zig-zag, welding and orphan removal are
+index bookkeeping. So the path splits into
+
+- a NARROW VALUE PATH: the section closure and what it calls (NURBS evaluation,
+  airfoil blend, planform laws, placement), about 250 lines of mathematics for
+  the wing; and
+- a WIDE DECISION PATH: which (u, v) to evaluate at and how to connect the
+  results -- error-driven station refinement, chordal refinement, mirror
+  closure, aspect refinement, apex detection, bit-exact vertex sharing, ear
+  clipping. About two lines of decision for every line of mathematics.
+
+The AD design that follows: run the kernel once in `double` to fix every
+decision (the station set, the ring parameter sets, the connectivity, the
+boolean combinatorics, the rib rims), then re-evaluate only the value path in
+`Dual<N>` at those frozen parameters. `MeshSpec::refine = false`
+(`mesh.hpp:294-331`) already freezes the loft grid to the integer counts plus
+the seeds, independent of the design variables.
+
+## 2. OCCT
+
+The mesh path is OCCT-free for every model. `BuildMesh`, `BuildMeshes`,
+`BuildBodies` and `BuildAeroMesh` and their whole transitive closure
+(`LoftStations`, `AirfoilAt`, `AirfoilCoordsToXyz`, `NurbsCurve::*`,
+`Airfoil::*`, `SolveFlapCut`, `SectionLoop::*`, `TriangulateLoft*`,
+`StripMesh`, `AssignLoftParameters`, the fuselage/nacelle/primitive/propeller
+section closures) use no OCCT type. OCCT appears only in `BuildSolid`,
+`SectionCurve`/`SectionWire`, `CowlSolid`, `SpinnerSolid`, `BladeSolid`,
+`SkinSurface`, `ChevronCutters`, `Place` (solids) and `step_export.cpp`.
+`mesh.cpp`, `mesh_boolean.cpp`, `mesh_cut.cpp`, `nurbs.cpp`, `airfoil.cpp`,
+`section_cut.cpp`, `structure_plan.cpp`, `mat.hpp`, `vec3.hpp` have no OCCT
+include at all. Two headers (`wing_model.hpp`, `nacelle_model.hpp`) drag OCCT
+headers in for the solid declarations; a templated twin would move those
+behind a forward declaration. One exception: a nacelle with `chevron_count > 0`
+returns no mesh and the application tessellates the OCCT solid instead
+(`AerotelicEntityActor.cpp:1563`); such a body is outside the AD scheme.
+
+## 3. The value path, body by body
+
+**Wing** (`wing_model.cpp`, `airfoil.cpp`, `nurbs.cpp`, `section_cut.cpp`).
+Parameters -> `NurbsCurve::Create` (twist, dihedral, le, te) and
+`Airfoil::FromCurve` per section. Per station s: `AirfoilAt(s)` =
+`Airfoil::Blend(lo, hi, w)` after `MakeCommonKnots` (Boehm knot insertion;
+the blend is linear in eta between user sections, a true ruled surface). Per
+(s, v): the chordwise parameter t = v (plain), or `ParamMap::Forward(v)`
+through the structure anchors (a piecewise-linear map whose breakpoints come
+from `Airfoil::ParameterAtX`), or `SectionLoop::Points` in a flap pocket;
+then `NurbsCurve::Evaluate(t)` (Piegl-Tiller span + basis + perspective
+divide), optional `DeflectAboutHinge`, then `Planform::AirfoilCoordsToXyz`:
+dihedral curve value and derivative for the spine frame, chord law
+(linear / `ChordAt` / `XTe - XLe`, the NURBS case through `ValueAtEta` and
+`Inverse`), twist, `AirfoilToCrossSection` (scale, rotate, place). Coordinate
+arithmetic outside the closure: the root-bay ruled blend, the symmetry snap
+`v.y = 0`, reflection, the stringer inward foot, `StripMesh`, the TE polyline
+midpoint.
+
+**Fuselage** (`fuselage_model.cpp:73-91, 171, 280-294`): five planar guide
+curves give (z_top, z_bot, y_half, rho_upper, rho_lower) at a length fraction;
+the section is four rational-quadratic conic arcs. Smooth in `length` and all
+poles, except that the curves are read through `NurbsCurve::ZAtEta`
+(`nurbs.cpp:277-288`), which is `Sample(200)` plus linear interpolation -- a
+200-segment piecewise-linear interpolant, C0 only. Clamps on rho and y_half,
+a quadrant selector, and a 1e-9 apex threshold that changes topology.
+
+**Nacelle** (`nacelle_model.cpp:535-557`): the lip ring scaled by the side
+curve's radius at x; exact periodic NURBS evaluation of the lip, but the side
+curve is inverted in x by a 60-step bisection (`side_at_x`) whose derivative
+is zero under naive AD and must come from the implicit function theorem.
+
+**Lofted nacelle** (`lofted_nacelle_model.cpp:777-803`): Bernstein blend of
+the guide rings' curves, radially offset by the skin curves, lifted by the
+centreline; the blend weights invert a table (`BlendWeights`, piecewise
+linear) and the skins go through `ZAtEta` again.
+
+**Primitive** (`primitive_model.cpp:152-187, 295-336`): the revolution shape
+evaluates `rev_curve` exactly ((x, r) = ((p0 - 1/2) L, max(p1, 0) L)), with
+end discs switched on a 1e-9 radius threshold; sphere analytic; cylinder and
+box are closed forms whose point counts are integer functions of the sizes
+unless `MeshSpec` fixes them. `SetRevolutionCurve` clamps pole radii to >= 0
+(zero gradient below the axis).
+
+**Propeller** (`propeller_model.cpp:319-383`): spinner = exact profile
+revolution; blades = `WingModel::BuildMesh` restricted to [hub_radius, 1]
+then rotated and copied. No structure plan (not an anchor source).
+
+**Placement** (`mesh.cpp:170-177` via `AerotelicMeshing::PlaceMesh`): an
+affine map R s x + t per vertex, smooth; mirror = reflection about a plane.
+The (u, v) surface anchor (`AerotelicDocumentSubsystem.cpp:2007-2061`) is
+resolved BEFORE placement into the translation by barycentric interpolation
+over the source body's triangles in the (vertex_u, vertex_v) chart, with a
+nearest-vertex fallback and a per-axis mask: piecewise smooth, C0 across
+triangle edges, and a derivative of the mesh rather than of the surface. For
+AD it should be re-expressed through the source's section closure at the
+anchor's (u, v), which is the analytic point the chart approximates.
+
+## 4. The decision path (frozen per evaluation)
+
+Wing: `RequirePositiveChord` (2000-point scan), `LoftStations` (user
+sections, kink, crease brackets widened against `FoldMargin`, error-driven
+`RefineStations` to `kMaxStations = 300`, merge at 1e-3, fold-avoidance
+filter that can throw), `RibStations`, the near-rib drop at 0.01, the
+foot-separation clip (1000-point scan), piece boundaries (`bay_end` from a
+2000-point scan), the anchor ordering sort (`wing_model.cpp:1506`, throws on
+a 1e-9 tie), `ParamMap` monotonicity, flap `deflection` clamps, the TE
+snapping to the mesh (401 samples, sort by arc length). Loft: `SortedUnique`
+at 1e-12, `EnsureMinimum`, `RefineChordal` (probes at 0.25/0.5/0.75, sort by
+error, `max_v = 1200`), `ring_vs_at` with the mirror closure (snap-or-insert
+at half the local gap), `aspect_refine` (64 rounds), apex detection,
+intra-ring aliasing, cross-ring sharing by bit-exact `PosKey`, zig-zag strip
+choice (`QuadConvex`, `DiagonalDelaunay`), ear-clipping caps,
+`FlipIfInsideOut`. Fuselage/lofted nacelle: `StationFracs` adaptive bisection
+to 200 stations. All of these consume `Value()` of dual coordinates and stay
+in `double`.
+
+Two decisions deserve a design answer rather than a freeze: (a) the symmetry
+snap `v.y = 0.0` (`wing_model.cpp:1641, 2093`) and the exact-equality tests
+on it zero dy/dp at the root ring of a symmetric wing with root dihedral; (b)
+the bit-exact `PosKey` merge (`mesh.cpp:919-985`) can merge two vertices that
+coincide in position but would have different derivatives.
+
+## 5. The boolean
+
+`mesh_boolean.cpp` keeps every coordinate in one `VertexTable::points`
+array (`:54-90`); every triangle anywhere is a triple of indices into it. The
+output vertex list is the compaction of that table (`:1526-1531`, the `remap`
+array is exactly output index -> table id). At fixed combinatorics, with
+`refine_min_angle_deg == 0` (the default), every output coordinate is one of
+three smooth rational formulas of operand vertices:
+
+1. an operand vertex, unchanged (`:1244-1245`);
+2. a seam point `V = V_u + (V_v - V_u) d_u / (d_u - d_v)` (`Intersector::Crossing`,
+   `:535-557`), with d the signed volume of the OTHER body's plane-
+   representative triangle against the edge endpoints -- a rational function
+   of five operand vertices (the representative triangle, not the triangle
+   actually hit, is what to record; `PlaneRepresentatives` `:480-508`);
+3. a constrained sub-edge midpoint `(P_u + P_v) / 2` (`SubEdgeSplits::Split`,
+   `:738-745`), recursive on types 1-3.
+
+The Delaunay re-triangulation (`CutTriangle`, `:782-988`) connects existing
+points only; classification selects pieces; the seam-sliver pass (`SeamPass`,
+`:994-1191`) collapses by index rewriting and flips edges and never moves a
+vertex. The exact predicates (`orient3d`, `orient2d`, `incircle`) decide
+combinatorics only; the one place their numeric value enters a coordinate is
+the ratio `d_u/(d_u - d_v)`, which a plain determinant reproduces to rounding
+(not bitwise). Snaps: `IdNear` with `weld = floor = 1e-9 diagonal` (`:66-79`,
+`:551`, `:1245`) may return a pre-existing point, so the provenance must
+record the canonical formula of the id actually returned and flag the alias.
+`Intersector::Origin{mesh, u, v, s}` (`:709-710`) already holds most of the
+record; it lacks the triangle. Provenance is a parallel array on
+`VertexTable`, written at the five `Id`/`IdNear` call sites, exported at the
+remap, and returned through a new optional out-parameter beside `labels`
+(`mesh_boolean.hpp:158`); chained booleans compose it as `labels` compose
+today. `mesh_cut.cpp` (the panel method's symmetry cut, the rib planes) has
+the same lerp formula (`:32-44`) plus a pre-snap onto the plane (`:22`); it
+carries a per-triangle parent only, a per-vertex one is cheap to add.
+
+## 6. The structure
+
+Skin = the body's surface triangles exactly, same vertices
+(`AerotelicFeaModelBuilder.cpp:841-859`): node = offset + vertex index. Rib
+rims = explicit rings of body-mesh vertex ids (`wing_model.cpp:1739-1746`,
+`RimOfRing` for frames), chord nodes closed-form `a + (b - a) t`
+(`rib_gmsh.py:524-536`), spar/stringer feet = body vertices, spar webs and
+stringer blades = `StripMesh` lerps (`structure_plan.cpp:50-55`). All of
+these differentiate through the surface Jacobian. Rib INTERIORS are gmsh's
+(`rib_gmsh.py:281-358`, no seed, default algorithm, counts from
+`rib_size = MedianEdge`): no source mapping, connectivity jumps with the
+design, and `GenerateFromPlan` discards the rim-to-vertex map it was given
+(`AerotelicBodyStructure.cpp:229-243`), recovering it by a 1e-9 positional
+hash (`FeaModelBuilder.cpp:917-937`). Replacement: a fixed-topology
+triangulation of each rib disc in core with interior nodes a linear map of
+the rim (mean-value or Laplacian coordinates), and the rim-to-vertex index
+carried on the layer. Exclusions (`BodyStructure::exclusions`) are presently
+not passed to the rib mesher on the plan path.
+
+## 7. The solvers
+
+**MachLine adjoint** (branch `adjoint-dev`, 505 commits since the 2023-10-18
+fork; `main` has 9 and is effectively frozen; checked out as a worktree at
+`devel_1\machline_spike\MachLine_adjoint`, built after the format-comma
+patch, 27 strings). Enabled by `geometry.adjoint_sensitivities.calc_adjoint`;
+writes `d_CFx/d_CFy/d_CFz` (3 N_vertices each) to the report and
+`CFx/CFy/CFz_sensitivity_adjoint` point vectors to the body VTK. Verified
+on the my_drone wing (1712 panels): dCz/dz at a mid-span upper vertex 0.342031
+(adjoint) against 0.342027 (central difference, h = 1e-4). Limits found:
+requires `dirichlet-source-free` (refuses `dirichlet-morino`); refuses a
+mirrored mesh ("adjoint can't do mirrored mesh"), so the full tip-to-tip
+body is needed; forces only (no moments, no user functional); the branch has
+its own wake code (filaments as well as panels) and our four patches would
+need porting (its `surface_mesh.f90` differs by 2,890 lines from `main`);
+runtime 575 s for 889 vertices single-threaded (534 s in "adjoint body
+influences"; the branch's Makefile has no `-fopenmp`), against 0.14 s for the
+forward solve -- the branch computes dAIC/dX densely per row. Cost scaling to
+the fused airframe (3,300 vertices) is the open question; OpenMP and the
+sparse structure should bring it down, but this must be measured before the
+plan depends on it. The circulation-based induced drag needs an adjoint
+right-hand side of our own (a sparse linear functional of mu); the branch has
+no hook for one.
+
+**TACS** (`structural_fea_tacs.py`): thickness and frequency sensitivities
+present (with the frozen-inertial-load correction); nodal sensitivities
+available from pyTACS at near-zero extra cost but disabled at both call sites
+(`includeXptSens=False`, `:1264`, `:1389`), ordered by TACS local node and
+needing the `_local_index` inversion; the pressure load's own dF/dX
+(`F = -p n A / 3`) is not differentiated and is analytic; laminate components
+carry no design variables; the Python stress recovery has no adjoint. The
+aero-to-structure Cp mapping (`aero_loads.cpp:80-153`) is a nearest-panel
+argmin with a side test and a distance cut-off: piecewise smooth; freeze the
+assignment and differentiate the inverse-distance weights.
+
+## 8. Types and the templating footprint (wing path)
+
+| Type | Verdict |
+|---|---|
+| `Mat` (90 lines) | `MatT<T>`; two instantiations (poles in T, banded collocation in double) |
+| `Vec3` (85) | `Vec3T<T>` |
+| `NurbsCurve` hierarchy (~300 hpp + ~420 cpp on the path) | `NurbsCurveT<T>`, clamped first; periodic for the cowls |
+| `Airfoil` (~130 + ~200) | `AirfoilT<T>`: `FromCurve`, `Blend`, `BuildTeLine`, parameter helpers |
+| `Planform` hierarchy (~400 + ~430) | `PlanformT<T>`: laws, `AirfoilCoordsToXyz`, `SpineFrame` |
+| `FlapCut`, `SectionLoop` (~110 + ~250) | templated; the fixed piece boundaries stay double |
+| `LoftSource::section` | `std::function<MatT<T>(double u, const std::vector<double>& v)>`: u, v frozen in double, coordinates in T |
+| `TriMesh` | `TriMeshT<T>` with `using TriMesh = TriMeshT<double>` (API boundary) |
+| `dual.hpp` | add `sin, cos, tan, atan2, acos, asin, hypot, min, max, fmod, floor, clamp, ==, !=` (~60 lines; `atan2` of two duals and `acos` near +-1 need care) |
+
+Solvers inside the value path (`ParameterAtX`, `MirrorParameter`,
+`RefineLeadingEdge`, `NurbsCurve::Inverse`, `side_at_x`, `SolveFlapCut`'s
+4x4 Newton): solve in double, recover the dual part by the implicit function
+theorem (`dt/dp = -(df/dp)/(df/dt)`) -- cheaper and cleaner than tracing the
+iteration. The `ZAtEta` / `YAtMany` / `BlendWeights` 200-sample interpolants
+should be replaced by the exact curve inverse on the mesh path (a smoothness
+fix in its own right).
+
+Estimate for the wing path: about 150 functions touched, ~60 of them
+coordinate-valued; 1,400-1,700 lines to make scalar-generic (headers ~1,100,
+implementations ~1,700 if the solvers are templated, ~320 fewer with the
+implicit-function route); 3,100-3,400 lines of decisions untouched. Phases:
+
+1. `MatT`, `Vec3T`, clamped `NurbsCurveT`, `AirfoilT` (`FromCurve`/`Blend`),
+   `PlanformT`, `TriangulateLoft` on frozen (u, v) -> `BuildMesh` on a
+   flapless, structureless wing, checked against central differences.
+2. Implicit-function wrappers for the parameter solvers.
+3. `BuildBodies` without flaps (the anchored `ParamMap` with frozen brackets)
+   -> spar/stringer sensitivities.
+4. `SectionLoopT` + `SolveFlapCut` by implicit differentiation -> flaps.
+5. Symmetric wings: the `v.y = 0` snap and the `PosKey` merge (design).
+6. Fuselage, nacelles, primitives, propeller: section closures (small) plus
+   the exact-inverse replacements for `ZAtEta`-class interpolants.
+7. Boolean provenance and its Jacobian; `mesh_cut` per-vertex parents.
+8. Fixed-topology rib interiors in core; rim index carried to the FEA nodes;
+   `includeXptSens=True` and the pressure-load dF/dX in `structural_fea_tacs.py`.
+9. MachLine: port the four patches to `adjoint-dev`, OpenMP build, measure the
+   adjoint on the fused airframe, add the circulation-drag functional.
+10. The single-level driver.
+
+Each phase ends with the same check: adjoint times AD Jacobian against a
+central difference of two complete evaluations.
