@@ -269,3 +269,32 @@ implicit-function route); 3,100-3,400 lines of decisions untouched. Phases:
 
 Each phase ends with the same check: adjoint times AD Jacobian against a
 central difference of two complete evaluations.
+
+## 9. Status
+
+**Phase 1 built (2026-12-11 night).** `include/aerotelic/geometry_ad.hpp`
+holds the value path as templates over the scalar: `MatT<T>`, `Vec3T<T>`,
+`NurbsEvalT<T>` (clamped rational B-spline on a frozen knot vector, poles and
+weights in T, parameter in T, Piegl-Tiller basis, hodograph derivative),
+`AirfoilToCrossSection<T>` and `PlanformEvalT<T>` (the three planform kinds'
+`AirfoilCoordsToXyz`, `ChordAt`, and `ValueAtEta` with the Newton inverse
+solved in double and its derivative by the implicit function theorem).
+`dual.hpp` gained sin, cos, tan, asin, acos, atan, atan2, hypot, min, max,
+clamp, isfinite and equality. `wing_sensitivity.hpp/.cpp`:
+`WingMeshSensitivity(wing, parameter paths, tolerance)` runs `BuildMesh`
+once with its `LoftRings` (a new optional argument), freezes every vertex's
+(u, v), seeds up to eight parameters per `Dual<8>` batch and re-evaluates the
+section closure; a station that is a seed at a parameter (the kink of a
+double trapezoid) is itself a dual and the blended airfoil's slope along
+the span is added, so the ring follows the kink exactly. The airfoils are
+constants (their poles are not parameters yet). Checked by
+`tests/wing_ad_check.cpp` on a trapezoid, a NURBS planform and a double
+trapezoid with 24 parameters in all (spans, chords, sweeps, fractions,
+twist/dihedral/LE/TE poles, the kink): the dual values reproduce the mesh to
+4e-16 and every column matches a central difference of two complete builds
+to 1e-10 relative (twist poles 3e-8, limited by the difference step). What
+is deliberately not covered yet: airfoil poles, section stations, flaps and
+the anchored structure parameterisation (BuildBodies), the symmetric wing's
+root bay, placement, a dihedral curve whose interior knots follow its poles
+(frozen; noted). The rib interiors (phase 8) are in scope by Matt's
+decision and come next.

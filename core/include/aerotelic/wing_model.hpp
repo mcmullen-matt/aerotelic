@@ -599,7 +599,10 @@ public:
 	// `tolerance` from the surface), capped at both ends. [s_min, s_max]
 	// restricts the span -- PropellerModel trims its blades at the hub this
 	// way instead of a boolean cut.
-	TriMesh BuildMesh(double tolerance, double s_min = 0.0, double s_max = 1.0) const;
+	// `rings`, when given, receives every station's vertices and parameters
+	// (LoftRings): the frozen grid the sensitivity analysis re-evaluates
+	// (wing_sensitivity.hpp).
+	TriMesh BuildMesh(double tolerance, double s_min = 0.0, double s_max = 1.0, LoftRings* rings = nullptr) const;
 	// {"Main"} without flaps; with them, the main element (one closed body
 	// with a pocket per flap) followed by the flaps, each by its name.
 	std::vector<NamedMesh> BuildMeshes(double tolerance) const override;

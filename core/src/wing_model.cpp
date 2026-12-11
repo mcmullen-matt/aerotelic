@@ -890,7 +890,7 @@ TopoDS_Shape WingModel::BuildSolid(int n_span, bool ruled, std::optional<double>
 	return fuse.Shape();
 }
 
-TriMesh WingModel::BuildMesh(double tolerance, double s_min, double s_max) const {
+TriMesh WingModel::BuildMesh(double tolerance, double s_min, double s_max, LoftRings* rings) const {
 	if (user_sections_.empty()) throw std::invalid_argument("No airfoil sections provided to the wing loft");
 	RequirePositiveChord();
 	if (!(s_max > s_min)) throw std::invalid_argument("the wing mesh's span range is empty");
@@ -934,7 +934,7 @@ TriMesh WingModel::BuildMesh(double tolerance, double s_min, double s_max) const
 	src.mirror_v = [&](double s, double v) { return airfoil_at(s).MirrorParameter(v); };
 	LoftOptions base;
 	base.min_v = 24;
-	return TriangulateLoft(src, mesh.Apply(base, tolerance));
+	return TriangulateLoft(src, mesh.Apply(base, tolerance), nullptr, nullptr, rings);
 }
 
 std::vector<NamedMesh> WingModel::BuildMeshes(double tolerance) const {

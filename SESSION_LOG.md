@@ -1970,3 +1970,24 @@ airframe must be measured before the plan leans on it; our 4 patches need portin
 NEXT (awaiting Matt): phase 1 of the doc -- MatT/Vec3T/NurbsCurveT/AirfoilT/PlanformT + TriangulateLoft on frozen
 (u,v), BuildMesh on a plain wing checked against central differences -- in parallel with the adjoint-dev OpenMP
 build and timing on the fused airframe.
+
+### 2026-12-11 (late night) -- Phase 1 BUILT: the wing mesh Jacobian by automatic differentiation
+
+Matt: "Start Phase 1. Add Rib interiors to the scope of work. Go." (And on my boolean remark: no averaging at the seam --
+the seam point is a 5-vertex rational formula, a projection, not an average; he agreed.)
+BUILT (commit follows): core/include/aerotelic/geometry_ad.hpp -- MatT<T>, Vec3T<T>, NurbsEvalT<T> (clamped rational
+B-spline on frozen knots, poles/weights/parameter in T, hodograph derivative), AirfoilToCrossSection<T>,
+PlanformEvalT<T> (standard/taper/double_trap/nurbs AirfoilCoordsToXyz; ValueAtEta's Newton inverse in double + implicit
+function theorem for the derivative; ScalarRef(path) seeds a slot). dual.hpp: sin cos tan asin acos atan atan2 hypot
+min max clamp isfinite == !=. wing_sensitivity.hpp/.cpp: WingMeshSensitivity(wing, paths, tol) = BuildMesh once with
+LoftRings (new optional arg), frozen (u,v) per vertex (first ring wins), Dual<8> batches; a station that is a seed at a
+parameter (the double-trap kink) is itself a dual and the airfoil blend's slope along the span is added; airfoils
+constant. PlanformSpecValue/PerturbPlanformSpec share the path grammar. tests/wing_ad_check.cpp: trap (9 params),
+nurbs (8), double_trap (7): dual values reproduce the mesh to 4e-16; every column vs a central difference of two full
+builds within 1e-10 relative (twist poles 3e-8, step-limited). 31/31. The one failure on the way: kink 0.4 sat on a
+grid station so perturbing it changed the topology -- the test moved it to 0.37 and the kink-as-dual term made the
+ring follow it exactly (4e-11). Full core rebuild (54 targets) and wing_fixture 1756/1756, tri_panel 60/60,
+wing_structure 69/69 unchanged. Not covered yet: airfoil poles, section stations, flaps, BuildBodies' anchors,
+symmetric root bay, placement; DihedralCurve chord-length knots frozen (noted).
+NEXT: rib interiors in core (fixed-topology discs: CDT of rim + chords + lattice, interior nodes as mean-value
+coordinates of the rim) replacing rib_gmsh.py; then boolean provenance.

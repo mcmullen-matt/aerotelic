@@ -62,6 +62,7 @@ add_library(aerotelic_core STATIC
 	# Build-and-measure for the wing-authoring agent (2026-12-08): a wing
 	# read back as the numbers a designer checks, and its JSON.
 	src/wing_measure.cpp
+	src/wing_sensitivity.cpp
 	# and its translation layer: design quantities -> a wing spec.
 	src/wing_author.cpp
 	src/colormaps.cpp
@@ -220,6 +221,8 @@ add_executable(panel_p38_config_check tests/panel_p38_config_check.cpp)
 target_link_libraries(panel_p38_config_check PRIVATE aerotelic_core)
 add_executable(tri_panel_check tests/tri_panel_check.cpp)
 target_link_libraries(tri_panel_check PRIVATE aerotelic_core)
+add_executable(wing_ad_check tests/wing_ad_check.cpp)
+target_link_libraries(wing_ad_check PRIVATE aerotelic_core)
 
 add_executable(nacelle_fixture_check tests/nacelle_fixture_check.cpp)
 target_link_libraries(nacelle_fixture_check PRIVATE aerotelic_core)

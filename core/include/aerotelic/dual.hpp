@@ -70,4 +70,33 @@ template <int N> Dual<N> fabs(const Dual<N>& x) { return x.v < 0.0 ? -x : x; }
 template <int N> double Value(const Dual<N>& x) { return x.v; }
 inline double Value(double x) { return x; }
 
+// ---- the geometry kernel's needs (2026-12-11, geometry_ad.hpp) ----
+// Equality compares values, like the ordering operators: a dual is "equal"
+// where the geometry it stands for coincides; derivatives are not compared.
+template <int N> bool operator==(const Dual<N>& a, const Dual<N>& b) { return a.v == b.v; }
+template <int N> bool operator!=(const Dual<N>& a, const Dual<N>& b) { return a.v != b.v; }
+template <int N> bool operator==(const Dual<N>& a, double b) { return a.v == b; }
+template <int N> bool operator!=(const Dual<N>& a, double b) { return a.v != b; }
+template <int N> Dual<N> sin(const Dual<N>& x) { return Chain(x, std::sin(x.v), std::cos(x.v)); }
+template <int N> Dual<N> cos(const Dual<N>& x) { return Chain(x, std::cos(x.v), -std::sin(x.v)); }
+template <int N> Dual<N> tan(const Dual<N>& x) { const double t = std::tan(x.v); return Chain(x, t, 1.0 + t * t); }
+template <int N> Dual<N> asin(const Dual<N>& x) { return Chain(x, std::asin(x.v), 1.0 / std::sqrt(std::max(1.0 - x.v * x.v, 1e-300))); }
+template <int N> Dual<N> acos(const Dual<N>& x) { return Chain(x, std::acos(x.v), -1.0 / std::sqrt(std::max(1.0 - x.v * x.v, 1e-300))); }
+template <int N> Dual<N> atan(const Dual<N>& x) { return Chain(x, std::atan(x.v), 1.0 / (1.0 + x.v * x.v)); }
+// atan2(y, x): d = (x dy - y dx) / (x^2 + y^2).
+template <int N> Dual<N> atan2(const Dual<N>& y, const Dual<N>& x) {
+	Dual<N> r;
+	r.v = std::atan2(y.v, x.v);
+	const double den = x.v * x.v + y.v * y.v;
+	for (int i = 0; i < N; ++i) r.d[i] = den > 0.0 ? (x.v * y.d[i] - y.v * x.d[i]) / den : 0.0;
+	return r;
+}
+template <int N> Dual<N> hypot(const Dual<N>& a, const Dual<N>& b) { return sqrt(a * a + b * b); }
+template <int N> Dual<N> min(const Dual<N>& a, const Dual<N>& b) { return a.v <= b.v ? a : b; }
+template <int N> Dual<N> max(const Dual<N>& a, const Dual<N>& b) { return a.v >= b.v ? a : b; }
+template <int N> Dual<N> clamp(const Dual<N>& x, double lo, double hi) { return x.v < lo ? Dual<N>(lo) : (x.v > hi ? Dual<N>(hi) : x); }
+template <int N> bool isfinite(const Dual<N>& x) { return std::isfinite(x.v); }
+// Templated code calls these unqualified; a `using std::sqrt;` etc. beside
+// the templates lets the same call resolve for double (see geometry_ad.hpp).
+
 } // namespace aerotelic
