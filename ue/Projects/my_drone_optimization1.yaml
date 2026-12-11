@@ -1,0 +1,120 @@
+# Aerotelic optimisation process (Model > Optimization): one run of ue/tools/range_opt.py.
+# Paths are relative to this file. A thickness variable is sized by the inner TACS loop
+# (its group shares one value); every other variable belongs to the outer simplex.
+aerotelic_optimization: 1
+project: my_drone.yaml
+description: Migrated 2026-12-07 from my_drone_optimization.json + aerotelic_opt/range/groups.json + my_drone_extra.json
+design_variables:
+  - path: entities[name=Wing].placement.anchor.u
+    min: 0.1
+    max: 0.4
+  - path: entities[name=Wing].placement.anchor.v
+    min: 0
+    max: 1
+  - path: entities[name=Wing].model.planform.semi_span
+    min: 0
+    max: 3
+  - path: entities[name=Wing].model.planform.te_curve.poles[0][1]
+    min: 0
+    max: 1
+  - path: entities[name=Wing].model.planform.te_curve.poles[1][1]
+    min: 0
+    max: 1
+  - path: entities[name=Wing].model.planform.te_curve.poles[2][1]
+    min: 0
+    max: 1
+  - path: entities[name=Wing].model.planform.twist_curve.poles[0][1]
+    min: -10
+    max: 10
+  - path: entities[name=Wing].model.planform.twist_curve.poles[1][1]
+    min: -10
+    max: 10
+  - path: entities[name=VT].model.planform.semi_span
+    min: 0
+    max: 1
+  - path: entities[name=HT].model.planform.te_curve.poles[0][1]
+    min: 0
+    max: 1
+  - path: entities[name=HT].model.planform.te_curve.poles[1][1]
+    min: 0
+    max: 1
+  - path: entities[name=HT].model.planform.twist_curve.poles[0][1]
+    min: -10
+    max: 10
+  - path: entities[name=HT].model.planform.twist_curve.poles[1][1]
+    min: -10
+    max: 10
+  - path: entities[name=Wing].bodies[name=Main].skin_thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=Wing].model.structure.ribs.thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=Wing].bodies[name=Flap 2].skin_thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=Wing].bodies[name=Flap 2 (port)].skin_thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=Fuselage].model.structure.frames.thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=Fuselage].bodies[name=Main].skin_thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=VT].bodies[name=Main].skin_thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=VT].bodies[name=Flap 1].skin_thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=HT].model.structure.ribs.thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=HT].bodies[name=Main].skin_thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=HT].bodies[name=Flap 1].skin_thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=HT].bodies[name=Flap 1 (port)].skin_thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=Aft Boom].bodies[name=Main].skin_thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=Front Boom].bodies[name=Main].skin_thickness
+    min: 0.0002
+    max: 0.004
+  - path: entities[name=Front Boom].model.planform.twist_curve.poles[0][1]
+    min: -10
+    max: 10
+  - path: entities[name=Front Boom].model.planform.twist_curve.poles[1][1]
+    min: -10
+    max: 10
+  - path: entities[name=Aft Boom].model.planform.twist_curve.poles[1][1]
+    min: -10
+    max: 10
+  - path: entities[name=Aft Boom].model.planform.twist_curve.poles[0][1]
+    min: -10
+    max: 10
+constraints:
+  functions:
+    - function: ht_volume
+      min: 0.72
+    - function: vt_volume
+      min: 0.064
+  structure: {ks_limit: 1, f_min_hz: 6}
+load_cases:
+  cases: []
+  cruise: Cruise
+  modes: Pull Up
+run:
+  output: my_drone_optimization15
+  max_evals: 200
+  budget_hours: 10
+  passes: 2
+  weight_tolerance: 0.1
+  sizing: true
+  sizing_max_iter: 8
+  sizing_ftol: 0.0001
