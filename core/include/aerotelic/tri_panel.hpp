@@ -215,6 +215,37 @@ struct Solution {
 // and std::runtime_error if the system cannot be solved.
 Solution Solve(const std::vector<Body>& bodies, const Vec3& free_stream, const Options& options = {});
 
+// ---- the wake plan without a solve (2026-12-11, for a second solver) ----
+//
+// Everything Solve does before the influence matrix: the bodies prepared
+// (vertices snapped onto the plane, straddling bodies cut and their y <
+// plane side dropped, in-plane triangles left out) and the wake planned on
+// them (the mesh edges on the tagged trailing edges; the rim, centreline
+// and buried-edge rules; the routing around bodies downstream). A solver
+// that takes a mesh and explicit wake sheets -- MachLine, whose own rule
+// sheds from every sharp edge and runs its sheets straight -- gets the
+// in-house wake exactly. The strips index the panels as a Solution does
+// (PreparedBody::first_panel + the body's triangle), and strip_vertices
+// gives the shed edge's two vertices in the body's prepared mesh (the
+// a_path leaves the first, the b_path the second).
+struct WakePlan {
+	struct PreparedBody {
+		std::string name;
+		TriMesh mesh;                 // as paneled (BodyResult::mesh)
+		std::vector<int> parent;      // paneled triangle -> input triangle
+		int first_panel = 0;
+		bool cut_at_plane = false;
+		int dropped_in_plane = 0;
+		int wake_edges = 0, rim_edges = 0, centreline_edges = 0, buried_edges = 0, routed_edges = 0, stopped_edges = 0;
+		std::vector<std::string> notes;
+	};
+	std::vector<PreparedBody> bodies;              // one per input body
+	std::vector<WakeStrip> strips;                 // mu unset (nothing solved)
+	std::vector<std::array<int, 2>> strip_vertices; // per strip, the shed edge's vertices in bodies[strip.body].mesh
+};
+// Throws as Solve does on an unusable mesh (not the panel limit).
+WakePlan PlanWakes(const std::vector<Body>& bodies, const Vec3& free_stream, const Options& options = {});
+
 // ---- mesh edges and statistics ----
 
 // The mesh edges (vertex pairs, each once) whose two endpoints and

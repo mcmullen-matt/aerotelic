@@ -525,7 +525,9 @@ int TrianglesNear(const TriMesh& a, const TriMesh& b, double distance) {
 // The solve
 // ---------------------------------------------------------------------------
 
-Solution Solve(const std::vector<Body>& bodies, const Vec3& free_stream, const Options& options) {
+// The solve, or -- with `plan` -- the preparation and the wake plan alone
+// (PlanWakes), which returns before the influence matrix.
+static Solution SolveImpl(const std::vector<Body>& bodies, const Vec3& free_stream, const Options& options, WakePlan* plan) {
 	using Clock = std::chrono::steady_clock;
 	if (bodies.empty()) throw std::invalid_argument("tri_panel: no body to panel");
 	const double vinf = Length(free_stream);
@@ -637,7 +639,7 @@ Solution Solve(const std::vector<Body>& bodies, const Vec3& free_stream, const O
 		p.first = n_panels;
 		n_panels += static_cast<int>(p.geoms.size());
 	}
-	if (n_panels > options.max_panels) {
+	if (plan == nullptr && n_panels > options.max_panels) {
 		throw std::invalid_argument("tri_panel: " + std::to_string(n_panels) + " panels is more than the solver takes (" + std::to_string(options.max_panels)
 			+ "): coarsen the bodies' grids on their Mesh tabs (stations and points round a section, refinement off), or raise the limit");
 	}
@@ -732,6 +734,7 @@ Solution Solve(const std::vector<Body>& bodies, const Vec3& free_stream, const O
 			// Corners of the first segment, ordered so the strip's normal is nw: (b, a, a', b').
 			w.corners = {bb, a, w.a_path[1], w.b_path[1]};
 			sol.wakes.push_back(w);
+			if (plan != nullptr) plan->strip_vertices.push_back({e[0], e[1]});
 			++p.result.wake_edges;
 		}
 		if (p.result.routed_edges > 0) {
@@ -753,6 +756,29 @@ Solution Solve(const std::vector<Body>& bodies, const Vec3& free_stream, const O
 		if (p.result.buried_edges > 0) p.result.notes.push_back(b.name + ": " + std::to_string(p.result.buried_edges) + " trailing-edge edge(s) run into another body downstream and shed no wake");
 		if (p.result.rim_edges > 0) p.result.notes.push_back(b.name + ": " + std::to_string(p.result.rim_edges) + " trailing-edge edge(s) lie on the symmetry plane's rim (the image is the other side) and shed no wake");
 		if (p.result.centreline_edges > 0) p.result.notes.push_back(b.name + ": " + std::to_string(p.result.centreline_edges) + " trailing-edge edge(s) lie in the plane y = 0 with the free stream in it (a centreline fin) and shed no wake: a sheet there would run along the centreline geometry within a fraction of a panel of its panels; by symmetry its strength is zero (a sideslip sheds it)");
+	}
+
+	// ---- the plan alone: the prepared bodies and their strips, nothing solved ----
+	if (plan != nullptr) {
+		plan->strips = sol.wakes;
+		for (Prepared& p : prep) {
+			WakePlan::PreparedBody pb;
+			pb.name = p.result.name;
+			pb.mesh = std::move(p.result.mesh);
+			pb.parent = std::move(p.result.parent);
+			pb.first_panel = p.first;
+			pb.cut_at_plane = p.result.cut_at_plane;
+			pb.dropped_in_plane = p.result.dropped_in_plane;
+			pb.wake_edges = p.result.wake_edges;
+			pb.rim_edges = p.result.rim_edges;
+			pb.centreline_edges = p.result.centreline_edges;
+			pb.buried_edges = p.result.buried_edges;
+			pb.routed_edges = p.result.routed_edges;
+			pb.stopped_edges = p.result.stopped_edges;
+			pb.notes = std::move(p.result.notes);
+			plan->bodies.push_back(std::move(pb));
+		}
+		return sol;
 	}
 
 	// ---- the influence matrix ----
@@ -982,6 +1008,16 @@ Solution Solve(const std::vector<Body>& bodies, const Vec3& free_stream, const O
 	}
 	for (Prepared& p : prep) sol.bodies.push_back(std::move(p.result));
 	return sol;
+}
+
+Solution Solve(const std::vector<Body>& bodies, const Vec3& free_stream, const Options& options) {
+	return SolveImpl(bodies, free_stream, options, nullptr);
+}
+
+WakePlan PlanWakes(const std::vector<Body>& bodies, const Vec3& free_stream, const Options& options) {
+	WakePlan plan;
+	SolveImpl(bodies, free_stream, options, &plan);
+	return plan;
 }
 
 // ---------------------------------------------------------------------------

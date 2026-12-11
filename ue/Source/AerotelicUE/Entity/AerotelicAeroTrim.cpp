@@ -572,7 +572,7 @@ namespace AerotelicAeroTrim
 		C.ReferenceAreaSolved = Options.reference_area > 0.0 ? Options.reference_area : 1.0;
 		if (Options.backend_tag == 1)
 		{
-			C.Sol = AerotelicMachLine::Solve(C.Bodies, C.Stream, Options);
+			C.Sol = AerotelicMachLine::Solve(C.Bodies, C.Stream, Options, AerotelicMachLine::SessionOptions());
 		}
 		else
 		{

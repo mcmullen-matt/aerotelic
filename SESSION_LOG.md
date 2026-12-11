@@ -1870,3 +1870,72 @@ rim broke its clone placement (t_p) so 120 was required; `higher` order blew up;
 Core tri_panel_check 59/59; editor builds; DocumentTest run (result in the commit). Matt's snapshot needs a refresh.
 NEXT if continued: shedding-edge control / tip-cap rule (a MachLine patch), an optimisation run on MachLine, a
 Johnson reference on my_drone's wing, MachLine's adjoint (not in this checkout).
+
+### 2026-12-11 (later) -- Why MachLine fails on my_drone's BoolOp 1
+
+Matt: run the fused airframe through MachLine, tell me why it fails. It does not crash: it "exits successfully"
+with C_L 423, C_D -61, Cp down to -1.4e7, 581 cells beyond |Cp| 50, the wing without circulation. Three separate
+causes, all in MachLine's wake model, each isolated with single bodies, kept job dirs and small VTK scripts
+(mesh_check / clones / straddle / pierce / order / swap .py in %TEMP%\aerotelic_machline_*):
+ (a) Shedding edges come from a dihedral rule (default 90 deg, plus one panel facing downstream). The front
+     cowling's flat nose rim is a disc meeting a cylinder at exactly 90 deg, so 36 of its rim edges shed a wake
+     that runs back through the cowling: cowling alone 90 deg -> Cp -30964, Cz 435; at 110+ deg -> 0 rim edges,
+     Cp -0.85, Cz -0.066. Fused: 139 edges at 90 deg, 76 (the true TEs) at 110-150, then no cell beyond |Cp| 50.
+ (b) MachLine names the "top" and "bottom" panel of a shedding edge by TRIANGLE FILE ORDER (lower index = top).
+     The boolean emits the wing's TE triangle pairs in alternating order, so consecutive wake strips carry
+     opposite sign conventions, and every TE vertex whose two edges disagree is forced to zero circulation:
+     wing jumps 0.0001 (wing alone, all lower-first: 0.05-0.15), alive only at y 0.777/0.875 and HT y 0/0.066 where
+     the neighbours agree; the front boom (all lower-first) works. Not conditioning (LU == GMRES), not control-point
+     geometry (identical to the wing-alone case), not wake piercing (wing strips clear). Swapping the 51 TE pairs so
+     the lower side comes first restores the wing: jumps 0.044-0.13, wing Cz 0.31 on S_ref 1.808 (in-house 0.509).
+ (c) No wake routing: the aft boom's root strip (TE x 1.318, y 0.01-0.04, z 0.22) runs through the fuselage tail
+     cone at x 1.6-2.2; once it carries strength the fuselage shows Cp -158000 at x 1.47-1.58. The in-house solver
+     routes 7 such edges around the body on this model.
+ Also: the front boom's end caps carry 10 slivers (altitude 1.2e-5 m, the control-point offset) -> Cp -8000 on 4
+ cells when run alone, unchanged by offset 1e-7..1e-4 or a x10 scale (buried in the fused model); the wing's root TE
+ chain ends at y 0.004 because the sliver edge to the plane vertex is not detected, so the root strip is weak;
+ a full re-sort of the triangles by normal hangs MachLine in its control-point placement loop (swap pairs only).
+ In-house on the same mesh: C_L 0.6525 (wake 0.6599), wing 0.509, fuselage 0.083, HT 0.031, front boom 0.047.
+ PROPOSED, awaiting Matt: adapter orders each sharp-edge triangle pair lower-side-first (one sort in the VTK
+ writer); default wake_shedding_angle 120 (and the control in the Panel dialog); wake routing needs a MachLine
+ patch (wake_strip init along our routed polylines); boolean sliver cleanup at seams and caps.
+
+### 2026-12-11 (evening) -- MachLine solves the fused airframe: the in-house wake handed over
+
+Matt: "I pulled out the cowling from the model. Please implement the rest of the fixes that you proposed already."
+(His copy without the cowlings is ue/Projects/my_drone_6.yaml, untracked; my_drone.yaml still has them.)
+BUILT, all three fixes, plus one found on the way:
+ 1. core: tripanel::PlanWakes (tri_panel.hpp) -- Solve's preparation and wake plan without the solve (the same
+    code path, SolveImpl with a plan pointer, so nothing moved): prepared meshes with parents, the strips with
+    their routed paths, and per strip the shed edge's two vertices. tri_panel_check gained the check that the
+    plan is Solve's wake exactly (48 of 48 strips, paths within 0): 60/60.
+ 2. MachLine patch 3 (ue/tools/machline/PATCHES.md): geometry.wake_model.wake_edges_file -- a plain-text list
+    of shedding edges (vertex pairs) each with the two rails of its sheet as polylines of N points; those edges
+    shed (the angle rule is not consulted) and the strips follow the rails (N_panels = N-1); mirrored strips
+    mirror the rails. Patch 4: the control-point reflection loop capped at 50 (it cycled for ever on a
+    re-sorted mesh). Verified standalone on the fused job: MachLine's own 76 edges fed back as straight 2- and
+    3-point rails reproduce its result to eight digits (Cz 0.07509087). Rebuilt with the Kratos gfortran
+    (needs that env's Library\bin on PATH to run or even to compile -- silent exit 1 otherwise); installed.
+ 3. adapter (Entity/AerotelicMachLine.cpp): PlanWakes on the kept bodies (a body wholly on the far side still
+    dropped), the two triangles of every shedding edge written lower side first (normal less along the lift
+    direction, +y for a fin; 22 pairs swapped on BoolOp 1), the unused vertices of the prepared mesh dropped
+    (PlanWakes keeps the cut-away half's; MachLine puts a control point on every vertex and crashed with an
+    index of 4e8 -- the bounds-checked build found it), wakes.txt written with every strip at the longest
+    routed path's point count (cap 24 segments), MachLine's mu read back on both sides of every shed edge (the
+    clone included) for each strip's circulation -> Sol.wakes and lift_from_wake filled, so the trim's
+    pressure-vs-wake gate now runs for MachLine too. FOptions: bTaggedTrailingEdges (default) /
+    WakeSheddingAngleDeg 120 / MaxWakeSegments; SessionOptions() (env AEROTELIC_MACHLINE_WAKES=sharp,
+    AEROTELIC_MACHLINE_WAKE_ANGLE) used by SolveCaseNow; Panel dialog: checkbox + angle rows under Solver when
+    MachLine is chosen.
+ RESULT on my_drone BoolOp 1 (cowlings in), alpha 4, plane on: MachLine C_L 0.3973, from the wake 0.3932,
+ C_D 0.0140, Cp 2nd..98th -1.64..0.95, 62 strips (7 routed), wing share 0.3035, HT 0.0171, front boom 0.0330;
+ GMRES 552 it, 7.8 s with 1984 wake panels. In-house on the same mesh: 0.6525 (wake 0.6599), wing 0.509. The
+ gap is the coarse-mesh one seen on the wing alone (0.903 vs 0.651 coarse, 0.823 vs 0.799 refined), not the
+ wake. Probe gotcha: -Project= is the engine's own switch (the module never loads: "could not find the
+ class"); the probe now also takes -Yaml=.
+ NOT DONE: the boolean/cap sliver cleanup (a mesher task; the boolean's seam pass at 1 degree exists and the
+ fused mesh still has 259 triangles under 1 mm altitude) -- the MachLine result is clean without it.
+ my_drone_6 (Matt's copy, cowlings pulled, same BoolOp 1 otherwise), alpha 4: MachLine C_L 0.3975 (wake 0.3936),
+ wing 0.3033, HT 0.0169, front boom 0.0339, 64 strips/8 routed, 2682 unknowns in 4.6 s; in-house 0.6538 (wake
+ 0.6606), wing 0.5093, 5103 unknowns in 11.1 s. Suites: DocumentTest 386/3 (the three pre-existing TACS
+ Tri3Shell checks), RealProjectTest 47/0, LicenceTest 42/0. Matt: refresh_snapshot.bat then run_aerotelic_snapshot.bat.

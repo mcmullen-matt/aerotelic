@@ -5005,22 +5005,69 @@ reference area and about its moment reference, with the image when the
 plane is on (MachLine's own Cx Cy Cz go into the notes for comparison).
 Everything downstream -- `Derive`, the pressure and loading tabs, the
 trims, the load mapping onto the FEA, the commandlets -- reads it
-unchanged. What is not filled: the wake strips (MachLine's wake is its
-own), so `lift_from_wake` stays unset and the trim's pressure-versus-wake
-lift gate is skipped; the Trefftz loading comes from the binned pressures
-as before. With the symmetry plane on, a body wholly on the y < 0 side is
-dropped and the rest given whole with `mirror_about` (the in-house solver
-cuts a straddling body at the plane; MachLine handles the vertices on it).
+unchanged, the wake strips included (below), so the trim's
+pressure-versus-wake lift gate runs as with the in-house solver. The
+bodies go through the in-house preparation (`tripanel::PlanWakes`:
+vertices snapped onto the plane, a straddling body cut there and its y < 0
+side dropped, in-plane triangles left out; a body wholly on the far side
+is the image of one on this side and is dropped) and the y >= 0 half is
+given with `mirror_about`.
+
+**The wake is the in-house plan, handed over** (2026-12-11, after the
+fused my_drone airframe came out of MachLine as C_L 423 -- the diagnosis
+is in SESSION_LOG under that date). Three things in MachLine's own wake
+model did it: its shedding rule (an angle between adjacent normals, 90
+degrees by default, with a panel facing downstream) fired on the front
+cowling's flat nose rim, a disc meeting a cylinder at exactly 90, and the
+sheets ran back through the cowling (Cp -3e4); it names the "top" panel
+of a shedding edge by TRIANGLE FILE ORDER, so where the boolean had
+emitted the wing's trailing-edge pairs in alternating order consecutive
+strips carried opposite sign conventions and every vertex whose two edges
+disagreed was driven to zero circulation (the wing lost its lift
+entirely); and its sheets are always straight, so the aft boom's root
+sheet ran through the fuselage tail (Cp -1.6e5 once it carried strength).
+So the adapter now (1) plans the wake with the in-house solver's own code
+-- `tripanel::PlanWakes`, everything `Solve` does before the influence
+matrix: the mesh edges on the tagged trailing edges, the rim, centreline
+and buried-edge rules, the routing around bodies downstream -- and hands
+the strips to MachLine as a PRESCRIBED WAKE through a patch of ours
+(`wake_model.wake_edges_file`, the shedding edges by vertex pair with the
+two rails of each sheet as polylines; `ue/tools/machline/PATCHES.md`
+item 3), every strip with as many points as the longest routed path (24
+segments at most); (2) writes the two triangles of every shedding edge
+lower side first (the one whose normal points less along the lift
+direction, or less along +y for a fin), which fixes MachLine's top/bottom
+convention along every chain; (3) reads MachLine's `mu` back at both
+sides of every shed edge (the vertex and the clone MachLine makes there)
+for each strip's circulation, so `lift_from_wake` is filled. MachLine's
+own rule stays available (the dialog's checkbox off, or
+`AEROTELIC_MACHLINE_WAKES=sharp`) with its angle, defaulting to 120
+degrees rather than its 90 (`AEROTELIC_MACHLINE_WAKE_ANGLE`). One more
+patch caps MachLine's control-point reflection loop at 50, which could
+cycle for ever on a re-sorted mesh.
+
+On my_drone's fused airframe at alpha 4 this gives C_L 0.397 from the
+pressures against 0.393 from the wake circulation, Cp within -1.6 to 0.95
+over the 2nd to 98th percentiles, 62 strips of which 7 are routed around
+the fuselage, the wing's share 0.30 -- where the in-house solver on the
+same mesh gives 0.65 (wake 0.66) and the wing 0.51. The gap is the one
+the refinement study below found on the wing alone (the coarse
+constant-panel result sits high on this cambered, twisted section; the two
+converge near 0.80 to 0.82 at four times the panels), not the wake model.
 
 **In the dialogs.** The Panel Method dialog's set-up tab has a Solver
 combo (In-house panel method / MachLine); the choice is the document's for
 the session (`UAerotelicDocumentSubsystem::Get/SetAeroBackend`), so the
 Load Cases trims follow it, and the commandlets read
 `AEROTELIC_AERO_BACKEND=machline` for a headless run -- which is how the
-range optimiser would use it. The executable is found at
-`AEROTELIC_MACHLINE` or `ue/tools/machline/machline.exe`; the dialog says
-what to install when it is missing. `AEROTELIC_MACHLINE_KEEP=1` keeps the
-job folders.
+range optimiser would use it. With MachLine chosen two more rows appear:
+the wake checkbox (the tagged trailing edges, routed, as in-house; off =
+MachLine's own rule) and MachLine's sharp-edge angle for that rule
+(`AerotelicMachLine::SessionOptions()`, session-wide like the solver
+choice). The executable is found at `AEROTELIC_MACHLINE` or
+`ue/tools/machline/machline.exe`; the dialog says what to install when it
+is missing. `AEROTELIC_MACHLINE_KEEP=1` keeps the job folders
+(`bodies.vtk`, `wakes.txt`, `input.json`, `result.vtk`, `report.json`).
 
 **What the first comparison showed.** Same meshes, same references, alpha 4
 degrees, incompressible, the symmetry plane on:
@@ -5051,11 +5098,10 @@ the loft), so wakes come off the tips; at 120 degrees only the trailing
 edge sheds, but the uncloned tip edge then carries a pressure spike (Cp -26
 coarse, -2e4 fine, on ten tip panels; the lift changes by 0.1% with them
 excluded). On the fine mesh the rim edges also broke its clone placement
-("Failed to find t_p"), so 120 degrees was needed there; the adapter keeps
-90 as the default and exposes the angle. A tip-cap rule of its own, or
-tagging the shedding edges from the loft as the in-house solver does, is
-the right fix and would need a patch to MachLine (its edges are classified
-by angle only). (2) A fixed-size array in its vertex cloning (20 panels per
+("Failed to find t_p"), so 120 degrees was needed there. Tagging the
+shedding edges from the loft as the in-house solver does was the right
+fix, and is what the prescribed wake above now does (its own rule keeps a
+120-degree default when chosen). (2) A fixed-size array in its vertex cloning (20 panels per
 vertex) overflowed on a lofted tip vertex with 24; patched, see
 `ue/tools/machline/PATCHES.md`, with the format-string fix gfortran 15
 needs. (3) Its `higher` singularity order blew up on the coarse wing (Cp

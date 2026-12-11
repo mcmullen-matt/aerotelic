@@ -590,6 +590,31 @@ int main() {
 				double worst_clear = 1e300;
 				for (const WakeStrip& ws_ : routed.wakes) for (const Vec3& q : ws_.a_path) worst_clear = std::min(worst_clear, slab_sdf.Distance(q));
 				Check(worst_clear > 0.0, F("wake routing: every routed path point lies outside the slab (closest %.4f)", worst_clear));
+				// The plan alone (for a second solver) is Solve's wake: the same
+				// strips on the same panels along the same paths, each leaving its
+				// edge's two vertices.
+				{
+					WakePlan plan = PlanWakes({wing, slab}, stream6, ro);
+					bool same = plan.strips.size() == routed.wakes.size() && plan.strip_vertices.size() == plan.strips.size()
+						&& plan.bodies.size() == 2 && plan.bodies[0].mesh.triangles.size() == routed.bodies[0].mesh.triangles.size();
+					double worst = 0.0;
+					for (size_t k = 0; same && k < plan.strips.size(); ++k) {
+						const WakeStrip& a = plan.strips[k];
+						const WakeStrip& b = routed.wakes[k];
+						same = a.a_path.size() == b.a_path.size() && a.b_path.size() == b.b_path.size() && a.upper == b.upper && a.lower == b.lower && a.body == b.body;
+						for (size_t q = 0; same && q < a.a_path.size(); ++q) worst = std::max({worst, Distance(a.a_path[q], b.a_path[q]), Distance(a.b_path[q], b.b_path[q])});
+						if (!same) continue;
+						const TriMesh& m = plan.bodies[a.body].mesh;
+						const auto& e = plan.strip_vertices[k];
+						worst = std::max({worst, Distance(m.vertices[e[0]], a.a_path[0]), Distance(m.vertices[e[1]], a.b_path[0])});
+						// the two panels share that edge
+						const auto& tu = m.triangles[a.upper - plan.bodies[a.body].first_panel];
+						const auto& tl = m.triangles[a.lower - plan.bodies[a.body].first_panel];
+						auto has = [](const std::array<int, 3>& t, int v) { return t[0] == v || t[1] == v || t[2] == v; };
+						same = has(tu, e[0]) && has(tu, e[1]) && has(tl, e[0]) && has(tl, e[1]);
+					}
+					Check(same && worst < 1e-9, F("wake plan: PlanWakes gives Solve's strips (%.0f of %.0f, paths within %.1e)", (double)plan.strips.size(), (double)routed.wakes.size(), worst));
+				}
 			}
 		}
 		// ---- 8. flat-plate skin friction on a synthetic solution ----

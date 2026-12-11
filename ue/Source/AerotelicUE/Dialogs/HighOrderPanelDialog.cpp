@@ -1527,8 +1527,37 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 								S->LblInput->SetVisibility(EVisibility::Visible);
 							}
 						})
-						.ToolTipText(LOCTEXT("SolverTip", "In-house: constant source and doublet per triangle, Dirichlet (Morino), wakes from the tagged trailing edges, images, Trefftz loading. MachLine (USU AeroLab, a child process): doublets at the VERTICES, linear over each panel, constant sources, Dirichlet, wakes from every sharp edge with a panel facing downstream (90 degrees), GMRES; the same mesh and references; no wake-circulation lift check. The choice holds for the Load Cases trims too."))
+						.ToolTipText(LOCTEXT("SolverTip", "In-house: constant source and doublet per triangle, Dirichlet (Morino), wakes from the tagged trailing edges routed around bodies downstream, images, Trefftz loading. MachLine (USU AeroLab, a child process): doublets at the VERTICES, linear over each panel, constant sources, Dirichlet, GMRES, on the same mesh and references; its wake is the in-house plan handed over (below) unless its own sharp-edge rule is chosen. The choice holds for the Load Cases trims too."))
 						[ SNew(STextBlock).Text_Lambda([S]() { return FText::FromString(AerotelicAeroTrim::AeroBackendName(S->Backend)); }) ])
+				]
+				// MachLine's wake (2026-12-11): the in-house plan by default -- the tagged trailing edges, routed --
+				// or MachLine's own rule with its angle. Session-wide, like the solver choice.
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 0)
+				[
+					SNew(SBox).Visibility_Lambda([S]() { return S->Backend == AerotelicAeroTrim::EAeroBackend::MachLine ? EVisibility::Visible : EVisibility::Collapsed; })
+					[
+						SNew(SVerticalBox)
+						+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
+						[
+							FormRow(LOCTEXT("MlWakes", "MachLine wake:"),
+								SNew(SCheckBox)
+								.IsChecked_Lambda([]() { return AerotelicMachLine::SessionOptions().bTaggedTrailingEdges ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+								.OnCheckStateChanged_Lambda([](ECheckBoxState St) { AerotelicMachLine::SessionOptions().bTaggedTrailingEdges = St == ECheckBoxState::Checked; })
+								.ToolTipText(LOCTEXT("MlWakesTip", "Checked: MachLine sheds from the bodies' tagged trailing edges along the sheets the in-house solver plans (the rim, centreline and buried-edge rules; kinked around bodies downstream), and the wake-circulation lift check runs. Unchecked: MachLine's own rule -- every edge whose panel normals differ by more than the angle below with a panel facing downstream, sheets straight along the stream -- which on my_drone's fused airframe shed from a cowling's nose rim and ran a boom's sheet through the fuselage."))
+								[ SNew(STextBlock).Text(LOCTEXT("MlWakesLbl", "the tagged trailing edges, routed (as in-house)")) ])
+						]
+						+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
+						[
+							FormRow(LOCTEXT("MlAngle", "MachLine sharp-edge angle, deg:"),
+								SNew(SAerotelicNumericEntry)
+								.Value_Lambda([]() { return AerotelicMachLine::SessionOptions().WakeSheddingAngleDeg; })
+								.MinValue(10.0).MaxValue(179.0).Delta(5.0).Suffix(FText::GetEmpty())
+								.LiveUpdate(false)
+								.OnValueCommitted_Lambda([](double V, ETextCommit::Type) { AerotelicMachLine::SessionOptions().WakeSheddingAngleDeg = V; })
+								.IsEnabled_Lambda([]() { return !AerotelicMachLine::SessionOptions().bTaggedTrailingEdges; })
+								.ToolTipText(LOCTEXT("MlAngleTip", "For MachLine's own rule only: the angle between two panels' normals beyond which their edge sheds a wake (MachLine's default 90 flags a flat nose's rim and a wing-fuselage junction; 120 sheds from sharp trailing edges alone).")))
+						]
+					]
 				]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
 				[ FormRow(LOCTEXT("Aoa", "Angle of attack, deg:"), SAssignNew(S->AlphaBox, SEditableTextBox).Text(FText::FromString(TEXT("4"))).ToolTipText(LOCTEXT("AoaTip", "One angle, or a comma separated list: 0, 2, 4, 6"))) ]

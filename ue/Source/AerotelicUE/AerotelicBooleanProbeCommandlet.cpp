@@ -649,6 +649,9 @@ int32 UAerotelicBooleanProbeCommandlet::Main(const FString& Params)
 
 	FString Project = FPaths::Combine(FPaths::ProjectDir(), TEXT("Projects"), TEXT("my_drone.yaml"));
 	FParse::Value(*Params, TEXT("Project="), Project);
+	// -Project= is also the engine's own switch for the .uproject, which it hijacks
+	// before the commandlet runs ("could not find the class"): -Yaml= is the safe spelling.
+	FParse::Value(*Params, TEXT("Yaml="), Project);
 	FString Op = TEXT("fuse");
 	FParse::Value(*Params, TEXT("Op="), Op);
 	FString IncludeList, ExcludeList;
