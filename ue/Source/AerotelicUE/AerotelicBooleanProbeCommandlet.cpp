@@ -88,6 +88,7 @@ namespace
 		AerotelicAeroTrim::FSetup S;
 		S.Entities.Add(Entity);
 		S.bFuse = true;
+		S.Backend = Doc->GetAeroBackend();   // AEROTELIC_AERO_BACKEND=machline
 		S.WakeChords = 20.0;
 		S.bSymmetry = !bNoSymmetry && AerotelicAeroTrim::DefaultSymmetry(Es);
 		AerotelicAeroTrim::DefaultReferences(Es, S.ReferenceArea, S.ReferenceLength);
@@ -430,6 +431,7 @@ namespace
 		AerotelicAeroTrim::FSetup S;
 		for (AAerotelicEntityActor* E : Panelable) S.Entities.Add(E);
 		S.bFuse = true;
+		S.Backend = Doc->GetAeroBackend();   // AEROTELIC_AERO_BACKEND=machline
 		S.WakeChords = 20.0;
 		S.bSymmetry = !FParse::Param(*Params, TEXT("NoSymmetry")) && AerotelicAeroTrim::DefaultSymmetry(Panelable);
 		AerotelicAeroTrim::DefaultReferences(Panelable, S.ReferenceArea, S.ReferenceLength);
