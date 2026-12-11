@@ -131,10 +131,16 @@ namespace AerotelicAeroTrim
 		int32 NBody = 0, NWake = 0;
 	};
 
+	// Which panel-flow solver (2026-12-11): the in-house constant-panel code on
+	// the triangulation, or MachLine (AerotelicMachLine.h) as a child process.
+	enum class EAeroBackend : uint8 { InHouse = 0, MachLine = 1 };
+	const TCHAR* AeroBackendName(EAeroBackend B);
+
 	// What the paneling needs to know.
 	struct FSetup
 	{
 		TArray<TWeakObjectPtr<AAerotelicEntityActor>> Entities;
+		EAeroBackend Backend = EAeroBackend::InHouse;
 		bool bSymmetry = false;
 		bool bFuse = true;                      // fuse overlapping bodies before paneling
 		double WakeChords = 20.0;               // wake length in reference lengths
@@ -172,10 +178,12 @@ namespace AerotelicAeroTrim
 	// model's own (the model is put back as it was). Game thread. Throws on
 	// a model that will not build or when nothing has a mesh.
 	TSharedPtr<FCase> BuildCase(const FSetup& Setup, double AlphaDeg, double BetaDeg, const FControl* Control = nullptr, double DeltaDeg = 0.0);
-	// The solver options a setup's cases are solved with.
+	// The solver options a setup's cases are solved with. The backend rides
+	// along in Options::backend_tag (0 in-house, 1 MachLine) so the six
+	// callers of SolveCaseNow need no new argument.
 	tripanel::Options SolveOptions(const FSetup& Setup, const aerotelic::Vec3* MomentReference = nullptr);
 	// Solves a built case on the calling thread (the dialogs use FRunner or
-	// their own worker; the tests this).
+	// their own worker; the tests this), with the backend the options name.
 	void SolveCaseNow(FCase& C, const tripanel::Options& Options);
 	// What is read off a solved case: wind-axis coefficients in all and per
 	// share, the Cp percentile range, the shares' panel masks.

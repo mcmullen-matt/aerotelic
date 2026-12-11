@@ -4942,3 +4942,131 @@ with "Diagnose the optimisation run at <folder>..." placed in the input box
 for the designer to send or edit. `wing_author.bat` and `diagnose.bat`
 remain as command lines for scripts and tests, and `agent_server.py`
 keeps `--mode author|diagnose` for them.
+
+## MachLine as a second panel-flow solver (2026-12-11, a spike)
+
+Matt's observation on the in-house code: a constant doublet per triangle
+makes the potential discontinuous at every edge, and a panel-based method
+carries about twice the unknowns of a vertex-based one (Euler: F = 2V - 4).
+MachLine (USU AeroLab, github.com/usuaero/MachLine, MIT) is a vertex-based
+linear panel method on unstructured triangles -- doublets at the vertices,
+linear over each panel, constant sources on the panels, the Dirichlet
+(Morino) formulation, wakes shed automatically from every edge sharper
+than a set angle with a panel facing downstream, GMRES -- on the
+Prandtl-Glauert equation, subsonic and supersonic. He asked for it as a
+spike inside the application, configured and run through the existing
+dialogs, sensitivities later.
+
+**The binary.** Fortran, no dependencies beyond gfortran. Built on Windows
+with the Kratos environment's gfortran 15 (`micromamba/envs/Kratos`),
+after one source patch: twenty format strings of the form `'(a i7 a)'`
+lack the commas gfortran 15 requires between descriptors (a runtime abort
+at the first `write`); a regex adds them. The result is
+`ue/tools/machline/machline.exe` with the five gfortran runtime DLLs
+beside it, 800 KB plus 18 MB, self-contained on a clean PATH; the spike
+tree stays in `devel_1\machline_spike\MachLine`. Its own tests: the sphere
+(2,400 panels) in 0.34 s, the half wing with its mirror (1,336 panels, 19
+shedding edges, 1,408 unknowns, GMRES 313 iterations) in 0.67 s, a
+4,080-panel fuselage in 2.2 s.
+
+**The contract** (from the source, since the wiki is the only
+documentation): one JSON argument, paths relative to the process's working
+directory; the mesh a legacy VTK polydata of triangles (or ASCII STL, or
+Cart3D tri), outward normals by vertex order, one shared point list; the
+free stream as a VELOCITY VECTOR (no angle keys); `mirror_about: xz` for a
+half mesh; `reference.area`, `.length`, `.CG`; the wake's shedding angle
+and Trefftz distance; the formulation and matrix solver. Out: `report.json`
+(mesh counts, system size, iterations, residual, timing, Cp range, Cx Cy Cz
+over `S_ref`, CMx CMy CMz over `l_ref` alone) and a body VTK with `C_p_inc`
+per cell, `sigma`, `v`, `dC_f`, and `mu` per POINT. Three traps: a mesh
+path with a dot anywhere before the extension is misread (the reader takes
+the first dot), output directories are not created, and there is no exit
+code -- success is the stdout line `MachLine exited successfully`. The
+sensitivities Matt mentioned are not in this checkout (an unread
+`calc_adjoint` key only).
+
+**The integration** (`ue/Source/AerotelicUE/Entity/AerotelicMachLine.h/.cpp`).
+The application has exactly one call into the in-house solver,
+`SolveCaseNow` in `AerotelicAeroTrim.cpp`, reached from six places (the
+Panel dialog, the Load Cases trim runner, the range-evaluation, measure
+and boolean-probe commandlets, the document test). `FSetup` gained
+`Backend` (`EAeroBackend::InHouse | MachLine`); `SolveOptions` copies it
+into a new `tripanel::Options::backend_tag`, which `Solve` ignores, so the
+six callers pass it through unchanged and `SolveCaseNow` dispatches. The
+adapter writes the case's bodies (fused, placed, as the in-house solver
+would take them) as one polydata into a dot-free temp folder with the JSON
+beside it, runs the executable with that folder as its working directory,
+and pours the result into the in-house `Solution`: per body the same
+triangles with centre, normal, area and `C_p_inc`; the doublet strength per
+panel as the mean of its vertices' `mu`; the surface speed from Cp along the
+stream's tangential part (MachLine's own `v` per cell could replace this);
+force and moment coefficients re-summed from the panels over the setup's
+reference area and about its moment reference, with the image when the
+plane is on (MachLine's own Cx Cy Cz go into the notes for comparison).
+Everything downstream -- `Derive`, the pressure and loading tabs, the
+trims, the load mapping onto the FEA, the commandlets -- reads it
+unchanged. What is not filled: the wake strips (MachLine's wake is its
+own), so `lift_from_wake` stays unset and the trim's pressure-versus-wake
+lift gate is skipped; the Trefftz loading comes from the binned pressures
+as before. With the symmetry plane on, a body wholly on the y < 0 side is
+dropped and the rest given whole with `mirror_about` (the in-house solver
+cuts a straddling body at the plane; MachLine handles the vertices on it).
+
+**In the dialogs.** The Panel Method dialog's set-up tab has a Solver
+combo (In-house panel method / MachLine); the choice is the document's for
+the session (`UAerotelicDocumentSubsystem::Get/SetAeroBackend`), so the
+Load Cases trims follow it, and the commandlets read
+`AEROTELIC_AERO_BACKEND=machline` for a headless run -- which is how the
+range optimiser would use it. The executable is found at
+`AEROTELIC_MACHLINE` or `ue/tools/machline/machline.exe`; the dialog says
+what to install when it is missing. `AEROTELIC_MACHLINE_KEEP=1` keeps the
+job folders.
+
+**What the first comparison showed.** Same meshes, same references, alpha 4
+degrees, incompressible, the symmetry plane on:
+
+| case | panels (half) | in-house C_L | MachLine C_L | lift slope /rad |
+|---|---|---|---|---|
+| hershey_bar Wing 1 (AR 20, NACA 0012, +4 deg twist) | 932 vertices | 0.646 | 0.653 | 5.25 / 5.35 |
+| my_drone Wing, coarse (automatic grid) | 1,712 tris | 0.903 | 0.651 | 4.51 / 4.54 |
+| my_drone Wing, 44 x 70 grid | 6,508 tris | 0.823 | 0.799 (rim edges excluded) | 4.98 / -- |
+
+On the plain wing the two agree within 1.2% on lift and 2% on slope, with
+MachLine's own Cz matching the re-summed force to four figures and the
+mirrored half giving the same lift as the whole wing solved without a
+plane. On my_drone's wing -- a 20% FX 66-S-196 section with 3.8% camber and
+a quadratic twist bump -- they disagreed by 28% on the coarse grid, and the
+refinement says why: the in-house answer fell from 0.903 to 0.823 at four
+times the panels, so the coarse constant-panel result was not converged on
+this cambered, twisted section, while MachLine rose from 0.65 to 0.80 once
+its wake was shed from the trailing edge alone. The two are converging on
+about 0.80 to 0.82. MachLine solves the coarse half wing in 0.14 s against
+the in-house 5 s on the whole wing (463 unknowns against 1,712).
+
+**Three MachLine findings on the way.** (1) Its automatic wake rule, a
+90-degree angle between adjacent normals with a panel facing downstream,
+flags a lofted wing's TIP-CAP RIM as well as the trailing edge (42 shedding
+edges against the 32 trailing-edge segments the in-house solver tags from
+the loft), so wakes come off the tips; at 120 degrees only the trailing
+edge sheds, but the uncloned tip edge then carries a pressure spike (Cp -26
+coarse, -2e4 fine, on ten tip panels; the lift changes by 0.1% with them
+excluded). On the fine mesh the rim edges also broke its clone placement
+("Failed to find t_p"), so 120 degrees was needed there; the adapter keeps
+90 as the default and exposes the angle. A tip-cap rule of its own, or
+tagging the shedding edges from the loft as the in-house solver does, is
+the right fix and would need a patch to MachLine (its edges are classified
+by angle only). (2) A fixed-size array in its vertex cloning (20 panels per
+vertex) overflowed on a lofted tip vertex with 24; patched, see
+`ue/tools/machline/PATCHES.md`, with the format-string fix gfortran 15
+needs. (3) Its `higher` singularity order blew up on the coarse wing (Cp
+-118) and a control-point offset of 1e-3 instead of 1.1e-5 moved the lift
+12%, so the lower order with the small direct offset is what the adapter
+uses.
+
+**Not done, and next.** The optimiser can run on MachLine today through
+the environment variable, with the Trefftz loading from the binned
+pressures, but no run has been made yet. Shedding-edge control, a tip-cap
+treatment, and MachLine's adjoint sensitivities (not in this checkout) are
+the three things to take up if the spike goes further; a Johnson-code
+reference on my_drone's wing would settle the converged lift. The Load
+Cases trims under MachLine are untested by hand.

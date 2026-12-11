@@ -23,6 +23,7 @@
 #include "AerotelicBooleanModel.h"
 #include "AerotelicAeroLoads.h"
 #include "AerotelicMassProperties.h"
+#include "AerotelicMachLine.h"
 
 namespace AerotelicAeroTrim
 {
@@ -548,6 +549,11 @@ namespace AerotelicAeroTrim
 		return C;
 	}
 
+	const TCHAR* AeroBackendName(EAeroBackend B)
+	{
+		return B == EAeroBackend::MachLine ? TEXT("MachLine") : TEXT("In-house panel method");
+	}
+
 	tripanel::Options SolveOptions(const FSetup& Setup, const aerotelic::Vec3* MomentReference)
 	{
 		tripanel::Options Opt;
@@ -555,6 +561,7 @@ namespace AerotelicAeroTrim
 		Opt.reference_area = Setup.ReferenceArea > 0.0 ? Setup.ReferenceArea : 1.0;
 		Opt.wake_length = Setup.WakeChords * (Setup.ReferenceLength > 0.0 ? Setup.ReferenceLength : 1.0);
 		if (MomentReference != nullptr) Opt.moment_reference = *MomentReference;
+		Opt.backend_tag = Setup.Backend == EAeroBackend::MachLine ? 1 : 0;
 		return Opt;
 	}
 
@@ -563,7 +570,14 @@ namespace AerotelicAeroTrim
 		C.MomentReference = Options.moment_reference;
 		C.bImagedSolve = Options.symmetry_y.has_value();
 		C.ReferenceAreaSolved = Options.reference_area > 0.0 ? Options.reference_area : 1.0;
-		C.Sol = tripanel::Solve(C.Bodies, C.Stream, Options);
+		if (Options.backend_tag == 1)
+		{
+			C.Sol = AerotelicMachLine::Solve(C.Bodies, C.Stream, Options);
+		}
+		else
+		{
+			C.Sol = tripanel::Solve(C.Bodies, C.Stream, Options);
+		}
 		C.bSolved = true;
 	}
 

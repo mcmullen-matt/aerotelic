@@ -294,6 +294,7 @@ namespace
 			Panelable = EntitiesOf(A.bodies, true);
 			if (Panelable.Num() == 0) return false;
 			for (AAerotelicEntityActor* E : Panelable) Setup.Entities.Add(E);
+			if (const UAerotelicDocumentSubsystem* D = UAerotelicDocumentSubsystem::Get()) Setup.Backend = D->GetAeroBackend();
 			Setup.bSymmetry = AerotelicAeroTrim::DefaultSymmetry(Panelable);
 			AerotelicAeroTrim::DefaultReferences(Panelable, Setup.ReferenceArea, Setup.ReferenceLength);
 			return true;

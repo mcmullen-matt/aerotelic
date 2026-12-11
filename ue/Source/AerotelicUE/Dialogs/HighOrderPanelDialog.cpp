@@ -50,6 +50,7 @@
 // Last: OCCT's Handle() macro vs engine headers.
 #include "aerotelic/colormaps.hpp"
 #include "Entity/AerotelicAeroTrim.h"
+#include "Entity/AerotelicMachLine.h"
 #include "Entity/AerotelicDocumentSubsystem.h"
 #include "Entity/AerotelicEntityActor.h"
 
@@ -294,6 +295,9 @@ namespace
 		TSharedPtr<SAerotelicBodyPicker> Picker;
 		TSharedPtr<SCheckBox> SymmetryCheck, FuseCheck, ShowMeshCheck;
 		bool bSymmetryTouched = false;
+		// The solver (2026-12-11): the in-house code or MachLine, chosen on the set-up tab.
+		AerotelicAeroTrim::EAeroBackend Backend = AerotelicAeroTrim::EAeroBackend::InHouse;
+		TArray<TSharedPtr<FString>> BackendNames;
 		double WakeChords = 20.0;
 		// The skin-friction estimate's Reynolds number PER UNIT LENGTH (V / nu,
 		// per project length unit) and the transition Re_x (2026-11-28; the
@@ -418,6 +422,7 @@ namespace
 		{
 			AerotelicAeroTrim::FSetup S;
 			for (AAerotelicEntityActor* E : Chosen()) S.Entities.Add(E);
+			S.Backend = Backend;
 			S.bSymmetry = SymmetryCheck.IsValid() && SymmetryCheck->IsChecked();
 			S.bFuse = !FuseCheck.IsValid() || FuseCheck->IsChecked();
 			S.WakeChords = WakeChords;
@@ -1406,6 +1411,8 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 	S->Window = Window;
 	const UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get();
 	S->Units = Doc != nullptr ? Doc->GetUnits() : aerotelic::UnitSystem{};
+	S->Backend = Doc != nullptr ? Doc->GetAeroBackend() : AerotelicAeroTrim::EAeroBackend::InHouse;
+	S->BackendNames = { MakeShared<FString>(AerotelicAeroTrim::AeroBackendName(AerotelicAeroTrim::EAeroBackend::InHouse)), MakeShared<FString>(AerotelicAeroTrim::AeroBackendName(AerotelicAeroTrim::EAeroBackend::MachLine)) };
 	const FText AreaSuffix = FText::FromString(FString(TEXT(" ")) + UTF8_TO_TCHAR(S->Units.AreaName().c_str()));
 	const FText LengthSuffix = FText::FromString(FString(TEXT(" ")) + UTF8_TO_TCHAR(S->Units.LengthName()));
 	const FText PerLengthSuffix = FText::FromString(FString(TEXT(" /")) + UTF8_TO_TCHAR(S->Units.LengthName()));
@@ -1502,6 +1509,27 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 		[
 			MakeGroup(LOCTEXT("FreeStream", "Operating conditions and references"),
 				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
+				[
+					FormRow(LOCTEXT("Solver", "Solver:"),
+						SNew(SComboBox<TSharedPtr<FString>>).OptionsSource(&S->BackendNames).InitiallySelectedItem(S->BackendNames[S->Backend == AerotelicAeroTrim::EAeroBackend::MachLine ? 1 : 0])
+						.OnGenerateWidget_Lambda([](TSharedPtr<FString> N) { return SNew(STextBlock).Text(FText::FromString(*N)); })
+						.OnSelectionChanged_Lambda([S](TSharedPtr<FString> N, ESelectInfo::Type)
+						{
+							if (!N.IsValid()) return;
+							S->Backend = (*N == AerotelicAeroTrim::AeroBackendName(AerotelicAeroTrim::EAeroBackend::MachLine)) ? AerotelicAeroTrim::EAeroBackend::MachLine : AerotelicAeroTrim::EAeroBackend::InHouse;
+							// The choice is the document's for the session: the Load Cases trims and the commandlets follow it.
+							if (UAerotelicDocumentSubsystem* D = UAerotelicDocumentSubsystem::Get()) D->SetAeroBackend(S->Backend);
+							FString Why;
+							if (S->Backend == AerotelicAeroTrim::EAeroBackend::MachLine && !AerotelicMachLine::IsAvailable(Why) && S->LblInput.IsValid())
+							{
+								S->LblInput->SetText(FText::FromString(Why));
+								S->LblInput->SetVisibility(EVisibility::Visible);
+							}
+						})
+						.ToolTipText(LOCTEXT("SolverTip", "In-house: constant source and doublet per triangle, Dirichlet (Morino), wakes from the tagged trailing edges, images, Trefftz loading. MachLine (USU AeroLab, a child process): doublets at the VERTICES, linear over each panel, constant sources, Dirichlet, wakes from every sharp edge with a panel facing downstream (90 degrees), GMRES; the same mesh and references; no wake-circulation lift check. The choice holds for the Load Cases trims too."))
+						[ SNew(STextBlock).Text_Lambda([S]() { return FText::FromString(AerotelicAeroTrim::AeroBackendName(S->Backend)); }) ])
+				]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
 				[ FormRow(LOCTEXT("Aoa", "Angle of attack, deg:"), SAssignNew(S->AlphaBox, SEditableTextBox).Text(FText::FromString(TEXT("4"))).ToolTipText(LOCTEXT("AoaTip", "One angle, or a comma separated list: 0, 2, 4, 6"))) ]
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)

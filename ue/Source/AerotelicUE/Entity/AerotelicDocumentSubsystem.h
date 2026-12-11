@@ -14,6 +14,7 @@
 class AAerotelicEntityActor;
 class UWorld;
 struct FAerotelicAeroLoadCase;
+namespace AerotelicAeroTrim { enum class EAeroBackend : uint8; }
 namespace aerotelic { class Airfoil; struct BodyStructurePlan; }
 
 // Owns the current project: the entity list, the file path and the current
@@ -97,6 +98,13 @@ public:
 	bool IsOptimizationRunning();
 	void StopOptimization();
 	const FString& OptimizationOutDir() const { return OptOutDir; }
+
+	// ---- the panel-flow solver for the session (2026-12-11) ----
+	// Chosen on the Panel Method dialog's set-up tab; the Load Cases trims
+	// and the commandlets (AEROTELIC_AERO_BACKEND=machline) follow it. Not
+	// saved with the project.
+	AerotelicAeroTrim::EAeroBackend GetAeroBackend() const;
+	void SetAeroBackend(AerotelicAeroTrim::EAeroBackend B);
 
 	// The project's units (Geometry -> Units; aerotelic/units.hpp): what
 	// every typed length and mass means. Changing them converts nothing --
@@ -430,6 +438,7 @@ private:
 	// The running optimisation driver (range_opt.py) and its output folder.
 	FProcHandle OptProc;
 	FString OptOutDir;
+	uint8 AeroBackendTag = 0;   // EAeroBackend as its underlying value (0 in-house, 1 MachLine)
 	// DependsOn's recursion over anchor + boolean edges, with a visited set so a
 	// malformed file cannot loop it.
 	bool DependsOnImpl(const AAerotelicEntityActor* Entity, const AAerotelicEntityActor* Other, TSet<const AAerotelicEntityActor*>& Seen) const;

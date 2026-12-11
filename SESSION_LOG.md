@@ -1845,3 +1845,28 @@ optimization11 eval 143 at 195.8 km; the 12-03 range_opt run's 28 L/D is an olde
 1.45 kg between optimization11's and opt10's bests is all structure -- 0.3 vs 0.2 mm floors, and the fuselage skin at
 0.95 mm vs 0.51 because optimization11's fuselage has no longerons (opt10: four at around 0.125/0.375/0.625/0.875,
 full length, ~32 mm deep, 0.2 mm, 90 g total) so the 6 Hz mode had to be carried by the skin (+1.3 kg).
+
+### 2026-12-11 -- MachLine spike: a second panel-flow solver inside the application
+
+Matt: commit everything, download MachLine (usuaero/MachLine), create a spike, integrate it through the existing
+dialogs, no adjoint yet. Preceded by his two observations on the in-house code (potential discontinuous across
+edges; F ~ 2V unknowns) and my primer on the derivations.
+BUILT: machline.exe natively on Windows with the Kratos env's gfortran 15 (two source patches: comma-less format
+strings, a fixed-20 clone array -> PATCHES.md); installed with its 5 runtime DLLs in ue/tools/machline. Adapter
+Entity/AerotelicMachLine.h/.cpp: bodies -> one VTK polydata (dot-free temp dir, CWD = the dir), JSON in, report +
+body VTK out, poured into tripanel::Solution (panels' centre/normal/area/Cp, mu from the vertices, forces re-summed
+over S_ref with the image; no wakes, lift_from_wake unset -> the trim's wake gate is skipped). The plane handled as
+the in-house solver does (snap, CutMeshByPlanes, keep y>=0, drop in-plane triangles, parent map). Dispatch: FSetup::
+Backend -> tripanel::Options::backend_tag (a tag Solve ignores) -> SolveCaseNow; the six callers unchanged. Panel
+dialog: Solver combo; the choice is the document's for the session (Get/SetAeroBackend) so Load Cases trims follow;
+commandlets read AEROTELIC_AERO_BACKEND=machline; AEROTELIC_MACHLINE / AEROTELIC_MACHLINE_KEEP. Measure commandlet
+no longer writes a NaN for a missing wake lift (TJsonWriter emits an invalid token).
+COMPARED (alpha 4, plane on): hershey AR 20 NACA 0012 +4 deg twist: 0.646 vs 0.653 (slopes 5.25 / 5.35). my_drone
+Wing coarse: 0.903 vs 0.651 (28%); refined 44x70: in-house 0.823, MachLine 0.799 (rim edges excluded) -> converging
+near 0.80-0.82; the coarse in-house number was unconverged on the cambered/twisted FX section. MachLine 0.14 s vs
+5 s. FINDINGS: MachLine's 90-deg wake rule flags the tip-cap rim (42 shedding edges vs 32 TE segments) and shed
+wakes from the tips; 120 deg sheds the TE alone but leaves a Cp spike at the uncloned tip edge; on the fine mesh the
+rim broke its clone placement (t_p) so 120 was required; `higher` order blew up; offset 1e-3 vs 1.1e-5 moves lift 12%.
+Core tri_panel_check 59/59; editor builds; DocumentTest run (result in the commit). Matt's snapshot needs a refresh.
+NEXT if continued: shedding-edge control / tip-cap rule (a MachLine patch), an optimisation run on MachLine, a
+Johnson reference on my_drone's wing, MachLine's adjoint (not in this checkout).

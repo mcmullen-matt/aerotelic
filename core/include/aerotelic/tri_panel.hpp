@@ -119,6 +119,9 @@ struct Options {
 	// (a cylinder's crosswise peak); a fit on neighbours lying in a line can
 	// give anything. See BodyResult::capped_panels.
 	double max_speed_ratio = 4.0;
+	// Not read by Solve: a tag the application uses to route a case to another
+	// solver with these same options (0 = this solver; 1 = MachLine).
+	int backend_tag = 0;
 };
 
 struct PanelResult {

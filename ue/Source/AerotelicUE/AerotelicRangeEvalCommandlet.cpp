@@ -735,6 +735,7 @@ int32 UAerotelicRangeEvalCommandlet::Main(const FString& Params)
 	Setup.bFuse = true;
 	Setup.WakeChords = NumberOr(Design, TEXT("wake_chords"), 20.0);
 	Setup.bSymmetry = AerotelicAeroTrim::DefaultSymmetry(Panelable);
+	Setup.Backend = Doc->GetAeroBackend();   // AEROTELIC_AERO_BACKEND=machline switches the solver for a run
 	AerotelicAeroTrim::DefaultReferences(Panelable, Setup.ReferenceArea, Setup.ReferenceLength);
 	const double AreaSI = Setup.ReferenceArea * Doc->GetUnits().AreaToSI();
 	const double Nu = NumberOr(ObjectOr(Design, TEXT("cruise")), TEXT("nu"), 1.4607e-5);   // m^2/s, air at sea level

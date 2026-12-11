@@ -101,7 +101,8 @@ namespace
 		TSharedPtr<FJsonObject> J = MakeShared<FJsonObject>();
 		J->SetNumberField(TEXT("alpha_deg"), C.AlphaDeg);
 		J->SetNumberField(TEXT("CL"), C.CL);
-		J->SetNumberField(TEXT("CL_wake"), C.Sol.lift_from_wake.value_or(std::numeric_limits<double>::quiet_NaN()));
+		// A backend without a wake (MachLine) leaves it unset; TJsonWriter would write an invalid NaN token.
+		if (C.Sol.lift_from_wake.has_value()) J->SetNumberField(TEXT("CL_wake"), *C.Sol.lift_from_wake);
 		J->SetNumberField(TEXT("CD_pressure"), C.CD);
 		J->SetNumberField(TEXT("Cm_origin"), C.Cm);
 		J->SetNumberField(TEXT("C_roll"), C.Cl); // not "Cl": FJsonObject keys are case-insensitive and it would overwrite CL
@@ -202,6 +203,7 @@ int32 UAerotelicMeasureCommandlet::Main(const FString& Params)
 		S.Entities.Add(E);
 		S.bFuse = true;
 		S.WakeChords = 20.0;
+		S.Backend = Doc->GetAeroBackend();   // AEROTELIC_AERO_BACKEND=machline
 		S.bSymmetry = AerotelicAeroTrim::DefaultSymmetry(Es);
 		AerotelicAeroTrim::DefaultReferences(Es, S.ReferenceArea, S.ReferenceLength);
 		P->SetNumberField(TEXT("reference_area"), S.ReferenceArea);
@@ -219,10 +221,10 @@ int32 UAerotelicMeasureCommandlet::Main(const FString& Params)
 			{
 				P->SetObjectField(TEXT("at_alpha_plus_2"), CaseJson(*C1));
 				const double Slope = (C1->CL - C0->CL) / 2.0;
-				const double SlopeWake = (C1->Sol.lift_from_wake.value_or(C1->CL) - C0->Sol.lift_from_wake.value_or(C0->CL)) / 2.0;
 				P->SetNumberField(TEXT("CL_alpha_per_deg"), Slope);
 				P->SetNumberField(TEXT("CL_alpha_per_rad"), Slope * 180.0 / PI);
-				P->SetNumberField(TEXT("CL_alpha_wake_per_rad"), SlopeWake * 180.0 / PI);
+				if (C0->Sol.lift_from_wake.has_value() && C1->Sol.lift_from_wake.has_value())
+					P->SetNumberField(TEXT("CL_alpha_wake_per_rad"), (*C1->Sol.lift_from_wake - *C0->Sol.lift_from_wake) / 2.0 * 180.0 / PI);
 				// Zero-lift angle from the two points.
 				if (std::fabs(Slope) > 1e-9) P->SetNumberField(TEXT("alpha_zero_lift_deg"), Alpha - C0->CL / Slope);
 			}

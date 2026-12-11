@@ -1,6 +1,7 @@
 #include "AerotelicDocumentSubsystem.h"
 #include "Widgets/MessageBox.h"
 #include "AerotelicAeroLoads.h"
+#include "AerotelicAeroTrim.h"
 #include "AerotelicEntityActor.h"
 #include "AerotelicBooleanModel.h"
 #include "AerotelicBodyStructure.h"
@@ -21,6 +22,10 @@
 #include "DesktopPlatformModule.h"
 #include "IDesktopPlatform.h"
 #include "Framework/Application/SlateApplication.h"
+#include "HAL/PlatformMisc.h"
+#ifdef GetEnvironmentVariable
+#undef GetEnvironmentVariable
+#endif
 
 #if WITH_EDITOR
 #include "Editor.h"
@@ -2118,6 +2123,22 @@ bool UAerotelicDocumentSubsystem::ResolveSurfaceAnchor(AAerotelicEntityActor* Dr
 // ===========================================================================
 // The range optimisation run (Model > Optimization, 2026-12-04)
 // ===========================================================================
+AerotelicAeroTrim::EAeroBackend UAerotelicDocumentSubsystem::GetAeroBackend() const
+{
+	// The environment can pin it for a headless run (AEROTELIC_AERO_BACKEND=machline).
+	if (AeroBackendTag == 0)
+	{
+		const FString Env = FPlatformMisc::GetEnvironmentVariable(TEXT("AEROTELIC_AERO_BACKEND")).ToLower();
+		if (Env == TEXT("machline")) return AerotelicAeroTrim::EAeroBackend::MachLine;
+	}
+	return AeroBackendTag == 1 ? AerotelicAeroTrim::EAeroBackend::MachLine : AerotelicAeroTrim::EAeroBackend::InHouse;
+}
+
+void UAerotelicDocumentSubsystem::SetAeroBackend(AerotelicAeroTrim::EAeroBackend B)
+{
+	AeroBackendTag = B == AerotelicAeroTrim::EAeroBackend::MachLine ? 1 : 0;
+}
+
 bool UAerotelicDocumentSubsystem::StartOptimization(const FString& Exe, const FString& Params, const FString& WorkingDir, const FString& OutDir, FString& OutError)
 {
 	if (IsOptimizationRunning()) { OutError = TEXT("an optimisation is already running"); return false; }
