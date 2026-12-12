@@ -1,0 +1,25 @@
+# Aerotelic optimisation process (Model > Optimization): one run of ue/tools/range_opt.py.
+# Paths are relative to this file. A thickness variable is sized by the inner TACS loop
+# (its group shares one value); every other variable belongs to the outer simplex.
+aerotelic_optimization: 1
+project: my_drone_6.yaml
+description: ""
+design_variables:
+  []
+constraints:
+  functions:
+    []
+  structure: {ks_limit: 1, f_min_hz: 6}
+load_cases:
+  cases: []
+  cruise: ""
+  modes: ""
+run:
+  output: my_drone_6_optimization
+  max_evals: 60
+  budget_hours: 10
+  passes: 2
+  weight_tolerance: 0.02
+  sizing: true
+  sizing_max_iter: 12
+  sizing_ftol: 0.0001

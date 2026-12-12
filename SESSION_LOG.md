@@ -2125,3 +2125,37 @@ picks the 90th percentile and reports "below the solver's resolution".
 NEXT (the structure plumbing, UE side): the FEA node set's provenance -- skin node = fused-surface vertex (boolean
 provenance), rib disc node = MeshRibDiscs formula, spar/stringer = lerp -- so that d(nodes)/dp composes from the
 geometry Jacobian and dF/dp = sum dF/dX . dX/dp.
+
+### 2026-12-12 (end of session) -- WHERE WE LEFT OFF (read this first next session)
+
+Matt: "Save all working into the git repo. Save this last set of correspondence, as a reminder on where we left off."
+Everything is committed on main (local, 20 commits ahead of origin/main; NOT pushed -- push has not been authorised).
+
+STATE OF THE GRADIENT OPTIMISER PLAN (core/docs/geometry_ad_survey.md sections 5, 7, 9 are the full record):
+  DONE: wing mesh Jacobian by forward-mode AD (wing_sensitivity.hpp, 31/31); rib discs in core with node formulas
+  (rib_discs.hpp, 17/17); frequency constraint on airframe modes only (participation filter); boolean seam provenance
+  + chain rule (MeshBooleanProvenance / MeshBooleanDerivative, 33/33); the whole chain on a wing alone against
+  MachLine's adjoint and complete-solve differences (wing_chain_check, geometry exact to 1e-10, adjoint chain to
+  0.03-0.15%); TACS node-coordinate derivatives (xpt_sens, mass exact, KS 1e-3, f1/f2 1e-4); boolean region
+  emission in operand order (a MachLine wake-sign defect on fused bodies, fixed).
+  DECISION PENDING WITH MATT -- the aero gradient path (my report at the end of the session):
+    (a) MachLine adjoint: accurate, but ~N^2.8 in cost -- 72 s @ 418 vertices, 575 s @ 889, ~6 h extrapolated on
+        the 3,291-vertex fused airframe (forward solve 8.6 s); would need an OpenMP build of adjoint-dev or an
+        algorithmic change in its dAIC/dX;
+    (b) directional differences of MachLine's forward solver along the exact AD geometry directions: 2 solves per
+        parameter (17 s for 20 parameters on the wing, ~6 min on the airframe); step must give a lift change >> 1e-6
+        of the lift (the forward solve is not smooth below that); MY RECOMMENDATION for now;
+    (c) a discrete adjoint of the in-house tri_panel code (our own code; coarse-mesh accuracy).
+  NEXT STAGES (in order), independent of that decision until the driver:
+    1. UE FEA node provenance: skin node = fused-surface vertex (MeshBooleanProvenance through AerotelicBooleanModel),
+       rib node = MeshRibDiscs formula, spar/stringer = lerp, so d(nodes)/dp composes from the geometry Jacobian and
+       dF/dp = sum dF/dX . dX/dp (xpt_sens.bin) -- AerotelicFeaModelBuilder / AerotelicBodyStructure.
+    2. AD coverage: placement (translation/rotation/mirror), the symmetric wing's derived y = 0 root section,
+       BuildBodies anchors, flaps, fuselage/nacelle lofts, primitives.
+    3. The single-level driver (SQP / line search over the optimisation YAML's variables) with the chosen aero path.
+  GOTCHAS LEARNED TODAY: check an adjoint at two FD steps (noise mimics a defect); FD-check structural derivatives at
+  the 90th-percentile node, not the max (seam slivers are singular); differences below ~1e-6 of a value are noise;
+  core checks need micromamba\envs\aerotelic\Library\bin on PATH, MachLine needs envs\Kratos\Library\bin; the TACS
+  script runs on a kept job dir directly in WSL (~/micromamba/envs/tacs/bin/python structural_fea_tacs.py /mnt/c/...).
+  For Matt's copy: refresh_snapshot.bat then run_aerotelic_snapshot.bat (the UE DLL was relinked against the new
+  core; the TACS script changed).
