@@ -2041,3 +2041,29 @@ VALIDATED by rerunning the kept my_drone Pull Up job (core rib discs) through WS
 4.974 Hz (0.0%) and 4.979 Hz (0.2%), both BoolOp 1 / Body 1 / Wing / Ribs -- and the list reads 6.117 (99.8%),
 6.604 (99.3%), 14.38 (100%) Hz; the static result unchanged (mass 29.146 kg, 0.0196 m, 3.965e8 Pa); modal solve
 10.6 s for 15 eigenpairs (was 9). README TACS section + geometry_ad_survey.md section 9 updated.
+
+### 2026-12-12 (morning, later) -- Boolean seam provenance: the chain rule through MeshBoolean
+
+Matt: "Get started on the next stage of the plan while I look at what you have developed." Next stage per
+core/docs/geometry_ad_survey.md: the boolean seam provenance Jacobian.
+BUILT: mesh_boolean.hpp MeshBooleanProvenance (a record per result vertex: Operand side/index; Seam = edge u-v of one
+side x plane triangle of the other, V_u + (V_v - V_u) d_u/(d_u - d_v), exact fraction kept for a self-check; Midpoint
+of two earlier result vertices; Refined / Lost without a formula; aliased flag + counts), a last optional out-parameter
+of MeshBoolean; VertexTable records the formula at each of the five point-making sites (Note) and exports with the
+remap; MeshBooleanDerivative(a, b, prov, da, db) = the chain rule for one direction (Dual<1> over the seam formula's
+five vertices; chains compose by feeding the first result's derivative as da); MeshBooleanProvenanceCheck re-evaluates
+every record. tests/mesh_boolean_ad_check.cpp 33/33; mesh_boolean_check 0 failures; tri_panel 60/60, wing_ad 31/31,
+rib_discs 17/17; UE editor relinked.
+FINDING (changed the survey's plan): the planar quads of a loft (lat-long sphere trapezoids, straight-tapered wing
+strips) are coplanar to ROUNDING, not to the bit, so PlaneRepresentatives does not group their halves; an edge's
+crossing is computed against each half's plane and the two merge within the 1e-9 floor under whichever came first --
+5 of 48 seam points on sphere+box carried the NON-containing half's plane. The two planes part at first order under a
+design change (the quad creases), so the derivatives differ (0.15% on one point). Fix: Intersector::Prefer sets the
+record to the pair whose SEGMENT ends at the point (the containing triangle), at segment formation in Process; later
+merges do not alias a claimed point. 0 aliased after the fix; every seam record's plane contains its point.
+NUMBERS: records re-evaluate to 2e-16; derivative vs central difference (h = 1e-4) worst 8.9e-6 on derivatives to 0.66,
+residual = the floor merge over 2h for a point 7.6e-4 from a quad diagonal (the chain's residual 3.7e-5 -> 7.5e-6 for
+h -> 5h confirms 1/h). The first comparison at h = 1e-6 "agreed" to 4e-10 only because the moved booleans merged the
+same wrong way -- a finite-difference check can confirm the code path rather than the mathematics; the step must part
+the degenerate pair. Operand motions: affine for box/cylinder (a crease changes the combinatorics), general for the
+sphere. NOT YET: AerotelicBooleanModel does not request the provenance (structure-phase plumbing); mesh_cut.cpp.

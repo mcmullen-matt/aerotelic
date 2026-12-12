@@ -65,8 +65,10 @@
 //
 // Chained operations fold left to right: (A op B) op C.
 
+#include <array>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "aerotelic/mesh.hpp"
 #include "aerotelic/vec3.hpp"
@@ -148,14 +150,74 @@ struct MeshBooleanLabels {
 	std::vector<int> out;                 // filled on return: per triangle of the result
 };
 
+// Per-vertex PROVENANCE of the result (2026-12-12, for the gradient-based
+// optimiser: core/docs/geometry_ad_survey.md section 5). At fixed
+// combinatorics every coordinate of the result is one of a few smooth
+// formulas of the operands' vertices. The exact predicates decide only
+// which triangles are cut and how the pieces connect; the one place their
+// value enters a coordinate is the fraction d_u / (d_u - d_v) of a seam
+// point, which a plain determinant reproduces to rounding. The provenance
+// records the formula of every output vertex, so the chain rule
+// (MeshBooleanDerivative) carries the operands' vertex derivatives through
+// the operation exactly, without differentiating the boolean itself.
+struct MeshBooleanProvenance {
+	enum class Kind : char {
+		Operand,    // an operand's vertex, unchanged: vertices of `side` at `index`
+		Seam,       // the crossing of edge u-v of `side` with the plane of the OTHER mesh's triangle `plane` (its representative, see PlaneRepresentatives in the source):
+		            //   V = V_u + (V_v - V_u) d_u / (d_u - d_v), d_x = orient3d(plane[0], plane[1], plane[2], V_x)
+		Midpoint,   // (out[u] + out[v]) / 2 of two other vertices OF THE RESULT (a refinement sub-edge split; recursive, parents come first)
+		Refined,    // a Delaunay refinement point inside a cut triangle (refine_min_angle_deg > 0): no formula, zero derivative
+		Lost        // a Midpoint whose parent is not in the result (the seam pass collapsed it away): no formula
+	};
+	struct Record {
+		Kind kind = Kind::Operand;
+		int side = 0;                            // Operand, Seam: 0 = a, 1 = b
+		int index = -1;                          // Operand: the vertex of `side`
+		int u = -1, v = -1;                      // Seam: the edge, vertices of `side`; Midpoint: the parents, vertices of the result
+		std::array<int, 3> plane{{-1, -1, -1}};  // Seam: the other mesh's triangle
+		double s = 0.0;                          // Seam: the fraction as the boolean computed it (exact predicates), for the self-check
+		// The point was registered again later from a different formula
+		// (another edge's crossing within the floor of it: the two edges
+		// cross each other exactly, as mirror-image edges do on the symmetry
+		// plane; or a vertex of b welded onto a vertex of a). This record is
+		// the formula that first made the point; the other formula gives the
+		// same value to rounding and, where the two are the same point of the
+		// design, the same derivative.
+		bool aliased = false;
+	};
+	std::vector<Record> out;                     // per vertex of the result
+	int n_operand = 0, n_seam = 0, n_midpoint = 0, n_refined = 0, n_lost = 0, n_aliased = 0;
+};
+
 // `a` and `b` must be closed, outward-oriented meshes (TriMesh::
 // IsClosedManifold, positive SignedVolume); std::invalid_argument
 // otherwise. Throws MeshBooleanError on a degenerate contact and
 // std::runtime_error if the result does not close. An empty result (a
 // Common of disjoint bodies, a Cut that removes everything) is an empty
 // mesh, not an error. `labels`, when given, must have a and b of the
-// meshes' triangle counts (or null) and gets `out` filled.
+// meshes' triangle counts (or null) and gets `out` filled. `provenance`,
+// when given, gets one record per vertex of the result.
 TriMesh MeshBoolean(const TriMesh& a, const TriMesh& b, MeshBooleanOp op, MeshBooleanStats* stats = nullptr, const MeshBooleanOptions& options = {},
-	MeshBooleanLabels* labels = nullptr);
+	MeshBooleanLabels* labels = nullptr, MeshBooleanProvenance* provenance = nullptr);
+
+// The chain rule through the operation: given the derivative of every
+// vertex of a and of b in one direction (`da`, `db`; an empty vector is
+// zero), the derivative of every vertex of the result. Operand records copy
+// theirs; seam points differentiate the fraction's two determinants and
+// the lerp (forward-mode duals, five operand vertices each); midpoints
+// average their parents'. Refined and Lost records get zero and are counted
+// in `n_unknown`. A chain (A op B) op C composes by calling this again with
+// the first result's derivative as `da`. Throws std::invalid_argument if
+// the provenance does not fit the meshes.
+std::vector<Vec3> MeshBooleanDerivative(const TriMesh& a, const TriMesh& b, const MeshBooleanProvenance& provenance,
+	const std::vector<Vec3>& da, const std::vector<Vec3>& db, int* n_unknown = nullptr);
+
+// Re-evaluates every vertex of `result` from its record, in double, and
+// returns the largest distance from the vertex the boolean produced: a
+// self-check of the provenance (expect rounding -- the boolean's
+// determinants were exact, these are plain). Records without a formula are
+// skipped and counted in `n_without_formula`.
+double MeshBooleanProvenanceCheck(const TriMesh& a, const TriMesh& b, const TriMesh& result, const MeshBooleanProvenance& provenance,
+	int* n_without_formula = nullptr);
 
 } // namespace aerotelic

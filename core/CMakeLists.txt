@@ -270,6 +270,8 @@ target_link_libraries(sdf_check PRIVATE aerotelic_core)
 
 add_executable(mesh_boolean_check tests/mesh_boolean_check.cpp)
 target_link_libraries(mesh_boolean_check PRIVATE aerotelic_core)
+add_executable(mesh_boolean_ad_check tests/mesh_boolean_ad_check.cpp)
+target_link_libraries(mesh_boolean_ad_check PRIVATE aerotelic_core)
 
 add_executable(pdf3d_check tests/pdf3d_check.cpp)
 target_link_libraries(pdf3d_check PRIVATE aerotelic_core)

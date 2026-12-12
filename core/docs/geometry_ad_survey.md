@@ -169,6 +169,26 @@ today. `mesh_cut.cpp` (the panel method's symmetry cut, the rib planes) has
 the same lerp formula (`:32-44`) plus a pre-snap onto the plane (`:22`); it
 carries a per-triangle parent only, a per-vertex one is cheap to add.
 
+BUILT 2026-12-12 (see section 9): `MeshBooleanProvenance` (one record per
+result vertex: Operand / Seam / Midpoint / Refined / Lost), a new optional
+out-parameter of `MeshBoolean`; `MeshBooleanDerivative` (the chain rule
+through the operation for one direction of the operands' vertices, duals
+over the five-vertex seam formula); `MeshBooleanProvenanceCheck` (every
+record re-evaluated against the vertex). One finding changed the plan
+above: the "canonical formula of the id actually returned" is NOT the right
+record for a merged point. A loft's planar quads (a lat-long sphere's
+trapezoids, a straight-tapered wing's strips) are coplanar to rounding but
+not to the bit, so `PlaneRepresentatives` does not group their halves, the
+crossing of an edge with each half's plane is computed separately, and the
+two merge within the 1e-9 floor under whichever neighbour came first --
+which may be the half that does NOT contain the point. The right plane is
+the triangle whose segment ends at the point, known in `Process` when the
+segment is formed; `Intersector::Prefer` sets the record there, and later
+merges do not alias a claimed point. Under a design change the two planes
+part at first order (the quad creases), so the two formulas have different
+derivatives; the containing half's is the limit the boolean converges to
+as the floor goes to zero.
+
 ## 6. The structure
 
 Skin = the body's surface triangles exactly, same vertices
@@ -345,3 +365,36 @@ phi_S / phi^T M phi, TACS's mass matrix), keeps those at or above 5%
 sensitivities, asks six extra eigenpairs, and lists the rest as
 `local_modes`. On my_drone the two rib modes score 0.0% and 0.2% and the
 list reads 6.12, 6.60, 14.4 Hz.
+
+**Boolean seam provenance (2026-12-12, morning).** `mesh_boolean.hpp`:
+`MeshBooleanProvenance` -- a record per vertex of the result: an operand's
+vertex (side, index); a seam point (the edge u-v of one side and the plane
+triangle of the other, V_u + (V_v - V_u) d_u / (d_u - d_v) with d the
+orientation determinant, plus the exact fraction for a self-check); a
+midpoint of two earlier result vertices (refinement sub-edge splits); a
+refinement point or a midpoint whose parent left the result (no formula).
+`MeshBoolean` takes it as a last optional out-parameter; the `VertexTable`
+records the formula at every point-making call and exports it with the
+remap. `MeshBooleanDerivative(a, b, provenance, da, db)` is the chain rule
+for one direction (the seam formula in `Dual<1>` over its five operand
+vertices, midpoints averaged); a chain (A op B) op C composes by feeding
+the first result's derivative in as `da`. `MeshBooleanProvenanceCheck`
+re-evaluates every record (2e-16 on the test bodies). Checked by
+`tests/mesh_boolean_ad_check.cpp` (33 checks): sphere + box under fuse /
+cut / common with and without the sliver pass, a chained fuse with a
+cylinder, a refined fuse (28 points declared without a formula, the
+derivative declaring the same). The derivative against a central
+difference of two complete booleans on the moved operands: 9e-6 absolute
+on derivatives up to 0.66, and the residual is the boolean's own 1e-9
+floor over 2h -- a point within a hair of a planar quad's diagonal, whose
+two crossings stay merged on one side of the step -- shown by the chain's
+residual falling from 3.7e-5 to 7.5e-6 when the step grows fivefold. The
+plane-representative finding (section 5) came out of this check: before
+`Prefer`, 5 of 48 seam points carried the neighbour's plane and matched
+the difference only because the moved booleans merged the same way. The
+operands' motions in the check are affine for the box and the cylinder
+(a non-affine motion creases a planar face and changes the combinatorics,
+which no derivative describes) and general for the sphere. Not yet done:
+the application's `AerotelicBooleanModel` does not request the provenance
+(it comes with the Jacobian plumbing of the structure phase), nor does
+`mesh_cut.cpp`.

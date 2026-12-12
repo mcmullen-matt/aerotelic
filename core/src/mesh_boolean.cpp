@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "aerotelic/dual.hpp"
 #include "aerotelic/sdf.hpp"
 
 #include "../third_party/predicates/predicates.h"
@@ -53,30 +54,53 @@ inline PosKey KeyOf(const Vec3& v) { return {v.x == 0.0 ? 0.0 : v.x, v.y == 0.0 
 // can only be recognised if the two rims are the same vertices.
 class VertexTable {
 public:
+	using Record = MeshBooleanProvenance::Record;
 	std::vector<Vec3> points;
+	// The formula of every point (parallel to points; mesh_boolean.hpp,
+	// MeshBooleanProvenance): set by Note() at the call that made the point.
+	std::vector<Record> prov;
+	std::vector<char> claimed;   // parallel: a segment's pair has set the record (Intersector::Prefer); later merges do not alias it
+	bool created = false;   // whether the last Id / IdNear made a new point
 	int Id(const Vec3& p) {
 		auto it = ids_.find(KeyOf(p));
-		if (it != ids_.end()) return it->second;
+		if (it != ids_.end()) { created = false; return it->second; }
 		int id = static_cast<int>(points.size());
 		points.push_back(p);
+		prov.emplace_back();
+		claimed.push_back(0);
 		ids_.emplace(KeyOf(p), id);
 		Cell(p, true).push_back(id);
+		created = true;
 		return id;
 	}
 	int IdNear(const Vec3& p, double tol) {
 		auto it = ids_.find(KeyOf(p));
-		if (it != ids_.end()) return it->second;
+		if (it != ids_.end()) { created = false; return it->second; }
 		if (tol > 0.0) {
 			const double tol2 = tol * tol;
 			std::array<int64_t, 3> k = CellKey(p);
 			for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
 				auto c = grid_.find({{k[0] + dx, k[1] + dy, k[2] + dz}});
 				if (c == grid_.end()) continue;
-				for (int id : c->second) if (DistanceSq(points[id], p) <= tol2) return id;
+				for (int id : c->second) if (DistanceSq(points[id], p) <= tol2) { created = false; return id; }
 			}
 		}
 		return Id(p);
 	}
+	// The formula behind the id just returned: recorded if the point is new;
+	// if the point was there already under a different formula, it is an
+	// alias (the same formula again -- a vertex registered twice -- is not).
+	void Note(int id, const Record& r) {
+		if (created) { prov[id] = r; return; }
+		if (claimed[id]) return;   // the formula is the segment's; a neighbour's merge changes nothing
+		const Record& o = prov[id];
+		const bool same = o.kind == r.kind && o.side == r.side && o.index == r.index && o.u == r.u && o.v == r.v && o.plane == r.plane;
+		if (!same) prov[id].aliased = true;
+	}
+	static Record Operand(int side, int index) { Record r; r.kind = MeshBooleanProvenance::Kind::Operand; r.side = side; r.index = index; return r; }
+	static Record Seam(int side, int u, int v, const std::array<int, 3>& plane, double s) { Record r; r.kind = MeshBooleanProvenance::Kind::Seam; r.side = side; r.u = u; r.v = v; r.plane = plane; r.s = s; return r; }
+	static Record Midpoint(int u, int v) { Record r; r.kind = MeshBooleanProvenance::Kind::Midpoint; r.u = u; r.v = v; return r; }
+	static Record Refined() { Record r; r.kind = MeshBooleanProvenance::Kind::Refined; return r; }
 	void SetCell(double cell) { cell_ = std::max(cell, 1e-300); }
 private:
 	struct CellHash { size_t operator()(const std::array<int64_t, 3>& k) const { return static_cast<size_t>(k[0] * 73856093LL ^ k[1] * 19349663LL ^ k[2] * 83492791LL); } };
@@ -540,6 +564,7 @@ public:
 		auto it = cache.find(pk);
 		if (it != cache.end()) return it->second;
 		const TriMesh& mesh = m == 0 ? a : b;
+		const TriMesh& other = m == 0 ? b : a;
 		double s = du / (du - dv);
 		Vec3 p = Lerp(mesh.vertices[u], mesh.vertices[v], s);
 		// Within the floor of a point already there, it IS that point: the
@@ -548,12 +573,44 @@ public:
 		// each other (a mirror-image pair on the symmetry plane), are the same
 		// point computed twice.
 		int id = table.IdNear(p, floor);
+		table.Note(id, VertexTable::Seam(m, u, v, other.triangles[t], s));
 		cache.emplace(pk, id);
 		auto& origins = origin_[id];
 		bool known = false;
 		for (const auto& o : origins) known = known || (o.mesh == m && o.u == u && o.v == v);
 		if (!known) origins.push_back(Origin{m, u, v, s});
 		return id;
+	}
+
+	// Sets the point's provenance to the crossing of its edge of mesh m with
+	// the plane of triangle t of the other mesh (see Process). The first
+	// pair to claim a point clears the alias mark the merge left; a second
+	// pair claiming it with a different plane (two segments of different
+	// triangles ending in one point: the crossing is exactly on their shared
+	// edge, or the edges cross exactly) marks it again.
+	void Prefer(int id, int m, int t) {
+		auto it = origin_.find(id);
+		if (it == origin_.end()) return;   // an operand vertex on the plane (Chord's zero case): its record stands
+		const Origin* o = nullptr;
+		for (const auto& c : it->second) if (c.mesh == m) { o = &c; break; }
+		if (o == nullptr) return;
+		if (table.prov[id].kind == MeshBooleanProvenance::Kind::Operand) { table.prov[id].aliased = true; return; }   // a crossing within the floor of an operand's vertex: the vertex it is
+		const TriMesh& other = m == 0 ? b : a;
+		VertexTable::Record r = VertexTable::Seam(m, o->u, o->v, other.triangles[t], o->s);
+		if (!table.claimed[id]) {
+			table.prov[id] = r;   // aliased cleared with it
+			table.claimed[id] = 1;
+			return;
+		}
+		const VertexTable::Record& have = table.prov[id];
+		if (have.side != r.side || have.u != r.u || have.v != r.v || have.plane != r.plane) {
+			if (std::getenv("AEROTELIC_BOOL_TRACE")) {
+				const Vec3& p = table.points[id];
+				std::printf("[bool] point %d at (%.9g %.9g %.9g) claimed by two formulas: side %d edge %d-%d plane %d %d %d, then side %d edge %d-%d plane %d %d %d\n", id, p.x, p.y, p.z,
+					have.side, have.u, have.v, have.plane[0], have.plane[1], have.plane[2], r.side, r.u, r.v, r.plane[0], r.plane[1], r.plane[2]);
+			}
+			table.prov[id].aliased = true;
+		}
 	}
 
 	// Records a segment end that lies on an edge (or edges) of either mesh,
@@ -674,6 +731,16 @@ public:
 		seg_b[tb].push_back(seg);
 		RegisterEdgePoint(ids[lo]);
 		RegisterEdgePoint(ids[hi]);
+		// The provenance of a segment end is the formula of THIS pair: the
+		// edge's crossing with the plane of the triangle the segment lies in.
+		// The same crossing was computed against the planes of neighbouring
+		// triangles too (every pair whose boxes overlap), and where those are
+		// coplanar to rounding but not to the bit -- the two halves of a
+		// planar loft quad -- the points merged within the floor under
+		// whichever neighbour came first. The triangle that contains the
+		// point is the one whose segment ends there.
+		Prefer(ids[lo], lo < 2 ? 0 : 1, lo < 2 ? rep_b[tb] : rep_a[ta]);
+		Prefer(ids[hi], hi < 2 ? 0 : 1, hi < 2 ? rep_b[tb] : rep_a[ta]);
 		++st.n_segments;
 		return true;
 	}
@@ -690,6 +757,7 @@ private:
 			int u = (zero + 1) % 3, v = (zero + 2) % 3;
 			if (s[u] == s[v]) return false; // touches the plane at the vertex only
 			out[n++] = table.Id(p[zero]);
+			table.Note(out[n - 1], VertexTable::Operand(m, T[zero]));
 			out[n++] = Crossing(m, T[u], T[v], t, d[u], d[v]);
 			return true;
 		}
@@ -739,6 +807,7 @@ public:
 		uint64_t k = Key(u, v);
 		if (mid_.count(k)) return -1;
 		int id = table.Id((table.points[u] + table.points[v]) * 0.5);
+		table.Note(id, VertexTable::Midpoint(u, v));
 		mid_[k] = id;
 		if (on_seam) seam_.insert(id);
 		return id;
@@ -963,6 +1032,7 @@ void CutTriangle(const std::array<int, 3>& corner_ids, const std::vector<std::ar
 			for (const auto& pt : cdt.pts) { double dx = pt[0] - c[0], dy = pt[1] - c[1]; if (dx * dx + dy * dy < floor2) { crowded = true; break; } }
 			if (crowded) { skipped.insert(tri_key(tr)); ++why_crowded; continue; }
 			int gid = table.Id(lift(c));
+			table.Note(gid, VertexTable::Refined());
 			int lid = add(gid);
 			cdt.pts.push_back(f.Of(table.points[gid]));
 			if (!cdt.InsertConstrained(lid, locked)) { skipped.insert(tri_key(tr)); ++why_insert; continue; }
@@ -1211,8 +1281,9 @@ const char* MeshBooleanOpName(MeshBooleanOp op) {
 	}
 }
 
-TriMesh MeshBoolean(const TriMesh& a, const TriMesh& b, MeshBooleanOp op, MeshBooleanStats* stats_out, const MeshBooleanOptions& options, MeshBooleanLabels* labels) {
+TriMesh MeshBoolean(const TriMesh& a, const TriMesh& b, MeshBooleanOp op, MeshBooleanStats* stats_out, const MeshBooleanOptions& options, MeshBooleanLabels* labels, MeshBooleanProvenance* provenance) {
 	EnsureExact();
+	if (provenance != nullptr) *provenance = MeshBooleanProvenance{};
 	auto t_start = std::chrono::steady_clock::now();
 	MeshBooleanStats st;
 	if (!a.IsClosedManifold() || !(a.SignedVolume() > 0.0)) throw std::invalid_argument("MeshBoolean: the first body is not a closed, outward surface");
@@ -1241,8 +1312,8 @@ TriMesh MeshBoolean(const TriMesh& a, const TriMesh& b, MeshBooleanOp op, MeshBo
 	VertexTable table;
 	table.SetCell(std::max(weld * 4.0, 1e-12));
 	std::vector<int> ida(a.vertices.size()), idb(b.vertices.size());
-	for (size_t v = 0; v < a.vertices.size(); ++v) ida[v] = table.Id(a.vertices[v]);
-	for (size_t v = 0; v < b.vertices.size(); ++v) idb[v] = table.IdNear(b.vertices[v], weld);
+	for (size_t v = 0; v < a.vertices.size(); ++v) { ida[v] = table.Id(a.vertices[v]); table.Note(ida[v], VertexTable::Operand(0, static_cast<int>(v))); }
+	for (size_t v = 0; v < b.vertices.size(); ++v) { idb[v] = table.IdNear(b.vertices[v], weld); table.Note(idb[v], VertexTable::Operand(1, static_cast<int>(v))); }
 	auto tri_ids = [&](const std::vector<int>& ids, const std::array<int, 3>& t) { return std::array<int, 3>{{ids[t[0]], ids[t[1]], ids[t[2]]}}; };
 
 	// 1. Coincident faces: the same three vertices.
@@ -1529,6 +1600,31 @@ TriMesh MeshBoolean(const TriMesh& a, const TriMesh& b, MeshBooleanOp op, MeshBo
 	int n = 0;
 	for (size_t v = 0; v < remap.size(); ++v) if (remap[v] == 0) { remap[v] = n++; out.vertices.push_back(table.points[v]); }
 	for (auto& t : out.triangles) for (int k = 0; k < 3; ++k) t[k] = remap[t[k]];
+	if (provenance != nullptr) {
+		// The records of the vertices kept, in their order; a midpoint's
+		// parents become result indices (they precede it: the table grows in
+		// order of creation), or the record is Lost when a parent went.
+		using Kind = MeshBooleanProvenance::Kind;
+		provenance->out.reserve(out.vertices.size());
+		for (size_t v = 0; v < remap.size(); ++v) {
+			if (remap[v] < 0) continue;
+			MeshBooleanProvenance::Record r = table.prov[v];
+			if (r.kind == Kind::Midpoint) {
+				const int pu = remap[r.u], pv = remap[r.v];
+				if (pu < 0 || pv < 0) { r.kind = Kind::Lost; r.u = r.v = -1; }
+				else { r.u = pu; r.v = pv; }
+			}
+			switch (r.kind) {
+			case Kind::Operand: ++provenance->n_operand; break;
+			case Kind::Seam: ++provenance->n_seam; break;
+			case Kind::Midpoint: ++provenance->n_midpoint; break;
+			case Kind::Refined: ++provenance->n_refined; break;
+			case Kind::Lost: ++provenance->n_lost; break;
+			}
+			if (r.aliased) ++provenance->n_aliased;
+			provenance->out.push_back(r);
+		}
+	}
 	{
 		// RemoveDegenerateTriangles, with the labels kept in step.
 		std::vector<std::array<int, 3>> kept;
@@ -1585,6 +1681,115 @@ TriMesh MeshBoolean(const TriMesh& a, const TriMesh& b, MeshBooleanOp op, MeshBo
 	st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
 	if (stats_out) *stats_out = st;
 	return out;
+}
+
+// ---------------------------------------------------------------------------
+// The provenance evaluated: the value path of one output vertex over the
+// scalar type (double for the self-check, Dual<1> for the derivative)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+template <class T> struct V3 { T x, y, z; };
+template <class T> V3<T> operator-(const V3<T>& a, const V3<T>& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+template <class T> V3<T> operator+(const V3<T>& a, const V3<T>& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+template <class T> V3<T> operator*(const V3<T>& a, const T& s) { return {a.x * s, a.y * s, a.z * s}; }
+// Shewchuk's orient3d as a plain determinant: |pa - pd; pb - pd; pc - pd|.
+template <class T> T Orient3(const V3<T>& pa, const V3<T>& pb, const V3<T>& pc, const V3<T>& pd) {
+	const V3<T> a = pa - pd, b = pb - pd, c = pc - pd;
+	return a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x) + a.z * (b.x * c.y - b.y * c.x);
+}
+
+// One record's formula. `vert(side, i)` gives operand vertex i of side as a
+// V3<T>; `out` holds the result's vertices already evaluated (a midpoint's
+// parents precede it). False when the record has no formula.
+template <class T, class VertexOf>
+bool EvaluateRecord(const MeshBooleanProvenance::Record& r, const VertexOf& vert, const std::vector<V3<T>>& out, V3<T>& value) {
+	using Kind = MeshBooleanProvenance::Kind;
+	switch (r.kind) {
+	case Kind::Operand:
+		value = vert(r.side, r.index);
+		return true;
+	case Kind::Seam: {
+		const int other = 1 - r.side;
+		const V3<T> p0 = vert(other, r.plane[0]), p1 = vert(other, r.plane[1]), p2 = vert(other, r.plane[2]);
+		const V3<T> vu = vert(r.side, r.u), vv = vert(r.side, r.v);
+		const T du = Orient3(p0, p1, p2, vu), dv = Orient3(p0, p1, p2, vv);
+		const T s = du / (du - dv);
+		value = vu + (vv - vu) * s;
+		return true;
+	}
+	case Kind::Midpoint:
+		value = (out[r.u] + out[r.v]) * T(0.5);
+		return true;
+	default:
+		return false;
+	}
+}
+
+void CheckProvenanceFits(const TriMesh& a, const TriMesh& b, const MeshBooleanProvenance& prov) {
+	using Kind = MeshBooleanProvenance::Kind;
+	const int na = static_cast<int>(a.vertices.size()), nb = static_cast<int>(b.vertices.size());
+	const int nt[2] = {static_cast<int>(a.triangles.size()), static_cast<int>(b.triangles.size())};
+	for (size_t i = 0; i < prov.out.size(); ++i) {
+		const auto& r = prov.out[i];
+		const int nv = r.side == 0 ? na : nb;
+		bool ok = r.side == 0 || r.side == 1;
+		if (ok && r.kind == Kind::Operand) ok = r.index >= 0 && r.index < nv;
+		if (ok && r.kind == Kind::Seam) {
+			ok = r.u >= 0 && r.u < nv && r.v >= 0 && r.v < nv;
+			const int no = r.side == 0 ? nb : na;
+			for (int k = 0; k < 3 && ok; ++k) ok = r.plane[k] >= 0 && r.plane[k] < no;
+			(void)nt;
+		}
+		if (ok && r.kind == Kind::Midpoint) ok = r.u >= 0 && r.u < static_cast<int>(i) && r.v >= 0 && r.v < static_cast<int>(i);
+		if (!ok) throw std::invalid_argument("MeshBoolean provenance: record " + std::to_string(i) + " does not fit the operand meshes");
+	}
+}
+
+} // namespace
+
+std::vector<Vec3> MeshBooleanDerivative(const TriMesh& a, const TriMesh& b, const MeshBooleanProvenance& prov, const std::vector<Vec3>& da, const std::vector<Vec3>& db, int* n_unknown) {
+	CheckProvenanceFits(a, b, prov);
+	if (!da.empty() && da.size() != a.vertices.size()) throw std::invalid_argument("MeshBooleanDerivative: da must have one entry per vertex of a, or none");
+	if (!db.empty() && db.size() != b.vertices.size()) throw std::invalid_argument("MeshBooleanDerivative: db must have one entry per vertex of b, or none");
+	using D = Dual<1>;
+	auto dual = [](double v, double d) { D x(v); x.d[0] = d; return x; };
+	auto vert = [&](int side, int i) {
+		const Vec3& p = side == 0 ? a.vertices[i] : b.vertices[i];
+		const std::vector<Vec3>& dv = side == 0 ? da : db;
+		const Vec3 d = dv.empty() ? Vec3{0.0, 0.0, 0.0} : dv[i];
+		return V3<D>{dual(p.x, d.x), dual(p.y, d.y), dual(p.z, d.z)};
+	};
+	std::vector<V3<D>> values(prov.out.size());
+	std::vector<Vec3> out(prov.out.size(), Vec3{0.0, 0.0, 0.0});
+	int unknown = 0;
+	for (size_t i = 0; i < prov.out.size(); ++i) {
+		V3<D> v{D(0.0), D(0.0), D(0.0)};
+		if (EvaluateRecord<D>(prov.out[i], vert, values, v)) out[i] = {v.x.d[0], v.y.d[0], v.z.d[0]};
+		else ++unknown;
+		values[i] = v;
+	}
+	if (n_unknown) *n_unknown = unknown;
+	return out;
+}
+
+double MeshBooleanProvenanceCheck(const TriMesh& a, const TriMesh& b, const TriMesh& result, const MeshBooleanProvenance& prov, int* n_without_formula) {
+	CheckProvenanceFits(a, b, prov);
+	if (prov.out.size() != result.vertices.size()) throw std::invalid_argument("MeshBooleanProvenanceCheck: the provenance has " + std::to_string(prov.out.size()) + " records for " + std::to_string(result.vertices.size()) + " vertices");
+	auto vert = [&](int side, int i) { const Vec3& p = side == 0 ? a.vertices[i] : b.vertices[i]; return V3<double>{p.x, p.y, p.z}; };
+	std::vector<V3<double>> values(prov.out.size());
+	double worst = 0.0;
+	int without = 0;
+	for (size_t i = 0; i < prov.out.size(); ++i) {
+		const Vec3& p = result.vertices[i];
+		V3<double> v{p.x, p.y, p.z};   // a record without a formula stands for the vertex itself, so its children evaluate
+		if (EvaluateRecord<double>(prov.out[i], vert, values, v)) worst = std::max(worst, Distance(p, Vec3{v.x, v.y, v.z}));
+		else ++without;
+		values[i] = v;
+	}
+	if (n_without_formula) *n_without_formula = without;
+	return worst;
 }
 
 } // namespace aerotelic

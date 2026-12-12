@@ -4591,6 +4591,24 @@ row; the reopened result still knows its sources and carries no structure.
 `RealProjectTest` p38a: the boolean's faces come from four or more
 operand bodies, each piece with its operand's 5 mm 2024-T3; the airframe
 builds as one skin region per piece plus the layers.
+
+**Per-vertex provenance (2026-12-12, for the gradient-based optimiser).**
+Beside the per-triangle labels, `MeshBoolean` can return a record per
+vertex of the result (`MeshBooleanProvenance`): an operand's vertex, a
+seam point (the edge of one body and the plane triangle of the other it
+crosses, a rational formula of five operand vertices), or a refinement
+midpoint. `MeshBooleanDerivative` carries the operands' vertex
+derivatives through the operation by that record, exactly, so a design
+change's effect on a fused airframe's mesh is known at every vertex,
+seam included, at fixed combinatorics -- the piece the chain
+MachLine/TACS sensitivities x geometry Jacobian needs for booleans. One
+rule came out of the check (`core/tests/mesh_boolean_ad_check.cpp`, 33
+checks): a loft's planar quads are coplanar to rounding, not to the
+bit, so a crossing computed against both halves merges under whichever
+came first; the record is now the plane of the triangle whose seam
+segment ends at the point. The application does not request the
+provenance yet (core/docs/geometry_ad_survey.md, sections 5 and 9).
+
 ## The scene order: Move Up / Move Down, and the largest wing's chord (2026-11-20)
 
 **The scene order** (`UAerotelicDocumentSubsystem::GetEntities()`) is
