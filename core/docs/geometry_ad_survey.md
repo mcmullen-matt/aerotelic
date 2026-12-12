@@ -449,3 +449,26 @@ nothing on ones below ~1e-4 of the lift); or write a discrete adjoint of
 the in-house triangle panel code (our own code, so the dual-number
 machinery applies to its influence coefficients) and accept its
 coarse-mesh accuracy. The structure side is independent of this choice.
+
+**TACS node-coordinate derivatives (2026-12-12, afternoon).**
+`structural_fea_tacs.py` with the solver option `xpt_sens` (or
+`AEROTELIC_XPT_SENS`) writes d(mass, every KS index, every airframe
+frequency) / d(node position) over the structural nodes to `xpt_sens.bin`
+(float64 [function][node][xyz]; `result.xpt_sensitivities` names the
+rows). TACS's `evalFunctionsSens(includeXptSens=True)` and the modal
+problem's `evalEigenXptSens` give the derivatives at fixed loads; the
+loads' own node dependence -- the pressure forces (-p N / 6 per corner)
+and the consistent-mass inertial load (rho t A / 12 per shell) -- is added
+in closed form with the projected adjoint, exactly as the thickness term
+is (`_xpt_load_terms`; the Python wrapper has no
+`addMatXptSensInnerProduct`). Not differentiated: the rigid modes' arms
+about the mass centre, rotary inertia, RBE3 geometry. Checked by
+`tools/tacs_xpt_check.py` on my_drone's Pull Up job against central
+differences of complete jobs: 64 of 70 resolvable comparisons within 2%,
+the mass derivative exact, the first KS index to 1e-3, the first two
+frequencies to 1e-4; the rest sits at the solver's resolution. Cost: 65 s
+per job against 19 s without, on 11,000 nodes and 42 functions. This is
+the structure side's dF/dX; what remains is the FEA node set's provenance
+in the application (skin node = fused-surface vertex, rib node = disc
+formula, spar and stringer nodes = lerps) so that dX/dp composes from the
+geometry Jacobian.

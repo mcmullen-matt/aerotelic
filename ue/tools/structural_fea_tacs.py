@@ -1009,6 +1009,104 @@ def _inertial_gradient_terms_tacs(problem, acc, rigid):
     return out
 
 
+def _projected_adjoints(problem, rigid):
+    """Every function's adjoint as (name, psi~ array over the assembler's
+    dofs): psi with its boundary rows zeroed, and in free flight its
+    mass-weighted rigid-body component removed (see
+    _inertial_gradient_terms_tacs)."""
+    assembler = problem.assembler
+    adjoints = getattr(problem, "adjointList", None) or {}
+    modes = rigid["modes"] if rigid else None
+    m_rigid = rigid["m_rigid"] if rigid else None
+    M = rigid["M"] if rigid else None
+    mode_arrays = [np.asarray(v.getArray(), dtype=np.float64) for v in modes] if rigid else None
+    out = []
+    for name, psi in adjoints.items():
+        p = assembler.createVec()
+        p.copyValues(psi)
+        assembler.applyBCs(p)
+        if rigid is not None:
+            mp = assembler.createVec()
+            M.mult(p, mp)
+            mp_arr = np.asarray(mp.getArray(), dtype=np.float64)
+            c = np.array([float(r @ mp_arr) for r in mode_arrays])
+            q = np.linalg.solve(m_rigid, c) if np.linalg.cond(m_rigid) < 1e12 else np.linalg.lstsq(m_rigid, c, rcond=None)[0]
+            for k in range(6):
+                p.axpy(-float(q[k]), modes[k])
+        out.append((name, np.asarray(np.real(p.getArray()), dtype=np.float64).copy()))
+    return out
+
+
+def _xpt_load_terms(problem, model, local_of, rigid):
+    """The adjoint's LOAD term for the node-coordinate derivatives
+    (2026-12-12, for the gradient-based optimiser: d function / d node
+    position, to be dotted with the geometry kernel's d position / d
+    parameter). pyTACS's evalFunctionsSens(includeXptSens=True) returns
+    df/dX|u - psi^T d(K u)/dX with the load vector held constant; the loads
+    here depend on the nodes too:
+      * the pressure loads, -p N / 6 on each corner of a skin face, N the
+        face's cross product: with S = psi_a + psi_b + psi_c the face's
+        psi . F = -p/6 S . N, whose gradients are -p/6 S x (c - b), -p/6
+        S x (a - c), -p/6 S x (b - a) at the three corners;
+      * the inertial load M a: a shell's consistent mass is rho t A / 12 x
+        [2 1 1; 1 2 1; 1 1 2], so psi . (dM_e/dX) a = rho t / 12 W_e dA/dX
+        with W_e = sum over corners psi_c . (2 a_c + a_o1 + a_o2) and dA/da
+        = n x (c - b) / 2 etc. (n the unit normal); rotary inertia dropped as
+        in _inertial_gradient_terms.
+    In free flight the rigid-body acceleration follows the loads, which the
+    projected adjoint psi~ accounts for exactly as for the thickness terms
+    (dF_total = P (dF_ext + dM a), P = I - M R (R^T M R)^-1 R^T); what is
+    dropped is the rigid modes' own dependence on the nodes (the arms about
+    the mass centre), a second-order effect for one node. Point loads, mass
+    items, ties and bars carry no node dependence here. Returns {short
+    name: (n_nodes, 3) array over the structural nodes}."""
+    assembler = problem.assembler
+    vpn = assembler.getVarsPerNode()
+    nodes = np.asarray(model["nodes"], dtype=np.float64)
+    n_nodes = len(nodes)
+    faces = np.asarray(model["faces"], dtype=np.int64)
+    pressure = np.asarray(model["face_pressure"], dtype=np.float64) if len(faces) else np.zeros(0)
+    shells = np.asarray(model["shells"], dtype=np.int64)
+    rho_t = np.asarray(model["shell_rho_t"], dtype=np.float64)
+    acc = np.asarray(model["nodal_acceleration"], dtype=np.float64)[:n_nodes]
+    loc = np.asarray(local_of[:n_nodes], dtype=np.int64)
+    a_s, b_s, c_s = (nodes[shells[:, k]] for k in range(3))
+    n_vec = np.cross(b_s - a_s, c_s - a_s)
+    n_hat = n_vec / np.maximum(np.linalg.norm(n_vec, axis=1), 1e-300)[:, None]
+    out = {}
+    for name, psi_arr in _projected_adjoints(problem, rigid):
+        short = name.split("_", 1)[1] if name.startswith(problem.name + "_") else name
+        psi = psi_arr.reshape(-1, vpn)[loc, :3]
+        g = np.zeros((n_nodes, 3))
+        if len(faces):
+            a, b, c = (nodes[faces[:, k]] for k in range(3))
+            S = psi[faces[:, 0]] + psi[faces[:, 1]] + psi[faces[:, 2]]
+            w = (-pressure / 6.0)[:, None]
+            np.add.at(g, faces[:, 0], w * np.cross(S, c - b))
+            np.add.at(g, faces[:, 1], w * np.cross(S, a - c))
+            np.add.at(g, faces[:, 2], w * np.cross(S, b - a))
+        if len(shells):
+            ac = [acc[shells[:, k]] for k in range(3)]
+            pc = [psi[shells[:, k]] for k in range(3)]
+            W = np.zeros(len(shells))
+            for k in range(3):
+                W += np.einsum("ij,ij->i", pc[k], 2.0 * ac[k] + ac[(k + 1) % 3] + ac[(k + 2) % 3])
+            w = (rho_t * W / 12.0 / 2.0)[:, None]
+            np.add.at(g, shells[:, 0], w * np.cross(n_hat, c_s - b_s))
+            np.add.at(g, shells[:, 1], w * np.cross(n_hat, a_s - c_s))
+            np.add.at(g, shells[:, 2], w * np.cross(n_hat, b_s - a_s))
+        out[short] = g
+    return out
+
+
+def _xpt_to_nodes(arr, local_of, n_nodes):
+    """A TACS node-coordinate vector (3 per local node) as (n_nodes, 3) over
+    the structural nodes."""
+    a = np.asarray(np.real(arr), dtype=np.float64).reshape(-1, 3)
+    loc = np.asarray(local_of[:n_nodes], dtype=np.int64)
+    return a[loc].copy()
+
+
 def run_job(job_dir):
     """The job of structural_fea.run_job, on TACS. See the module docstring."""
     t_start = time.time()
@@ -1267,12 +1365,35 @@ def run_job(job_dir):
     # The adjoint: the functions' values and their gradients with respect
     # to the thickness design variables.
     sensitivities = {"design_variables": dv_table, "functions": []}
+    # Node-coordinate derivatives too (2026-12-12; solver option xpt_sens or
+    # env AEROTELIC_XPT_SENS): d function / d node position over the
+    # structural nodes, TACS's part plus the loads' (_xpt_load_terms),
+    # written to xpt_sens.bin as float64 [function][node][xyz].
+    want_xpt = bool(solver_opts.get("xpt_sens")) or bool(os.environ.get("AEROTELIC_XPT_SENS"))
+    xpt_rows = []   # (name, (n_nodes, 3))
     try:
         funcs, sens = {}, {}
-        log("  adjoint: solving %d function(s)..." % len(getattr(problem, "functionList", {}) or {}))
+        log("  adjoint: solving %d function(s)%s..." % (len(getattr(problem, "functionList", {}) or {}), " with node-coordinate derivatives" if want_xpt else ""))
         problem.evalFunctions(funcs)
-        problem.evalFunctionsSens(sens, includeDVSens=True, includeXptSens=False)
+        problem.evalFunctionsSens(sens, includeDVSens=True, includeXptSens=want_xpt)
         var_name = problem.getVarName() if hasattr(problem, "getVarName") else "struct"
+        if want_xpt:
+            coord_name = problem.getCoordName() if hasattr(problem, "getCoordName") else "Xpts"
+            load_terms = {}
+            try:
+                load_terms = _xpt_load_terms(problem, model, local_of, inertial_rigid)
+            except Exception as exc:  # noqa: BLE001
+                warnings.append("the node-coordinate derivatives' load term could not be added: %s: %s" % (type(exc).__name__, exc))
+                log("  WARNING: " + warnings[-1])
+            for key in funcs:
+                short = key.split("_", 1)[1] if key.startswith("aerotelic_") else key
+                xg = sens.get(key, {}).get(coord_name)
+                if xg is None:
+                    continue
+                g = _xpt_to_nodes(xg, local_of, n_nodes)
+                if short in load_terms:
+                    g = g + load_terms[short]
+                xpt_rows.append((short, g))
         # the inertial load's own thickness dependence (see _inertial_gradient_terms)
         inertial_terms = {}
         try:
@@ -1453,18 +1574,24 @@ def run_job(job_dir):
                     if fname is None:
                         continue
                     sens_m = {}
-                    modal.evalFunctionsSens(sens_m, evalFuncs=[fname], includeDVSens=True, includeXptSens=False)
+                    modal.evalFunctionsSens(sens_m, evalFuncs=[fname], includeDVSens=True, includeXptSens=want_xpt)
                     var_m = modal.getVarName() if hasattr(modal, "getVarName") else "struct"
-                    grad = None
+                    coord_m = modal.getCoordName() if hasattr(modal, "getCoordName") else "Xpts"
+                    grad, grad_x = None, None
                     for key, value in sens_m.items():
                         if key.endswith(fname):
                             grad = value.get(var_m)
+                            grad_x = value.get(coord_m)
                     f_hz = float(frequencies[k])
                     if grad is None or not f_hz > 0.0:
                         continue
                     g = np.asarray(grad, dtype=np.float64).reshape(-1)
                     frequency_sensitivities.append({"mode": int(k), "frequency": f_hz, "eigenvalue": float(eigs[i]),
                                                     "gradient": [float(v) for v in g / (8.0 * np.pi ** 2 * f_hz)]})
+                    if want_xpt and grad_x is not None:
+                        # d f / d X = (d lambda / d X) / (8 pi^2 f); the free
+                        # model's own node order (local_m).
+                        xpt_rows.append(("frequency_%d" % (k + 1), _xpt_to_nodes(grad_x, local_m, n_nodes) / (8.0 * np.pi ** 2 * f_hz)))
             except Exception as exc:  # noqa: BLE001 -- a bonus on a good eigensolve
                 log("  note: the eigenvalue sensitivities could not be evaluated: %s: %s" % (type(exc).__name__, exc))
             result["frequency_sensitivities"] = frequency_sensitivities
@@ -1507,6 +1634,13 @@ def run_job(job_dir):
     })
     if model["laminates"]:
         result["laminates"] = len(model["laminates"])
+    if want_xpt and xpt_rows:
+        xpt_file = "xpt_sens.bin"
+        np.stack([g for _, g in xpt_rows]).astype("<f8").tofile(os.path.join(job_dir, xpt_file))
+        result["xpt_sensitivities"] = {"file": xpt_file, "functions": [name for name, _ in xpt_rows], "n_nodes": int(n_nodes),
+                                       "layout": "float64 [function][node][xyz], the structural nodes in the job's order",
+                                       "note": "TACS's d/dX at fixed loads plus the pressure and inertial loads' own node dependence; rigid-mode arms and rotary inertia not differentiated"}
+        log("  node-coordinate derivatives: %d function(s) x %d nodes written to %s" % (len(xpt_rows), n_nodes, xpt_file))
 
     t_vtk = time.time()
     vtk_path = host_path(outputs["vtk"])

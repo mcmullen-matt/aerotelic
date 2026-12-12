@@ -4366,6 +4366,16 @@ itself:
   (participation 0.0% and 0.2%); the list now reads 6.12, 6.60, 14.4 Hz
   (participation 99.8, 99.3, 100%), so the 6 Hz constraint measures the
   airframe's first bending and no longer a rib disc's mesh.
+- *Node-coordinate derivatives (2026-12-12, for the gradient-based
+  optimiser).* With the solver option `xpt_sens` (or `AEROTELIC_XPT_SENS`)
+  the job also writes d(mass, every KS index, every frequency) / d(node
+  position) over the structural nodes to `xpt_sens.bin` (float64
+  [function][node][xyz]; `result.xpt_sensitivities` names the rows): TACS's
+  derivatives at fixed loads plus the pressure and inertial loads' own node
+  dependence in closed form with the projected adjoint (as the thickness
+  term). `tools/tacs_xpt_check.py` checks them against differences of
+  complete jobs (my_drone: mass exact, first KS 1e-3, first two frequencies
+  1e-4). About 65 s per job instead of 19 on my_drone, so off by default.
 - *The adjoint.* After the solve, `evalFunctionsSens` for the
   `StructuralMass` and for the `KSFailure` index (ksWeight 100, von
   Mises over the allowable, DISCRETE aggregation -- an upper bound on

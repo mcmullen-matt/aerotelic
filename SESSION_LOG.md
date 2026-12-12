@@ -2101,3 +2101,27 @@ airframe whose forward solve takes 8.6 s -- and the mirrored-mesh refusal (we fu
 DIRECTIONAL DIFFERENCES (base mesh moved by +- h dx/dp, no rebuild) agree with the rebuilt FD exactly for span and
 chords (the mesh is linear in them) and to 1e-3 for twist; cost 2 forward solves per parameter: 4.3 s for 5
 parameters here, ~17 s x 20 = 6 min on the airframe. DECISION FOR MATT written up in the summary.
+
+### 2026-12-12 (afternoon) -- TACS node-coordinate derivatives: the structure side of the chain
+
+BUILT (ue/tools/structural_fea_tacs.py): solver option xpt_sens / env AEROTELIC_XPT_SENS -> evalFunctionsSens with
+includeXptSens for the mass and every KS failure index, and the modal problem's eigenvalue Xpt sensitivities for the
+airframe modes (d f / d X = d lambda / d X / (8 pi^2 f)); TACS's part is at fixed loads, so _xpt_load_terms adds
+the loads' own node dependence with the PROJECTED adjoint psi~ (the free-flight rigid-body machinery of the thickness
+term, same derivation: dF_total = P (dF_ext + dM a)): the pressure loads -p N/6 per corner (gradients -p/6 S x (c-b)
+etc. with S the corners' adjoint sum) and the consistent-mass inertial load (rho t/12 W_e dA/dX, dA/da = n x (c-b)/2).
+Dropped: the rigid modes' arms' node dependence, rotary inertia, RBE3 geometry. Output: xpt_sens.bin float64
+[function][node][xyz] over the structural nodes + result.xpt_sensitivities {file, functions, n_nodes}. The Python
+TACS wrapper has no addMatXptSensInnerProduct, hence the closed form. Cost on my_drone Pull Up (11000 nodes, 42
+functions): 65 s per job vs 19 s without (the Xpt adjoint products + the modal Xpt sens).
+CHECK tools/tacs_xpt_check.py (WSL; copies a job, runs it with the derivatives, moves one node coordinate by +-h and
+reruns): on aerotelic_modal_filter_1212 (Pull Up, core ribs), h = 5e-5, nodes = a skin node at the 90th percentile of
+|dKS|, a rib-interior node, the node nearest a mass item: 64 of 70 resolvable comparisons within 2%; mass exact
+(1e-6 and better), first KS 1.2e-3, frequency_1 1.6e-4, frequency_2 5.5e-4; the 2-5% ones (four small KS entries,
+frequency_3 at 14.4 Hz) sit at the solver's resolution (|dF| ~1e-6 of the value). LESSON from the first run: the
+node with the LARGEST derivative is a stress-singular seam sliver (dKS/dx 1458 per metre, changing 9x over 2e-5), no
+difference can confirm anything there, and differences of entries below ~1e-6 of the value are noise -- the check now
+picks the 90th percentile and reports "below the solver's resolution".
+NEXT (the structure plumbing, UE side): the FEA node set's provenance -- skin node = fused-surface vertex (boolean
+provenance), rib disc node = MeshRibDiscs formula, spar/stringer = lerp -- so that d(nodes)/dp composes from the
+geometry Jacobian and dF/dp = sum dF/dX . dX/dp.
