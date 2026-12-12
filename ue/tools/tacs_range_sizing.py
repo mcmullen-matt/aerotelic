@@ -257,6 +257,10 @@ class MultiCaseSizing:
             "label": label, "thicknesses": None if t is None else [float(v) for v in t], "seconds": time.time() - t_start,
             "mass": mass, "mass_structure": float(results[0].get("mass_structure", mass)), "mass_grad": mass_grad,
             "ks": ks, "f1": f1, "f1_grad": f1_grad, "frequencies": freqs,
+            # Airframe modes only (2026-12-12): structural_fea_tacs.py leaves
+            # modes with little skin/mass-item participation -- a rib's own
+            # plate mode -- out of natural_frequencies and lists them here.
+            "local_modes": rm.get("local_modes") or [],
             "balanced": all(bool(r.get("balanced")) for r in results),
             "warnings": [w for r in results for w in (r.get("warnings") or [])],
             "unmatched": unmatched,

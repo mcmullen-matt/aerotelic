@@ -337,5 +337,11 @@ study. The study also showed that the model's first two modes are a local
 plate mode of one wing-root rib (the skin does not move), whose frequency
 depends on that rib's discretisation (gmsh 6.0 Hz, converged core ~5.0):
 the optimiser's f1 >= 6 Hz constraint has been reading that rib, not the
-airframe -- a modelling decision for Matt (filter local modes by skin
-participation, or change the rib), noted in SESSION_LOG 2026-12-12.
+airframe. Matt's decision (2026-12-12): constrain the airframe's modes
+only. `structural_fea_tacs.py` now scores every elastic mode by the share
+of its kinetic energy in the skin's nodes and the mass items (phi_S^T M
+phi_S / phi^T M phi, TACS's mass matrix), keeps those at or above 5%
+(`modal_participation_min`) for `natural_frequencies` and the frequency
+sensitivities, asks six extra eigenpairs, and lists the rest as
+`local_modes`. On my_drone the two rib modes score 0.0% and 0.2% and the
+list reads 6.12, 6.60, 14.4 Hz.

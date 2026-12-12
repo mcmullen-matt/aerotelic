@@ -2023,3 +2023,21 @@ at the rim's tight corners) led to the Ruppert pass; its effect is in the next l
  Ruppert pass result: the least angles rose from 0.3-1.8 to 1.0-4.3 degrees (1-5 triangles per flap-pocket rib
  remain: their circumcentres fall outside the rim, whose edges cannot be split); results otherwise unchanged
  (modes 4.974 / 4.979 / 6.117 Hz, pull-up displacement 0.0196 m). Default lattice factor 0.7. COMMITTED.
+
+### 2026-12-12 (morning) -- The frequency constraint reads the airframe's modes only
+
+Matt's decision on the finding above ("Go with the second"): do not change the rib; constrain only modes with an
+effective modal mass / airframe participation above a few percent, report the local ones separately. (For a
+free-free structure the classical participation factors of every elastic mode are zero, so the measure is the
+share of the mode's kinetic energy in the skin's nodes and the mass items: phi_S^T M phi_S / phi^T M phi.)
+BUILT in ue/tools/structural_fea_tacs.py (modal block): MODAL_PARTICIPATION_MIN_DEFAULT 0.05 (solver option
+modal_participation_min, env AEROTELIC_MODAL_PARTICIPATION), MODAL_EXTRA_MODES 6 extra eigenpairs asked for so
+n_modes airframe modes remain; participation from TACS's own mass matrix (modal.M.mult on the eigenvector masked to
+the skin + mass-item dofs); natural_frequencies, frequency_sensitivities, VTK mode shapes = airframe modes only;
+new result fields modal_participation, local_modes (frequency, participation, the component whose shells move
+most), modal_participation_min; a warning lists the local modes. tacs_range_sizing.py carries local_modes in its
+record (f1 = freqs[0] is now the airframe's). No UE change (the dialogs read natural_frequencies and warnings).
+VALIDATED by rerunning the kept my_drone Pull Up job (core rib discs) through WSL: 2 local modes left out --
+4.974 Hz (0.0%) and 4.979 Hz (0.2%), both BoolOp 1 / Body 1 / Wing / Ribs -- and the list reads 6.117 (99.8%),
+6.604 (99.3%), 14.38 (100%) Hz; the static result unchanged (mass 29.146 kg, 0.0196 m, 3.965e8 Pa); modal solve
+10.6 s for 15 eigenpairs (was 9). README TACS section + geometry_ad_survey.md section 9 updated.

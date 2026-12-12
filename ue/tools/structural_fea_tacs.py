@@ -129,6 +129,16 @@ KS_WEIGHT = 100.0                 # the KS aggregate of the failure index per co
 AXIS_BIN = 0.1                    # a laminate's reference axis is binned to this (unit-vector components; ~6 degrees)
 MAX_COMPONENTS = 400              # distinct laminate components per region before the axis bins are coarsened
 RIGID_MODE_GAP = 100.0            # free flight: the first elastic eigenvalue should be at least this many times the sixth rigid one (a note if not)
+# Airframe participation (2026-12-12, Matt's decision): a mode counts for the
+# frequency list -- what the sizing's f1 >= f_min constraint reads -- only when
+# the skin and the mass items carry at least this share of its kinetic energy
+# (phi_S^T M phi_S / phi^T M phi for the eigenvector masked to those nodes). A
+# local plate mode of one rib (my_drone's wing-root rib, 5-6 Hz with the skin
+# not moving) scores under 1%; the airframe's bending carries most of the mass.
+# Local modes are reported beside the list, not in it. Extra eigenpairs are
+# asked for so that n_modes airframe modes remain after the local ones go.
+MODAL_PARTICIPATION_MIN_DEFAULT = 0.05
+MODAL_EXTRA_MODES = 6
 PROP_SHELL_BASE = 1000            # property ids: shells from here, bars from BAR_PROP_BASE
 BAR_PROP_BASE = 900000
 DUMMY_MAT = 1
@@ -1296,6 +1306,7 @@ def run_job(job_dir):
     # the rigid modes dropped.
     n_modes = int(solver_opts.get("modes") or 0)
     frequencies, mode_shapes, seconds_modes = np.zeros(0), None, 0.0
+    participation_list, local_modes = [], []
     if n_modes > 0:
         t0 = time.time()
         log("  natural frequencies: the lowest %d modes of the same model" % n_modes)
@@ -1304,10 +1315,10 @@ def run_job(job_dir):
                 bdf_free, bar_props_free, _ = write_bdf(model, with_spc=False)
                 fea_m = pyTACS(bdf_free, comm=comm, options={"printDebug": False})
                 fea_m.initialize(_element_callback(model, bar_props_free, []))
-                ask = n_modes + 6
+                ask = n_modes + 6 + MODAL_EXTRA_MODES
             else:
                 fea_m = fea
-                ask = n_modes
+                ask = n_modes + MODAL_EXTRA_MODES
             # The shift of the shift-invert Lanczos. 0.1 Hz (the 2026-12-01 choice)
             # sits on top of the rigid modes of a free-free model, so K - sigma M is
             # nearly singular there and the inner GMRES solves are inexact.
@@ -1364,8 +1375,64 @@ def run_job(job_dir):
             else:
                 keep_mode = eigs > 0.0
             order = np.argsort(eigs)
-            picked = [i for i in order if keep_mode[i]][:n_modes]
+            elastic = [i for i in order if keep_mode[i]]
+            # The airframe participation of every elastic mode (see
+            # MODAL_PARTICIPATION_MIN_DEFAULT): the eigenvector masked to the
+            # skin's nodes and the mass items' nodes, against TACS's own mass
+            # matrix, over the whole vector's. A failure here (an API change)
+            # counts every mode, as before.
+            p_min = float(os.environ.get("AEROTELIC_MODAL_PARTICIPATION") or solver_opts.get("modal_participation_min") or MODAL_PARTICIPATION_MIN_DEFAULT)
+            participation = {}
+            try:
+                skin_nodes = np.unique(np.asarray(model["faces"], dtype=np.int64).reshape(-1))
+                n_items = len(model["mass_items"])
+                item_local = _local_index(fea_m, np.arange(n_nodes + 1, n_nodes + n_items + 1)) if n_items else np.zeros(0, dtype=np.int64)
+                mask = np.zeros(len(shapes[0]), dtype=bool)
+                for j in skin_nodes:
+                    l_ = int(local_m[j])
+                    mask[vpn_m * l_:vpn_m * l_ + vpn_m] = True
+                for l_ in item_local:
+                    mask[vpn_m * int(l_):vpn_m * int(l_) + vpn_m] = True
+                x_vec, y_vec = modal.assembler.createVec(), modal.assembler.createVec()
+                for i in elastic:
+                    phi = shapes[i]
+                    xa = x_vec.getArray()
+                    xa[:] = phi
+                    modal.M.mult(x_vec, y_vec)
+                    total = float(np.dot(phi, y_vec.getArray()))
+                    xa[:] = np.where(mask, phi, 0.0)
+                    modal.M.mult(x_vec, y_vec)
+                    part = float(np.dot(xa, y_vec.getArray()))
+                    participation[i] = part / total if total > 0.0 else 1.0
+            except Exception as exc:  # noqa: BLE001 -- the filter is a refinement on a good eigensolve
+                log("  note: the modal participation could not be evaluated (%s: %s); every mode counts" % (type(exc).__name__, exc))
+                participation = {i: 1.0 for i in elastic}
+            airframe = [i for i in elastic if participation.get(i, 1.0) >= p_min]
+            picked = airframe[:n_modes]
             frequencies = np.sqrt(np.maximum(eigs[picked], 0.0)) / (2.0 * np.pi)
+            participation_list = [float(participation.get(i, 1.0)) for i in picked]
+            # The local modes passed over: those below the last airframe mode
+            # taken (or all of them, when no airframe mode was found), each with
+            # the component whose shells move most.
+            shells_arr = np.asarray(model["shells"], dtype=np.int64)
+            shell_props = np.asarray(model["shell_prop"], dtype=np.int64)
+            def mode_home(i):
+                amp = np.linalg.norm(shapes[i].reshape(-1, vpn_m)[local_m[:n_nodes], :3], axis=1)
+                if len(shells_arr) == 0:
+                    return "-"
+                s = int(np.argmax(amp[shells_arr].max(axis=1)))
+                prop = int(shell_props[s])
+                comp = next((c for c in model["components"] if int(c["prop"]) == prop), None)
+                return comp["label"] if comp else "component %d" % prop
+            cutoff = eigs[picked[-1]] if picked else float("inf")
+            local_modes = [{"frequency": float(np.sqrt(max(eigs[i], 0.0)) / (2.0 * np.pi)), "participation": float(participation.get(i, 1.0)), "component": mode_home(i)}
+                           for i in elastic if participation.get(i, 1.0) < p_min and eigs[i] <= cutoff]
+            if local_modes:
+                warnings.append("%d local mode(s) left out of the frequency list (airframe participation under %.0f%%): %s"
+                                % (len(local_modes), 100.0 * p_min, "; ".join("%.3f Hz (%.1f%%, %s)" % (m["frequency"], 100.0 * m["participation"], m["component"]) for m in local_modes)))
+                log("  " + warnings[-1])
+            if len(picked) < n_modes:
+                log("  note: only %d of the %d airframe modes asked for were found among %d eigenpairs; ask for more (MODAL_EXTRA_MODES)" % (len(picked), n_modes, len(elastic)))
             # The eigenvalue sensitivities (2026-12-01, for a frequency
             # constraint in a sizing loop): d lambda / d t over the same
             # thickness design variables as the static adjoint (the free
@@ -1409,13 +1476,16 @@ def run_job(job_dir):
                     shape[j] = shapes[i][vpn_m * l_:vpn_m * l_ + 3]
                 peak = float(np.linalg.norm(shape, axis=1).max())
                 mode_shapes.append(shape / peak if peak > 0.0 else shape)
-            log("  natural frequencies (%s, %.2f s): %s Hz" % (EIGENSOLVER, time.time() - t0, ", ".join("%.4g" % f for f in frequencies)))
+            log("  natural frequencies (%s, %.2f s): %s Hz" % (EIGENSOLVER, time.time() - t0,
+                ", ".join("%.4g (%.0f%%)" % (f, 100.0 * p) for f, p in zip(frequencies, participation_list))))
         except Exception as exc:  # noqa: BLE001 -- a failure of the eigensolve is a warning on a good static result
             warnings.append("the eigensolve failed: %s: %s" % (type(exc).__name__, exc))
             log("  WARNING: " + warnings[-1])
             frequencies, mode_shapes = np.zeros(0), None
         seconds_modes = time.time() - t0
-    result.update({"modes": n_modes, "natural_frequencies": [float(f) for f in frequencies], "eigensolver": EIGENSOLVER if len(frequencies) else "", "seconds_modes": seconds_modes})
+    result.update({"modes": n_modes, "natural_frequencies": [float(f) for f in frequencies], "eigensolver": EIGENSOLVER if len(frequencies) else "", "seconds_modes": seconds_modes,
+                   "modal_participation": participation_list, "local_modes": local_modes,
+                   "modal_participation_min": float(os.environ.get("AEROTELIC_MODAL_PARTICIPATION") or solver_opts.get("modal_participation_min") or MODAL_PARTICIPATION_MIN_DEFAULT)})
 
     u_mag = np.linalg.norm(displacement, axis=1)
     i_max = int(np.argmax(u_mag))

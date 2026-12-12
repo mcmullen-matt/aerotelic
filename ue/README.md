@@ -4353,6 +4353,19 @@ itself:
   Lanczos left one rigid mode at 0.014 Hz beside elastic ones from
   2.6 Hz, 5e-6 of the largest asked for, which a 1e-6 threshold kept). A
   note is logged when the seventh is not at least 100 times the sixth.
+  *Airframe modes only (2026-12-12, Matt's decision).* A mode enters
+  `natural_frequencies` -- what the sizing's f_1 >= f_min reads -- only
+  when the skin's nodes and the mass items carry at least 5% of its
+  kinetic energy (phi_S^T M phi_S / phi^T M phi with TACS's own mass
+  matrix, `modal_participation_min`, `AEROTELIC_MODAL_PARTICIPATION`).
+  Six extra eigenpairs are asked for so the count survives the filter.
+  The modes left out are reported as `local_modes` (frequency,
+  participation, the component whose shells move most) and in a warning.
+  On my_drone with the core rib discs the first two eigenpairs, 4.97 and
+  4.98 Hz, are a plate mode of the wing's root rib with the skin at rest
+  (participation 0.0% and 0.2%); the list now reads 6.12, 6.60, 14.4 Hz
+  (participation 99.8, 99.3, 100%), so the 6 Hz constraint measures the
+  airframe's first bending and no longer a rib disc's mesh.
 - *The adjoint.* After the solve, `evalFunctionsSens` for the
   `StructuralMass` and for the `KSFailure` index (ksWeight 100, von
   Mises over the allowable, DISCRETE aggregation -- an upper bound on
