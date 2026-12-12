@@ -89,6 +89,10 @@ add_library(aerotelic_core STATIC
 	src/body_structure.cpp
 	src/structure_plan.cpp
 	src/mesh_cut.cpp
+	# The rib discs in core (2026-12-11): a planar constrained Delaunay
+	# triangulation and the discs with their node formulas (replaces rib_gmsh.py).
+	src/cdt2.cpp
+	src/rib_discs.cpp
 	# Section aerodynamics: the in-house FFT (replaceable, see fft.hpp), the
 	# spectral helpers and periodic spline it feeds, Theodorsen's map, and
 	# the method registry with the shared viscous cues.
@@ -223,6 +227,8 @@ add_executable(tri_panel_check tests/tri_panel_check.cpp)
 target_link_libraries(tri_panel_check PRIVATE aerotelic_core)
 add_executable(wing_ad_check tests/wing_ad_check.cpp)
 target_link_libraries(wing_ad_check PRIVATE aerotelic_core)
+add_executable(rib_discs_check tests/rib_discs_check.cpp)
+target_link_libraries(rib_discs_check PRIVATE aerotelic_core)
 
 add_executable(nacelle_fixture_check tests/nacelle_fixture_check.cpp)
 target_link_libraries(nacelle_fixture_check PRIVATE aerotelic_core)

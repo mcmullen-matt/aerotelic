@@ -296,5 +296,46 @@ to 1e-10 relative (twist poles 3e-8, limited by the difference step). What
 is deliberately not covered yet: airfoil poles, section stations, flaps and
 the anchored structure parameterisation (BuildBodies), the symmetric wing's
 root bay, placement, a dihedral curve whose interior knots follow its poles
-(frozen; noted). The rib interiors (phase 8) are in scope by Matt's
-decision and come next.
+(frozen; noted).
+
+**Rib interiors in core (2026-12-11 night, Matt's addition to the scope).**
+`include/aerotelic/cdt2.hpp` is a planar constrained Delaunay triangulation
+on Shewchuk's predicates (Bowyer-Watson insertion, Sloan edge recovery,
+outside-flood plus a caller's centroid test); `rib_discs.hpp/.cpp` meshes
+the discs of ribs given by their rims: the rim and hole vertices, the
+chords' stations (a lerp of the two feet at k/(n-1), made once per chord
+and shared by every disc that carries it), a band's inner rings (the rim's
+inward and the holes' outward bisector offsets with the mitre limited to
+twice the height, resampled to 1.5 sizes, crossings with the chords given
+to both), and a lattice of interior points at the rib size kept 0.55 sizes
+clear of every constraint, then four Laplacian passes on the lattice with
+the boundary fixed, each undone if it inverts a triangle. Every added node
+carries its formula: chord parameter, or mean-value coordinates over the
+rim and hole vertices (Hormann & Floater 2006, summed over the loops) --
+so the disc is an explicit function of the body's vertices at fixed
+connectivity, the same inputs give the same disc, and the Jacobian of the
+interior is the weight matrix times the rim's. Checked by
+`tests/rib_discs_check.cpp` (17 checks): a wing's ribs with spar chords
+(area equals the rim polygons', no triangle under 15 degrees, every face
+wound with its rim, the formulas reproduce every node to 1e-14, a 10%
+deformation of the rims carried through the formulas inverts nothing), a
+frame band, an annular frame with a hole and a band on both rims. The
+application's `AerotelicRibGmsh::Run` takes this path for every request
+whose ribs carry rims and that has no reserved-volume meshes (the plan
+path, i.e. every parameterised body); `AEROTELIC_RIBS=gmsh` restores the
+script, which also still serves plane-defined ribs and reserved volumes.
+What it does not do yet: carry the rim-to-vertex index onto the FEA layer
+(the model builder still matches rim nodes to skin vertices by position,
+which is exact here since they are the same coordinates), and the
+Jacobian plumbing for the structure, which comes with the structure phase.
+
+Validated on my_drone against the gmsh discs (TACS, Pull Up and Push
+Over): identical structure areas wherever no band is involved, structure
+mass within 0.4%, the same peak-stress regions, the airframe's first
+bending mode 6.07 (gmsh) against 6.05-6.15 Hz over a lattice refinement
+study. The study also showed that the model's first two modes are a local
+plate mode of one wing-root rib (the skin does not move), whose frequency
+depends on that rib's discretisation (gmsh 6.0 Hz, converged core ~5.0):
+the optimiser's f1 >= 6 Hz constraint has been reading that rib, not the
+airframe -- a modelling decision for Matt (filter local modes by skin
+participation, or change the rib), noted in SESSION_LOG 2026-12-12.

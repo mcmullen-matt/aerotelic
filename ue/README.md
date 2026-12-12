@@ -2551,6 +2551,27 @@ mirrored with the body; a change of shape or of model scale regenerates
 them through the rebuild queue. `FStats` is now `Triangles`, `SkinArea`, `RibsArea`,
 `Seconds` and `Warnings` (the script's notes).
 
+**The rib discs are meshed in core since 2026-12-11** (`core/include/aerotelic/
+rib_discs.hpp`, on the planar constrained Delaunay triangulation of
+`cdt2.hpp`; `core/docs/geometry_ad_survey.md` section 9 has the design).
+`AerotelicRibGmsh::Run` sends every request whose ribs come with rims (the
+parameterisation's plan: wings, fuselages, nacelles) and no reserved-volume
+meshes to `aerotelic::MeshRibDiscs` in-process; the result keeps the
+script's contract (the surface's vertices first, then the ribs' nodes, a
+chord node once for every disc carrying it). It is deterministic, takes a
+millisecond per body where the script took a third of a second, and every
+node it adds is a FORMULA of the body's vertices -- a chord station a lerp
+of its two feet, an interior point a mean-value combination of the rim --
+which is what the gradient optimiser's geometry Jacobian needs from the
+structural mesh. A frame's band (a limited height) comes from the rim's
+inward bisector offset (folds at tight noses dropped; when no clean offset
+exists the triangles farther than the height from every rim are simply
+left out). `AEROTELIC_RIBS=gmsh` restores the script, which also still
+serves plane-defined ribs and reserved volumes. On my_drone the discs'
+areas agree with gmsh's exactly where no band is involved (the same rims
+bound the same polygons); the fuselage frames' bands differ by the offset
+method.
+
 **What the Scene tree shows.** The "Skin" row under a body controls the
 body's own surface -- there is nothing else for it to control -- so
 hiding it leaves the ribs alone in view, which is the picture Matt

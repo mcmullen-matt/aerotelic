@@ -1991,3 +1991,35 @@ wing_structure 69/69 unchanged. Not covered yet: airfoil poles, section stations
 symmetric root bay, placement; DihedralCurve chord-length knots frozen (noted).
 NEXT: rib interiors in core (fixed-topology discs: CDT of rim + chords + lattice, interior nodes as mean-value
 coordinates of the rim) replacing rib_gmsh.py; then boolean provenance.
+
+### 2026-12-12 (small hours) -- Rib interiors in core, and what the 6 Hz constraint has been measuring
+
+BUILT: core/include/aerotelic/cdt2.hpp + src/cdt2.cpp (planar constrained Delaunay: Bowyer-Watson insertion, Sloan
+recovery, outside flood + a centroid test, Shewchuk predicates) and rib_discs.hpp/.cpp (MeshRibDiscs: rims and holes
+as given, chord stations a lerp of the feet shared per chord, a band's inner rings as bisector offsets with folds
+dropped (and a centroid-distance band when no clean offset exists), a lattice of interior points at 0.7 x the rib
+size (AEROTELIC_RIB_LATTICE), Ruppert-style circumcentre insertion for triangles under 10 degrees where the centre
+clears every fixed edge, four Laplacian passes undone on inversion; every added node carries its FORMULA -- chord
+parameter or mean-value coordinates over the rims (Hormann & Floater)). rib_discs_check 17/17 (areas exact, no
+triangle under 14 deg on a wing rib, formulas reproduce the nodes to 1e-14, a 10% rim deformation carried through the
+formulas inverts nothing). AerotelicRibGmsh::Run takes the core path for every rim-defined request without reserved
+volumes (AEROTELIC_RIBS=gmsh restores the script, which keeps plane-defined ribs and reserved volumes). Suites
+unchanged 386/3 | 47/0 | 42/0. ue/README + core/docs/geometry_ad_survey.md section 9 updated.
+VALIDATION on my_drone (RangeEval, Pull Up / Push Over on TACS), gmsh vs core:
+  structure areas identical for every body (0.30209 wing, 0.082132 VT, 0.094643 HT, 0.049384 aft boom ...) except the
+  fuselage frames' bands (0.77683 gmsh vs 0.81824 core: the offset method); structure mass 5.1199 vs 5.1398 kg (+0.4%);
+  rib shells 9804 (gmsh) vs 5182 (core 0.7); peak von Mises 3.97e8 / 2.35e8 Pa in the same regions either way;
+  Pull Up max displacement 0.02006 vs 0.01959; GLOBAL first bending mode (mode 3) 6.07 vs 6.12 Hz.
+  Mode study with AEROTELIC_RIB_LATTICE 1.0 / 0.7 / 0.5 / 0.35 (rib faces 4178 / 5182 / 7352 / 13158): mode 3 =
+  6.15 / 6.12 / 6.09 / 6.05 Hz (converging on gmsh's 6.07); pull-up displacement 0.0188 / 0.0196 / 0.0201 / 0.0205
+  (gmsh 0.0201); but modes 1-2 = 5.62 / 4.97 / 5.13 / 5.03 Hz against gmsh's 6.00.
+FINDING (mode shapes from case1_fea.vtk): modes 1 and 2 are a LOCAL PLATE MODE of ONE rib -- component 1012, the wing
+root rib pair at y = +-0.17 m, x 0.58-0.68 -- with the skin not moving at all (|phi| 0.00 on every skin cell); mode 3
+is the airframe's first bending. So the optimiser's f1 >= 6 Hz constraint has been evaluated on a thin rib's drum
+mode, whose value depends on the rib disc's mesh (gmsh 6.0, converged core ~5.0), not on the airframe. Mesher
+validated on the global quantities; the constraint needs a decision from Matt: filter local modes (modal mass /
+skin participation) or stiffen/redefine the rib. Thin-triangle notes (the flap-pocket ribs, 1-5 triangles under 5 deg
+at the rim's tight corners) led to the Ruppert pass; its effect is in the next lines.
+ Ruppert pass result: the least angles rose from 0.3-1.8 to 1.0-4.3 degrees (1-5 triangles per flap-pocket rib
+ remain: their circumcentres fall outside the rim, whose edges cannot be split); results otherwise unchanged
+ (modes 4.974 / 4.979 / 6.117 Hz, pull-up displacement 0.0196 m). Default lattice factor 0.7. COMMITTED.

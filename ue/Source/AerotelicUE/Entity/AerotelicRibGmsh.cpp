@@ -1,6 +1,12 @@
 #include "AerotelicRibGmsh.h"
 #include "AerotelicMeshLib.h"
 
+#include "aerotelic/rib_discs.hpp"
+
+#include <exception>
+#include <string>
+
+#include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
@@ -109,6 +115,59 @@ namespace AerotelicRibGmsh
 		return FPaths::FileExists(Script) ? FPaths::ConvertRelativePathToFull(Script) : FString();
 	}
 
+	// The core mesher (aerotelic/rib_discs.hpp, 2026-12-11): the discs of ribs
+	// given by their rims, in-process, deterministic, every node a formula of
+	// the body's vertices. Takes every request without reserved volumes whose
+	// ribs all carry rims; AEROTELIC_RIBS=gmsh sends those to the script again.
+	static bool RunInCore(const FRequest& Request, FResult& Out, FString& OutError)
+	{
+		std::vector<aerotelic::RibDiscSpec> Ribs;
+		for (const FRequest::FRib& R : Request.Ribs)
+		{
+			aerotelic::RibDiscSpec S;
+			S.id = R.Id;
+			S.height = FMath::Max(R.Height, 0.0);
+			for (int32 V : R.Rim) S.rim.push_back(V);
+			for (const TArray<int32>& H : R.Holes)
+			{
+				std::vector<int> Hole;
+				for (int32 V : H) Hole.push_back(V);
+				S.holes.push_back(std::move(Hole));
+			}
+			for (const FIntVector& C : R.Chords) S.chords.push_back({C.X, C.Y, C.Z});
+			Ribs.push_back(std::move(S));
+		}
+		const double T0 = FPlatformTime::Seconds();
+		aerotelic::RibDiscsResult R;
+		try
+		{
+			R = aerotelic::MeshRibDiscs(*Request.Outer, Ribs, FMath::Max(Request.RibSize, 0.0));
+		}
+		catch (const std::exception& E)
+		{
+			OutError = FString::Printf(TEXT("the rib discs could not be meshed: %s"), UTF8_TO_TCHAR(E.what()));
+			return false;
+		}
+		Out.Nodes = std::move(R.nodes);
+		Out.SurfaceNodes = R.surface_nodes;
+		Out.OuterVolume = Request.Outer->SignedVolume();
+		Out.RibFaces.Reset();
+		for (size_t i = 0; i < R.faces.size(); ++i)
+		{
+			FRibFace F;
+			F.N[0] = R.faces[i][0]; F.N[1] = R.faces[i][1]; F.N[2] = R.faces[i][2];
+			F.Id = R.face_rib[i];
+			Out.RibFaces.Add(F);
+		}
+		Out.RibArea = R.rib_area;
+		Out.Holes = 0;
+		Out.Notes.Reset();
+		for (const std::string& N : R.notes) Out.Notes.Add(UTF8_TO_TCHAR(N.c_str()));
+		Out.Seconds = FPlatformTime::Seconds() - T0;
+		UE_LOG(LogAerotelicRibGmsh, Log, TEXT("rib discs meshed in core: %d rib(s), %d faces, %d nodes (%d the surface's), %.3f s"), Request.Ribs.Num(), Out.RibFaces.Num(), static_cast<int32>(Out.Nodes.size()), Out.SurfaceNodes, Out.Seconds);
+		return true;
+	}
+
 	bool Run(const FRequest& Request, FResult& Out, FString& OutError)
 	{
 		if (Request.Outer == nullptr || Request.Outer->IsEmpty())
@@ -120,6 +179,17 @@ namespace AerotelicRibGmsh
 		{
 			OutError = TEXT("no rib plane to mesh");
 			return false;
+		}
+		{
+			bool bAllRims = true;
+			for (const FRequest::FRib& R : Request.Ribs) if (R.Rim.Num() == 0) bAllRims = false;
+			bool bAnyHoleMesh = false;
+			for (const aerotelic::TriMesh* H : Request.Holes) if (H != nullptr && !H->IsEmpty()) bAnyHoleMesh = true;
+			const FString Which = FPlatformMisc::GetEnvironmentVariable(TEXT("AEROTELIC_RIBS"));
+			if (bAllRims && !bAnyHoleMesh && !Which.Equals(TEXT("gmsh"), ESearchCase::IgnoreCase))
+			{
+				return RunInCore(Request, Out, OutError);
+			}
 		}
 		// The interpreter is the one every backend shares (AerotelicMeshLib.h
 		// FindPython): the WingDesigner environment holds gmsh and Kratos.
