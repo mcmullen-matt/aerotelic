@@ -398,3 +398,54 @@ which no derivative describes) and general for the sphere. Not yet done:
 the application's `AerotelicBooleanModel` does not request the provenance
 (it comes with the Jacobian plumbing of the structure phase), nor does
 `mesh_cut.cpp`.
+
+**The whole chain on a wing alone (2026-12-12, midday).**
+`tests/wing_chain_check.cpp` (run by hand: it needs MachLine's adjoint-dev
+build and gfortran's runtime) takes a trapezoid half wing on a frozen grid
+through `WingMeshSensitivity`, its mirror image, the boolean weld of the
+two halves with `MeshBooleanDerivative`, and MachLine's forward solve and
+adjoint, and compares dCF/dp three ways: the adjoint chain, a central
+difference of complete solves on the wing rebuilt at p +- h, and the
+DIRECTIONAL difference (the base mesh moved by +- h dx/dp, no rebuild --
+the forward solver differenced along the exact geometry derivative).
+Results on 418 vertices: the geometry chain is exact (1e-10); MachLine's
+forward solve takes 0.4 s, its adjoint 72 s; the adjoint chain agrees with
+the rebuilt difference to 0.15% (span), 0.03% (root chord), 0.14% (tip
+chord) and 0.05% (a twist pole), and on the tiny sweep derivative (3e-4 of
+the lift per degree) sits with the directional difference while the
+rebuilt one differs by 2x: that one is at the noise floor. The forward
+response is NOT smooth below ~1e-6 of the lift (a 1e-9 jitter of every
+vertex moves Cz by 9e-7, a 1e-7 jitter by 6e-6; `noise.py` in the job
+folder), so a difference whose lift change is ~1e-5 carries 10% noise --
+the first reading of this check, at h = 1e-4, "found" the adjoint 1-5% off
+and the wake-shedding vertices 2-10% wrong, and both were that noise.
+Vertex by vertex at h = 2e-3 (`tests/wing_chain_vertex_fd.py`): interior,
+leading-edge and trailing-edge (cloned) vertices agree to 0.1-0.3% in x, y
+and z (2% on one TE dy, 5% on a tip-rim dx, both small derivatives). One
+real defect: the root trailing-edge vertex on the symmetry plane, dCz/dy
+-7.2e-3 by the adjoint against -2e-5 by differences at both steps
+(symmetry says ~0) -- a vertex shared by the two halves' trailing-edge
+chains; no planform parameter moves it in y. The branch's `custom_cp_dir`
+option changes nothing useful. So MachLine's adjoint is accurate; its
+problem is COST: it scales about as N^2.8 (72 s at 418, 575 s at 889
+vertices), i.e. hours on the 3,291-vertex fused airframe whose forward
+solve takes 8.6 s. Also fixed: `MeshBoolean` emitted each
+region's triangles in flood order, which scrambled the first/second order
+of a shedding edge's two triangles -- the order MachLine reads top and
+bottom from -- and the welded wing lifted a fifteenth of what it should;
+regions are now emitted in the operand's order. A dihedral tilts the root
+section's plane so the mirror image crosses the half (the application's
+derived y = 0 root section handles this; not in the AD yet).
+
+The choice this puts to Matt (section 7 assumed the adjoint): keep the
+MachLine adjoint and bring its cost down (an OpenMP build of the branch,
+or an algorithmic change in its dAIC/dX assembly; its accuracy is not the
+issue); or take the aero gradient as directional differences of the
+forward solver along the AD directions (two solves per parameter: 4 s for
+5 parameters here, ~6 minutes for 20 parameters on the airframe; the exact
+geometry Jacobian is kept; the accuracy is set by the forward solver's 1e-6
+noise against the step, 1e-3 relative on the significant derivatives and
+nothing on ones below ~1e-4 of the lift); or write a discrete adjoint of
+the in-house triangle panel code (our own code, so the dual-number
+machinery applies to its influence coefficients) and accept its
+coarse-mesh accuracy. The structure side is independent of this choice.

@@ -1,4 +1,4 @@
-# Aerotelic session log
+﻿# Aerotelic session log
 
 A record of what was asked, what was done, what was decided and what was left open, one entry per working
 session, newest last. Started 2026-11-19 at Matt's request ("keep a log of our communications"). Work before
@@ -2067,3 +2067,37 @@ h -> 5h confirms 1/h). The first comparison at h = 1e-6 "agreed" to 4e-10 only b
 same wrong way -- a finite-difference check can confirm the code path rather than the mathematics; the step must part
 the degenerate pair. Operand motions: affine for box/cylinder (a crease changes the combinatorics), general for the
 sphere. NOT YET: AerotelicBooleanModel does not request the provenance (structure-phase plumbing); mesh_cut.cpp.
+
+### 2026-12-12 (midday) -- The whole chain on a wing alone: AD geometry x MachLine adjoint, and what it showed
+
+Matt: nothing to test on his end; "keep working through each stage of your plan, until there is an issue that blocks
+your progress, or you finish the task." Stage taken: the end-to-end chain on a wing alone.
+BUILT core/tests/wing_chain_check.cpp (run by hand; needs machline_adj.exe + Kratos Library\bin on PATH; job folder
+%TEMP%\aerotelic_wing_chain_<stamp>): trapezoid half wing (9 x 22 frozen grid, 2412 -> 0012, quadratic twist, no
+dihedral) -> WingMeshSensitivity (5 parameters) -> mirror (rows with y negated) -> MeshBoolean weld of the halves
+(20 coincident cap pairs) + MeshBooleanDerivative -> MachLine (dirichlet-source-free, 120-deg shedding, S_ref 1,
+alpha 4) forward + adjoint -> dCF/dp = sum dCF/dx . dx/dp, against central differences of complete solves on the wing
+rebuilt at p +- h, and against the DIRECTIONAL difference (base mesh moved by +- h dx/dp, no rebuild).
+FIXED on the way (mesh_boolean.cpp): regions were emitted in flood (DFS) order, which scrambled which triangle of a
+wake-shedding edge comes first; MachLine reads top/bottom from file order, so the welded wing lifted Cz 0.135 instead
+of 1.857 (S_ref 1; C_L 0.43). Members are now emitted in the operand's order (boolean suites unchanged).
+A dihedral tilts the root section plane, so the mirror image CROSSES the half (45 pairs) instead of welding; the
+chain through those seams still matched FD to 1e-9 (a good test of the seam records), but the wing is flat for the
+aero check. The app's derived y = 0 root section is not in the AD yet.
+RESULTS (418 vertices): geometry chain d(full wing)/dp vs FD 1e-10 for all five parameters. MachLine forward 0.4 s;
+adjoint 70-72 s (dAIC/dX). FIRST READING WAS WRONG: with h = 1e-4 the adjoint chain seemed 1-5% off and a vertex-wise
+check seemed to show the wake-shedding (cloned) vertices 2-10% wrong in-plane. Both were the FORWARD SOLVER'S NOISE:
+MachLine's response is not smooth below ~1e-6 of the lift (noise.py: a 1e-9 jitter of every vertex moves Cz by 9e-7,
+1e-7 by 6e-6, 1e-5 by 4e-4), so a difference whose lift change is ~1e-5 carries 10% noise. With h = 1e-3 m / 1e-2
+deg: adjoint chain vs rebuilt FD -- semi_span 0.7919 vs 0.7931 (0.15%), root_chord 0.99699 vs 0.99730 (0.03%),
+tip_chord 0.73214 vs 0.73111 (0.14%), twist pole 0.117088 vs 0.117035 (0.05%); sweep (tiny, 3e-4 of Cz per degree)
+3.08e-4 adjoint vs 3.15e-4 directional FD vs 5.6e-4 rebuilt FD -- at the noise floor. Vertex-wise at h = 2e-3: TE dx
+0.13%, TE dy 2%, tip rim dx 5%, interior/LE <= 0.3% (the h^2 term now). ONE REAL OUTLIER: the root TE vertex on the
+symmetry plane, dCz/dy = -7.2e-3 by the adjoint vs -2e-5 by FD at both steps (symmetry says ~0): a MachLine adjoint
+defect at a vertex shared by the two halves' TE chains; it does not enter these parameters (root y is fixed).
+adjoint_sensitivities.custom_cp_dir = true changes nothing useful (interior loses a digit). So MachLine's adjoint-dev
+is ACCURATE; its problems are COST -- ~N^2.8 (72 s @ 418, 575 s @ 889 vertices) -> ~6 h on the 3,291-vertex fused
+airframe whose forward solve takes 8.6 s -- and the mirrored-mesh refusal (we fuse the full airframe anyway).
+DIRECTIONAL DIFFERENCES (base mesh moved by +- h dx/dp, no rebuild) agree with the rebuilt FD exactly for span and
+chords (the mesh is linear in them) and to 1e-3 for twist; cost 2 forward solves per parameter: 4.3 s for 5
+parameters here, ~17 s x 20 = 6 min on the airframe. DECISION FOR MATT written up in the summary.

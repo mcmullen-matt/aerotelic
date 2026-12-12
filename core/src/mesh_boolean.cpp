@@ -1572,6 +1572,13 @@ TriMesh MeshBoolean(const TriMesh& a, const TriMesh& b, MeshBooleanOp op, MeshBo
 			}
 			const bool conflict = -most_in > agree && most_out > agree;
 			const bool region_inside = -most_in > most_out;
+			// In the operand's order, not the flood's (2026-12-12): MachLine
+			// reads top and bottom at a wake-shedding edge from which of its
+			// two triangles comes first in the file, so a welded wing whose
+			// halves came out in flood order shed a wake of alternating sign
+			// and lifted a fifteenth of what it should. The pieces of a cut
+			// triangle stay together, in the cut's order.
+			std::sort(members.begin(), members.end());
 			for (int p : members) {
 				bool inside = conflict ? dist[p] < 0.0 : region_inside;
 				if (!keep(side, inside)) continue;
