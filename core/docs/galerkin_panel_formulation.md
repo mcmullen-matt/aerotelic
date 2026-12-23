@@ -1,0 +1,237 @@
+# A Galerkin panel method on the triangulation: linear source, quadratic doublet (2026-12-22)
+
+Spike, Matt's ask of 2026-12-22: "a better, faster adjoint enabled code ... an FEA approach
+implementing a Dirichlet boundary condition (Morino etc) over triangles. The source terms are
+represented using linear basis functions, while the doublet terms are represented as quadratic
+basis functions." This note is step 1 of the plan (the formulation, before code); the code is
+`include/aerotelic/galerkin_panel.hpp` / `src/galerkin_panel.cpp`, the checks
+`tests/galerkin_panel_check.cpp`, the gate study `tests/galerkin_gate.cpp`.
+
+## 1. The boundary integral equation
+
+Incompressible potential flow about closed bodies S with outward normal n, free stream V.
+Perturbation potential phi, total velocity V + grad phi. Morino's Dirichlet form (Morino & Kuo,
+AIAA J. 12 (1974) 191; Katz & Plotkin ch. 12): a source sigma and a doublet mu on S, the
+interior perturbation potential set identically to zero. Then
+
+    sigma = d phi/dn (outer) - d phi/dn (inner) = -n . V          (prescribed)
+    mu    = phi (outer) - phi (inner) = phi (outer)                (the unknown)
+
+and the interior potential at x on S, approached from inside, with the sign conventions of
+tri_panel.cpp (the double layer of a panel is positive on its +n side; G = -1/(4 pi r)):
+
+    0 = -c(x) mu(x) + (1/4pi) INT_S mu(y) d/dn_y (1/r) dS_y - (1/4pi) INT_S sigma(y)/r dS_y
+        + (1/4pi) INT_W delta_mu(y) d/dn_y (1/r) dS_y                                        (1)
+
+c(x) is the interior solid angle over 4 pi: 1/2 at a smooth point, something else on an edge or
+a vertex. W is the wake, a doublet sheet of strength delta_mu = mu_upper - mu_lower shed from
+the trailing edge (the Kutta condition in Morino's form: the sheet carries the jump of the
+potential across the edge).
+
+## 2. Spaces
+
+S is the triangulation the application draws, with vertices x_i and the barycentric coordinates
+lambda_1..3 affine on every triangle.
+
+**Doublet, P2 continuous.** On a triangle
+
+    mu = SUM_i mu_i lambda_i (2 lambda_i - 1) + SUM_(i,j) mu_ij 4 lambda_i lambda_j
+
+over the three vertices and the three edge midpoints: the complete quadratic, the same
+six-dimensional space as Johnson's (D.9). Along an edge mu is the 1-D quadratic of the edge's
+two vertices and midpoint, all shared, so mu is continuous (C0, in H^1/2). The global unknowns
+are one per vertex and one per edge, V + E, about 4V on a closed surface. The surface gradient
+is linear per triangle and jumps across edges.
+
+Across a tagged trailing-edge chain the potential is discontinuous by the circulation, so the
+space is split there: at every vertex of a shedding edge the fan of incident triangles is cut
+along the shedding edges and each connected piece gets its own copy of the vertex unknown; a
+shedding edge's midpoint gets an upper and a lower copy. A chain end (a tip) has one piece and
+one unknown, which forces the jump, and the circulation, to zero there. A vertex on the
+symmetry plane's rim is cut by the rim as well and keeps its two copies; the image continues the
+chain. A trailing-edge edge that sheds nothing (buried, centreline) is an ordinary edge: mu is
+continuous there, the zero-jump condition. Creases that are not trailing edges keep mu
+continuous, which is right: there is no vortex sheet, only the gradient jumps.
+
+**Wake.** Each shedding edge (a, b) with its strip from `PlanWakes` (quads (b, a, a', b');
+both rails are translates of the routed centreline, so every quad is a parallelogram) carries
+
+    delta_mu(s) = SUM_k (mu^u_k - mu^l_k) l_k(s),   s in [0, 1] from a to b,
+
+l_k the three 1-D quadratic Lagrange functions of the edge's vertices and midpoint, constant
+downstream. On a parallelogram s is affine in the plane, so delta_mu is a quadratic in the
+quad's frame and goes to the same closed-form integrals as a body panel. Doublet continuity from
+the body onto the wake holds identically along the edge; the gradient is not matched (Morino).
+
+**Source, P1.** sigma = SUM_i sigma_i lambda_i per triangle, one value per vertex and smooth
+patch: the fan of a vertex is cut along the shedding edges and along crease edges (dihedral above
+`crease_angle_deg`), each piece gets its own value -n_piece . V with n_piece the angle-weighted
+mean of the piece's facet normals (the loft's analytic normal when the caller supplies one is a
+later refinement). sigma is prescribed, so its count does not touch the matrix. The alternative
+kept as a switch: sigma constant per triangle, -n_T . V, the exact Neumann datum of the faceted
+body. The integral of the source over the body must vanish (no net mass flux); the facet
+constant gives that to round-off by the vector-area identity, the vertex-sampled P1 only to
+O((h/R)^2), so the code reports Q_h = INT sigma dS / (V S) and, with `zero_net_source`, shifts
+every value by -Q_h / S.
+
+## 3. The Galerkin equations
+
+Test with every basis function N_a of the doublet space (same space for trial and test):
+
+    SUM_b [ -1/2 M_ab + K_ab + W_ab ] mu_b = - SUM_v V_av sigma_v
+
+    M_ab = INT_S N_a N_b dS                                         the P2 mass matrix
+    K_ab = (1/4pi) INT_S N_a(x) INT_S N_b(y) d/dn_y (1/r) dS_y dS_x   double layer, Galerkin
+    V_av = (1/4pi) INT_S N_a(x) INT_S N^1_v(y) (-1/r) dS_y dS_x      single layer (sign: G = -1/4 pi r)
+    W_ab = the wake quads' double layer, signed into the shedding edges' six columns
+
+The free term is exactly half the mass matrix: c(x) = 1/2 except on edges and vertices, a set of
+measure zero under the outer integral. No control-point offset, no corner solid angles. The
+inner integrals are closed form per source panel (section 4); the outer integral is a Gauss rule
+on the test triangle, chosen per pair by distance: a subdivided degree-5 rule for a self or
+touching pair, degree 5 near, degree 2 and then one point far away. Source panels far from a
+point take Johnson's multipole expansion (appendix D.4, `panel_integrals.hpp`) instead of the
+closed form. With the symmetry plane every source panel's image about the plane is added to its
+own columns (the image of (v0, v1, v2) is (v0, v2, v1): its nodes are the original's in the
+order 0, 2, 1 / edges 2, 1, 0).
+
+Identities the checks use: a unit doublet on a closed body with no source gives an interior
+potential of -1, i.e. K 1 = -1/2 M 1 row by row (tests the free term and every singular pair);
+the row sums of the source give Q_h.
+
+## 4. The inner integrals on a flat polygon
+
+Point P = (x, y, h) in the panel frame (origin at the centroid, zeta along the normal),
+u = xi - x, v = eta - y, rho^2 = u^2 + v^2 + h^2, H(M,N,K) = INT u^(M-1) v^(N-1) / rho^K.
+Johnson's (D.21)-(D.22), (D.30)-(D.33) give the potentials per monomial coefficient (1, xi, eta
+for the source; 1, xi, eta, xi^2/2, xi eta, eta^2/2 for the doublet) from I_s(M,N) =
+-H(M,N,1)/4pi and I_d(M,N) = h H(M,N,3)/4pi plus the jump. On a flat panel the few integrals
+needed reduce to line integrals over the sides (unit outer normal nu, foot distance a_bar,
+tangent coordinates l1, l2 of the ends, g^2 = a_bar^2 + h^2, r_i = sqrt(l_i^2 + g^2),
+F = INT dl/rho = the three-form logarithm of (D.60), E = r2 - r1, R = INT rho dl =
+[(l2 r2 - l1 r1) + g^2 F]/2):
+
+    H(1,1,1) = SUM a_bar F - |h| Omega,   Omega = SUM atan2(a_bar (l2 c1 - l1 c2), c1 c2 + a_bar^2 l1 l2), c_i = g^2 + |h| r_i
+    H(2,1,1) = SUM nu_xi R,   H(1,2,1) = SUM nu_eta R                       (d rho/d xi = u/rho, divergence theorem)
+    h H(1,1,3) = sign(h) Omega                                            (0 on the plane: the average)
+    h H(2,1,3) = -h SUM nu_xi F,   h H(1,2,3) = -h SUM nu_eta F            (u/rho^3 = -d(1/rho)/d xi)
+    h H(3,1,3) = h [H(1,1,1) - SUM nu_xi U],  h H(1,3,3) = h [H(1,1,1) - SUM nu_eta Vv],  h H(2,2,3) = -h SUM nu_xi Vv
+    U = INT u/rho dl = a_bar nu_xi F - nu_eta E,   Vv = INT v/rho dl = a_bar nu_eta F + nu_xi E
+
+(the last three by parts, u^2/rho^3 = -u d(1/rho)/d xi). Every term is finite as h -> 0 and the
+only jump is in h H(1,1,3), which is why the half-mass term carries the whole free term. The
+kernel is written without heap allocation or value-dependent branches beyond the on-plane flag
+and the three-form logarithm, so it can later be instantiated on dual numbers for the adjoint.
+It is checked against Johnson's `NearFieldInfluence` (the same quantities by his recursions)
+and against brute-force quadrature.
+
+## 5. Velocity, pressure, loads
+
+On the outer side the total velocity on a triangle is V - n (n . V) + grad_s mu, linear over
+the triangle; Cp = 1 - |V|^2 / V^2 is quadratic, so a three-point degree-2 rule integrates the
+element force -INT Cp n dS exactly. The per-triangle Cp handed to the dialogs is the element
+mean; the centroid values of mu and its gradient fill `tripanel::PanelResult` so every consumer
+of a `tripanel::Solution` (trim, loads, section cuts, skin friction) works unchanged. The lift
+from the wake integrates each edge's quadratic circulation exactly (Simpson).
+
+## 6. Findings at the gate (2026-12-22, steps 3-5 built and run)
+
+Everything above is built: `galerkin_panel.hpp/.cpp`, checked by `tests/galerkin_panel_check.cpp`
+(45 checks, all green) and measured by `tests/galerkin_gate.cpp` (prints tables; MachLine runs
+when `ue/tools/machline/machline.exe` is present). The assembly is parallel over test elements
+(a per-element row block, scattered under one mutex per unknown), the LU and the matrix-vector
+products are the constant-panel code's threaded ones.
+
+**Kernel.** The flat-polygon potentials of section 4 agree with Johnson's `NearFieldInfluence`
+to 1e-16 on triangles and parallelograms, off, in and on the plane; with brute quadrature to
+1e-7; the quadrupole far field at 12 extents to 2e-5. The doublet jump across a panel is 1.
+
+**Identities.** Unit doublet on the icosphere: A 1 = -M 1 to 6e-4 of the mass term (the
+outer quadrature's error on the touching pairs; k = 0 against k = 2 subdivisions moves mu by
+1.6e-4). The facet-constant source integrates to 3e-18; the vertex-linear one to 4e-17 on the
+icosphere (its patch normals are symmetric), so the shift had nothing to do there.
+
+**Two lessons that cost the afternoon.** (1) No rule below degree 2: a P2 vertex function
+integrates to ZERO over its triangle and a one-point rule returns -A/9 for it, an O(1) error on
+every pair it was used for (icosphere 3: mu 0.067 off, 0.002 with three points). (2) The rule
+choice must use the distance from the test centroid to the source POLYGON, in units of the test
+element's EXTENT: a wake quad twenty extents long has its centroid far away and its edge on the
+trailing-edge triangles (the first version gave half the lift and erratic circulation; a
+five-metre wake "fixed" it), and a sliver's touching neighbours sit far from its centroid in
+units of sqrt(area) (the lift drifted down with refinement, 0.361 to 0.327, until the extent was
+used; now 0.372 to 0.375).
+
+**Sphere** (Cp against 1 - 9/4 sin^2 theta at the centroids, mu against x/2; P0 = the constant
+panels, P1 = MachLine's vertex doublet, P2 = this code with the vertex-linear source):
+
+| mesh | tris | P0 unkn / Cp rms / mu max | P2 unkn / Cp rms / mu max | MachLine unkn / Cp rms |
+|---|---|---|---|---|
+| ico 2 | 320 | 320 / 0.0206 / 0.0095 | 642 / 0.0212 / 0.0045 | 162 / 0.0364 |
+| ico 3 | 1280 | 1280 / 0.0076 / 0.0026 | 2562 / 0.0063 / 0.0020 | 642 / 0.0119 |
+| ico 4 | 5120 | 5120 / 0.0033 / 0.0008 | 10242 / 0.0032 / 0.0009 | 2562 / 0.0048 |
+| loft 0.004 | 2688 | 2688 / 0.0208 / 0.0027 | 5378 / 0.0068 / 0.0017 | failed |
+| loft 0.001 | 10688 | 10688 / 0.0104 / 0.0008 | 21378 / 0.0109 / 0.0008 | failed |
+
+Orders over ico 2 -> 3: P2 Cp rms 1.76, mu 1.17; P0 Cp rms 1.45. On the uniform icosphere the
+constant panels are as good per triangle (superconvergent at the centroids of an equilateral
+mesh) and better per unknown; on the application's loft sphere with its pole fans the P2 Cp rms
+is three times better per triangle at the coarse tolerance, equal at the fine one. The P2 max Cp
+error sits on the pole needles (0.106 against 0.041 on loft 0.001): an element gradient across
+a height of 1e-4 is noise, which the constant panels' neighbour fit averages out. The flat-facet
+cap on the order is as predicted in section 6 below: the advantage is in the potential and on
+coarse meshes, not in the asymptotic rate.
+
+**Wings** (alpha 4, tip to tip without a plane unless said; C_L from the pressures / from the
+wake's circulation):
+
+| case | tris | P0 | P2 | MachLine | reference |
+|---|---|---|---|---|---|
+| NACA 0012 trapezoid 20 x 48, half + image | 2962 | 0.3657 / 0.3609 | 0.3706 / 0.3723 | - | Johnson 12 x 12 curved: 0.3737 |
+| same, 40 x 96 | 9796 | 0.3655 / 0.3596 | 0.3733 / 0.3751 | - | |
+| same, flapped 15 deg at alpha 0 | | 0.3965 (wake) | 0.4096 / 0.4109 | - | Johnson 0.4125 |
+| Hershey bar AR 20 (project grid) | 1004 | 0.6659 / 0.6816 | 0.6809 / 0.6828 | 0.6127 | |
+| my_drone wing, project grid | 410 | 0.8278 / 0.9244 | 0.7205 / 0.7341 | 0.4467 | |
+| my_drone wing, 44 x 70 (in-house: half + image) | 12736 | 0.8237 / 0.8271 | 0.8469 / 0.8551 | 0.7988 (Cp -23294 locally) | |
+| T-tail, fused, alpha 8 (wake) | | 0.2817 | 0.2771 | - | plane on == plane off to 4 digits |
+
+The Galerkin code's pressure lift and wake lift agree with each other to 0.5% on every wing
+(the constant panels' differ by 1-12%), it reproduces Johnson's curved-panel wing to 0.4% on
+the 20 x 48 grid and the flapped wing to 0.4%, and its answer is insensitive to the outer rules
+(near/mid radii to infinity, k = 3: 0.1%). On my_drone's very coarse project grid (410
+triangles for a cambered, twisted wing) it reads 14% under its own refined value; the constant
+panels' pressures happen to land near theirs while their wake lift is 12% over, and MachLine is
+far off. The gate's "near 0.80 on the coarse my_drone wing" is therefore NOT met by any code on
+that grid, and the refined value itself is contested (0.83 / 0.86 / 0.80). The fused my_drone
+airframe (BoolOp 1) was not run: it is built by the application and the MachLine job folders
+that held its mesh have been cleared.
+
+**Cost.** Dense N^2 doubles: my_drone 44 x 70 half wing = 12,897 unknowns = 1.3 GB. The
+assembly runs ~4 pair evaluations per element pair (28 on the touching pairs) and takes 3.2 s on
+that case against the constant panels' 0.1; the Jacobi-GMRES takes 286 iterations (5.8 s) against
+their ~30: the P2 mass coupling is not diagonal, and a mass-matrix (or element-block)
+preconditioner is the obvious lever. Total 9 s against 0.8 s (constant panels) and 12.9 s
+(MachLine on the full mesh).
+
+**Known artefacts, recorded in the checks.** Zero incidence gives C_L -0.0026 (the constant
+panels 0.0000): a bias of the near-coplanar trailing-edge / wake pairs' quadrature. Needle
+triangles (tip caps, pole fans, boolean seams) get a speed cap at 4 V like the constant panels'
+fit, counted and reported with the area fraction (0.006-0.02%). One tiny seam triangle of the
+T-tail (area 1e-5) reads Cp -6.8 where the constant panels read -0.2: element gradients on badly
+graded meshes are noisier than a neighbour fit. The per-panel Cp is the centroid value; the
+forces integrate the quadratic exactly.
+
+## 7. What this is not (yet)
+
+Flat facets: a quadratic potential on a flat triangle approximates a curved surface to second
+order in the geometry, so the cubic convergence of P2 will not show on curved regions until the
+mid-edge nodes are placed on the loft and the integrals go to quadrature (curved six-node
+elements, Sauter & Schwab's rules for the singular pairs). Gaps under a panel still need
+adaptive near-singular outer quadrature. The dense matrix is N^2 doubles. No adjoint in this
+spike: the kernel is written to be templated.
+
+References: Morino & Kuo 1974; Morino, Appl. Mech. Rev. 46 (1993) 445; Gennaretti, Calcagno,
+Zamboni, Morino, "A high order boundary element formulation for potential incompressible
+aerodynamics", Aeronautical Journal 102 (1998) 211; Sauter & Schwab, Boundary Element Methods
+(Springer 2011); Steinbach, Numerical Approximation Methods for Elliptic Boundary Value Problems
+(2008); Johnson, NASA CR-3079 (1980) appendix D; Graglia, IEEE Trans. AP 41 (1993) 1448;
+Wilton et al., IEEE Trans. AP 32 (1984) 276; Dunavant, IJNME 21 (1985) 1129 (the triangle rules).

@@ -49,6 +49,9 @@ add_library(aerotelic_core STATIC
 	# The panel method on the body triangulation (2026-11-15): constant
 	# source/doublet triangles, the mesh every other analysis uses.
 	src/tri_panel.cpp
+	# The Galerkin panel method spike (2026-12-22): continuous quadratic
+	# doublet, linear source, on the same triangulation and wake plan.
+	src/galerkin_panel.cpp
 	# Flight loads, stage 4 (2026-11-14): the rigid trim and the panel
 	# pressures carried onto the structural shells.
 	src/aero_trim.cpp
@@ -225,6 +228,12 @@ add_executable(panel_p38_config_check tests/panel_p38_config_check.cpp)
 target_link_libraries(panel_p38_config_check PRIVATE aerotelic_core)
 add_executable(tri_panel_check tests/tri_panel_check.cpp)
 target_link_libraries(tri_panel_check PRIVATE aerotelic_core)
+add_executable(galerkin_panel_check tests/galerkin_panel_check.cpp)
+target_link_libraries(galerkin_panel_check PRIVATE aerotelic_core)
+add_executable(galerkin_gate tests/galerkin_gate.cpp)   # the go/no-go study: sphere, wings; MachLine when present
+target_link_libraries(galerkin_gate PRIVATE aerotelic_core)
+add_executable(galerkin_probe tests/galerkin_probe.cpp)   # scratch diagnostics on a lifting wing
+target_link_libraries(galerkin_probe PRIVATE aerotelic_core)
 add_executable(wing_ad_check tests/wing_ad_check.cpp)
 target_link_libraries(wing_ad_check PRIVATE aerotelic_core)
 add_executable(rib_discs_check tests/rib_discs_check.cpp)

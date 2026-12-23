@@ -2159,3 +2159,83 @@ STATE OF THE GRADIENT OPTIMISER PLAN (core/docs/geometry_ad_survey.md sections 5
   script runs on a kept job dir directly in WSL (~/micromamba/envs/tacs/bin/python structural_fea_tacs.py /mnt/c/...).
   For Matt's copy: refresh_snapshot.bat then run_aerotelic_snapshot.bat (the UE DLL was relinked against the new
   core; the TACS script changed).
+
+### 2026-12-22 -- Spike proposal: a Galerkin (FEA-style) Morino panel code on triangles, P1 source / P2 doublet, adjoint
+
+Matt: "I want to create a spike ... a better, faster adjoint enabled code ... an FEA approach implementing a
+Dirichlet boundary condition (Morino etc) over triangles. The source terms are represented using linear basis
+functions, while the doublet terms are represented as quadratic basis functions. Propose a set of steps."
+PROPOSED (no code; awaiting his go). Why it suits an adjoint: in Galerkin form the free term is exactly 1/2 the P2
+mass matrix (the interior solid angle at vertices/creases has zero measure -- no control-point offset, no corner
+solid angles; MachLine's 12% offset sensitivity disappears by construction); the velocity is the element gradient of
+a C0 quadratic (no neighbour fit, no rank-1 fallback, no speed cap); the matrix block of a (test, source) element
+pair depends on <= 6 vertices, so lambda^T dA/dX mu over ALL vertex coordinates costs ~20 forward assemblies with
+Dual<18> on the pair kernel -- O(N^2) with a fixed constant vs MachLine adjoint-dev's ~N^2.8.
+CAUTIONS stated: P2 on a closed surface has ~4V unknowns (E ~ 3V) = 4x MachLine, 2x in-house on the same mesh;
+fused my_drone (6,940 tris) -> ~14k unknowns, 1.5 GB dense; the gain must come from accuracy per unknown (coarser
+mesh), hence a convergence gate before the adjoint work. Flat facets cap the order at O(h^2); the full P2 order
+needs curved 6-node elements (mid-edge nodes on the loft) + Sauter-Schwab quadrature = stretch, not the spike.
+Continuous P1 source is ambiguous at creases: clone source nodes along the TE and dihedral creases, normals from
+the loft; keep the per-triangle constant source as a switch for comparison.
+STEPS: (1) formulation note in core/docs (Morino & Kuo 1974; Morino Appl Mech Rev 1993; Gennaretti/Calcagno/
+Zamboni/Morino Aeronaut J 1998 high-order BEM; Sauter & Schwab 2011; Steinbach 2008; Johnson CR-3079 app. D;
+Graglia 1993 / Wilton 1984 closed forms as cross-checks); (2) spaces on top of the existing PlanWakes (edge table,
+P2 numbering with TE clones, chain-end vertices shared so circulation -> 0 at tips, P1 source numbering with crease
+clones); (3) pair kernel in double: outer Gauss on the test triangle x inner closed form from panel_integrals.hpp
+(flat triangle = quad with repeated corner; it already does linear source + quadratic doublet, near-plane/perimeter
+branches, QuadratureInfluence reference), far pairs by its multipole; checks: unit doublet reproduces tri_panel's
+solid angle, unit source its edge-log integral, unit doublet on a closed body with zero source gives zero interior
+potential; (4) dense assembly (ParallelFor), LU/GMRES reused, results poured into tripanel::Solution so every
+consumer works + a richer nodal result; (5) GATE: sphere refinement sequence (error vs unknowns and vs seconds for
+P0 in-house, MachLine, new), tri_panel_check cases, hershey AR20 (0.646/0.653), my_drone wing coarse (0.903/0.651)
+and refined (0.823/0.799), fused BoolOp 1 (0.65/0.40) -- pass = beats P0 Cp error at equal unknowns and lands near
+0.80 on the coarse my_drone wing; (6) adjoint: template the kernel + post-processing over T, tangent mode (Dual<1>)
+first, then A^T lambda (transposed back-substitution added to DenseLU, or GMRES on A^T) and the Dual<18> pair loop;
+functionals CF, CM, wake lift, Trefftz drag; checks: dot-product test, directional differences at two steps, MachLine
+adjoint-dev vertex-by-vertex on the 418-vertex wing; timing on the airframe vs 575 s @ 889 vertices, target ~20
+assemblies; (7) third column in wing_chain_check (no FD anywhere) + a backend tag for the Solver combo/commandlets;
+(8) report table + Matt's aero-path decision (this is option (c) in a stronger form).
+STRETCH (listed, not in the spike): curved P2 elements + Sauter-Schwab; adaptive near-singular quadrature for gaps
+under a panel; float32 / H-matrix storage beyond ~10k unknowns.
+Open at the end of the session: Matt's go on the spike (and which steps); the aero-path decision of 2026-12-12 still
+pending; everything from 2026-12-12's list unchanged.
+
+### 2026-12-22 (cont.) -- GO on the spike: steps 1-5 built, the gate run
+
+Matt: "Get started on the development process. Execute steps all the way until the go/no-go gate identified in the
+'Proposed steps'. Please implement the code such that it leverages multi-threaded execution." Before that he asked
+for the precise definition of the source and doublet distributions (answered: P2 Lagrange doublet with TE clones and
+the wake's quadratic jump, P1 source per vertex and smooth patch with the facet-constant switch, the Galerkin
+equation with the half-mass free term) and "what is the integral of the source over the body?" (zero; exact to
+round-off for the facet constant by the vector-area identity, O((h/R)^2) for the vertex-sampled P1, hence the
+reported Q_h and the uniform shift / L2-projection options).
+BUILT (core only, all multi-threaded through ParallelFor): docs/galerkin_panel_formulation.md (the note, now with a
+findings section), include/aerotelic/galerkin_panel.hpp + src/galerkin_panel.cpp (PlanWakes-based preparation, fan
+components for the TE clones and the source patches, the lean flat-polygon kernel of section 4 + Johnson's far
+field, per-element row blocks scattered under a mutex per unknown, LU/GMRES copies, results poured into
+tripanel::Solution + nodal mu), tests/galerkin_panel_check.cpp (45 checks, green), tests/galerkin_gate.cpp (the
+tables; runs MachLine when present), tests/galerkin_probe.cpp (scratch: lifting-wing diagnostics, ellipsoids).
+TWO BUGS found and fixed on the way, both in the OUTER quadrature choice: a one-point rule for far pairs (a P2
+vertex function integrates to zero; the rule returns -A/9 -> icosphere mu 0.067 off), and the pair classification
+by centroid distance / sqrt(area) (a 400 m wake quad's centroid is far while its edge touches the TE triangles ->
+half the lift, erratic circulation; slivers' touching neighbours misclassified -> lift drifting down with
+refinement). Now: distance to the source polygon in units of the test element's EXTENT; degree 2 as the floor.
+NUMBERS (the doc's section 6 has the full tables): kernel = Johnson to 1e-16; unit-doublet identity 6e-4; sphere
+ico3 Cp rms 0.0063 (P2) vs 0.0076 (P0) vs 0.0119 (MachLine), orders 1.76 vs 1.45; loft sphere 0.0068 vs 0.0208 at
+0.004 tolerance but equal (0.011) at 0.001 and the P2 max error sits on the pole needles; trapezoid wing 20x48 C_L
+0.3706 pressures / 0.3723 wake vs Johnson 0.3737 (P0 0.3657/0.3609), 40x96 0.3751; flapped 0.4109 vs 0.4125;
+Hershey AR20 0.6809/0.6828 vs P0 0.6659/0.6816 vs MachLine 0.6127; my_drone wing project grid (410 tris) 0.7205/
+0.7341 vs P0 0.8278/0.9244 vs MachLine 0.4467; my_drone 44x70 (half+image) 0.8469/0.8551 vs P0 0.8237/0.8271 vs
+MachLine 0.7988 (Cp -23294 locally); T-tail circulation 0.2771 vs P0 0.2817, plane on == off. Cost on the 12.9k-
+unknown my_drone half wing: 9 s (assembly 3.2, Jacobi-GMRES 286 iterations 5.8) vs P0 0.8 s vs MachLine 12.9 s.
+GATE VERDICT (mine, for Matt to rule on): the code is correct and converges (pressure and wake lifts agree to
+0.5%, Johnson to 0.4%, refinement-stable), the potential is consistently more accurate than the constant panels',
+the Cp is 3x better on the application's coarse loft meshes and equal at fine ones (flat facets cap the order, as
+warned), and per UNKNOWN the uniform-icosphere comparison goes to the constant panels. The "near 0.80 on the coarse
+my_drone wing" criterion is met by no code on that 410-triangle grid. Not run: the fused BoolOp 1 airframe (needs
+the application; the MachLine job folders were cleared).
+OPEN / known artefacts: GMRES iteration count (a mass-matrix preconditioner); needle triangles capped at 4 V and
+reported with the area fraction; one T-tail seam triangle Cp -6.8 (P0 -0.2); zero-incidence bias C_L -0.0026;
+assembly ~30x the constant panels' per triangle; no adjoint yet (the kernel has no heap or value branches beyond
+the on-plane flag and the log's three forms, ready to template); the app's Solver combo not wired (backend tag).
+Suites: galerkin_panel_check 45/45. tri_panel.cpp and the other core files untouched; the UE side untouched.
