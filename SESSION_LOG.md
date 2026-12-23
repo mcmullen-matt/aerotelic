@@ -2392,3 +2392,16 @@ trim (alpha fixed; use a CL constraint), placement/anchor and non-wing variables
 coupling (stays with range_opt.py), a thin-body preconditioner, the deflected flap's cut, the wake routing and
 other frozen pieces of the forward.
 For Matt's copy: refresh_snapshot.bat then run_aerotelic_snapshot.bat (the UE DLL changed: AeroTrim + commandlet).
+
+### 2026-12-23 (later) -- the first SLSQP run on the adjoint gradient (wing alone)
+
+Matt: "Do the SLSQP run on the wing-alone case." Hershey bar, galerkin_gradient_opt.py: minimise CDi_trefftz s.t.
+CL_wake >= 0.7296 (the baseline), span HELD (free, the minimum is the span bound), variables root chord, tip chord,
+twist poles [0][1] and [1][1], S_ref 20 / L_ref 1 held, alpha 4. SLSQP converged in 5 iterations (6 evaluations,
+~77 s each, 6.5 min): CDi 0.0085630 -> 0.0085466 (-0.19%), CL_wake held to 1e-5, root chord 1.000 -> 1.017, tip
+chord 1.000 -> 0.950, root twist 3.97 -> 4.32 deg, mid pole 3.99 -> 3.82 deg (loading moved inboard: a little
+taper, washout). Why so little: the ideal is CL^2/(pi AR) = 0.008472, so the baseline's e = 0.989 already and only
+1.1% was available; the Hershey bar's twist law (3.97 deg to the 0.9999 pole, 0 at the tip) is near-elliptic in
+effect. The loop itself did what it should: monotone descent, constraint active, exit mode 0, no line-search
+noise (the frozen diagonals). Driver fix: the best-feasible filter used 1e-9 and rejected the converged point
+(CL 0.729595 vs 0.7296) -> tolerance 1e-5 relative. Run folder devel_1\aerotelic_opt\gradient\hershey_opt1.

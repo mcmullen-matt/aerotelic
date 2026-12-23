@@ -7,6 +7,7 @@ design_variables:
   - path: entities[name=Wing 1].model.planform.semi_span
     min: 5
     max: 15
+    active: false                  # held: with it free the drag minimum is the span bound
   - path: entities[name=Wing 1].model.planform.root_chord
     min: 0.5
     max: 2

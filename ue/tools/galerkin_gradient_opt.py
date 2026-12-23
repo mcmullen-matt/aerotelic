@@ -214,9 +214,12 @@ class Driver:
             v = values.get(n)
             if v is None:
                 return False
-            if op == ">=" and v < b - 1e-9:
+            # SLSQP satisfies a constraint to its own tolerance, not to the bit:
+            # a point a few 1e-6 inside the band is the converged answer.
+            tol = 1e-5 * max(1.0, abs(b))
+            if op == ">=" and v < b - tol:
                 return False
-            if op == "<=" and v > b + 1e-9:
+            if op == "<=" and v > b + tol:
                 return False
         return True
 
