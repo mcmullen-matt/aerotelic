@@ -2125,18 +2125,24 @@ bool UAerotelicDocumentSubsystem::ResolveSurfaceAnchor(AAerotelicEntityActor* Dr
 // ===========================================================================
 AerotelicAeroTrim::EAeroBackend UAerotelicDocumentSubsystem::GetAeroBackend() const
 {
-	// The environment can pin it for a headless run (AEROTELIC_AERO_BACKEND=machline).
+	// The environment can pin it for a headless run (AEROTELIC_AERO_BACKEND=machline | galerkin).
 	if (AeroBackendTag == 0)
 	{
 		const FString Env = FPlatformMisc::GetEnvironmentVariable(TEXT("AEROTELIC_AERO_BACKEND")).ToLower();
 		if (Env == TEXT("machline")) return AerotelicAeroTrim::EAeroBackend::MachLine;
+		if (Env == TEXT("galerkin")) return AerotelicAeroTrim::EAeroBackend::Galerkin;
 	}
-	return AeroBackendTag == 1 ? AerotelicAeroTrim::EAeroBackend::MachLine : AerotelicAeroTrim::EAeroBackend::InHouse;
+	switch (AeroBackendTag)
+	{
+		case 1: return AerotelicAeroTrim::EAeroBackend::MachLine;
+		case 2: return AerotelicAeroTrim::EAeroBackend::Galerkin;
+		default: return AerotelicAeroTrim::EAeroBackend::InHouse;
+	}
 }
 
 void UAerotelicDocumentSubsystem::SetAeroBackend(AerotelicAeroTrim::EAeroBackend B)
 {
-	AeroBackendTag = B == AerotelicAeroTrim::EAeroBackend::MachLine ? 1 : 0;
+	AeroBackendTag = static_cast<uint8>(B);
 }
 
 bool UAerotelicDocumentSubsystem::StartOptimization(const FString& Exe, const FString& Params, const FString& WorkingDir, const FString& OutDir, FString& OutError)

@@ -438,7 +438,7 @@ private:
 	// The running optimisation driver (range_opt.py) and its output folder.
 	FProcHandle OptProc;
 	FString OptOutDir;
-	uint8 AeroBackendTag = 0;   // EAeroBackend as its underlying value (0 in-house, 1 MachLine)
+	uint8 AeroBackendTag = 0;   // EAeroBackend as its underlying value (0 in-house, 1 MachLine, 2 Galerkin)
 	// DependsOn's recursion over anchor + boolean edges, with a visited set so a
 	// malformed file cannot loop it.
 	bool DependsOnImpl(const AAerotelicEntityActor* Entity, const AAerotelicEntityActor* Other, TSet<const AAerotelicEntityActor*>& Seen) const;

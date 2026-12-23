@@ -1412,7 +1412,8 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 	const UAerotelicDocumentSubsystem* Doc = UAerotelicDocumentSubsystem::Get();
 	S->Units = Doc != nullptr ? Doc->GetUnits() : aerotelic::UnitSystem{};
 	S->Backend = Doc != nullptr ? Doc->GetAeroBackend() : AerotelicAeroTrim::EAeroBackend::InHouse;
-	S->BackendNames = { MakeShared<FString>(AerotelicAeroTrim::AeroBackendName(AerotelicAeroTrim::EAeroBackend::InHouse)), MakeShared<FString>(AerotelicAeroTrim::AeroBackendName(AerotelicAeroTrim::EAeroBackend::MachLine)) };
+	S->BackendNames = { MakeShared<FString>(AerotelicAeroTrim::AeroBackendName(AerotelicAeroTrim::EAeroBackend::InHouse)), MakeShared<FString>(AerotelicAeroTrim::AeroBackendName(AerotelicAeroTrim::EAeroBackend::MachLine)),
+		MakeShared<FString>(AerotelicAeroTrim::AeroBackendName(AerotelicAeroTrim::EAeroBackend::Galerkin)) };
 	const FText AreaSuffix = FText::FromString(FString(TEXT(" ")) + UTF8_TO_TCHAR(S->Units.AreaName().c_str()));
 	const FText LengthSuffix = FText::FromString(FString(TEXT(" ")) + UTF8_TO_TCHAR(S->Units.LengthName()));
 	const FText PerLengthSuffix = FText::FromString(FString(TEXT(" /")) + UTF8_TO_TCHAR(S->Units.LengthName()));
@@ -1512,12 +1513,14 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 				+ SVerticalBox::Slot().AutoHeight().Padding(0, 2)
 				[
 					FormRow(LOCTEXT("Solver", "Solver:"),
-						SNew(SComboBox<TSharedPtr<FString>>).OptionsSource(&S->BackendNames).InitiallySelectedItem(S->BackendNames[S->Backend == AerotelicAeroTrim::EAeroBackend::MachLine ? 1 : 0])
+						SNew(SComboBox<TSharedPtr<FString>>).OptionsSource(&S->BackendNames).InitiallySelectedItem(S->BackendNames[FMath::Clamp(static_cast<int32>(S->Backend), 0, S->BackendNames.Num() - 1)])
 						.OnGenerateWidget_Lambda([](TSharedPtr<FString> N) { return SNew(STextBlock).Text(FText::FromString(*N)); })
 						.OnSelectionChanged_Lambda([S](TSharedPtr<FString> N, ESelectInfo::Type)
 						{
 							if (!N.IsValid()) return;
-							S->Backend = (*N == AerotelicAeroTrim::AeroBackendName(AerotelicAeroTrim::EAeroBackend::MachLine)) ? AerotelicAeroTrim::EAeroBackend::MachLine : AerotelicAeroTrim::EAeroBackend::InHouse;
+							S->Backend = AerotelicAeroTrim::EAeroBackend::InHouse;
+							if (*N == AerotelicAeroTrim::AeroBackendName(AerotelicAeroTrim::EAeroBackend::MachLine)) S->Backend = AerotelicAeroTrim::EAeroBackend::MachLine;
+							else if (*N == AerotelicAeroTrim::AeroBackendName(AerotelicAeroTrim::EAeroBackend::Galerkin)) S->Backend = AerotelicAeroTrim::EAeroBackend::Galerkin;
 							// The choice is the document's for the session: the Load Cases trims and the commandlets follow it.
 							if (UAerotelicDocumentSubsystem* D = UAerotelicDocumentSubsystem::Get()) D->SetAeroBackend(S->Backend);
 							FString Why;
@@ -1527,7 +1530,7 @@ void ShowAerotelicHighOrderPanelDialog(TFunction<void(const FText&)> Status)
 								S->LblInput->SetVisibility(EVisibility::Visible);
 							}
 						})
-						.ToolTipText(LOCTEXT("SolverTip", "In-house: constant source and doublet per triangle, Dirichlet (Morino), wakes from the tagged trailing edges routed around bodies downstream, images, Trefftz loading. MachLine (USU AeroLab, a child process): doublets at the VERTICES, linear over each panel, constant sources, Dirichlet, GMRES, on the same mesh and references; its wake is the in-house plan handed over (below) unless its own sharp-edge rule is chosen. The choice holds for the Load Cases trims too."))
+						.ToolTipText(LOCTEXT("SolverTip", "In-house: constant source and doublet per triangle, Dirichlet (Morino), wakes from the tagged trailing edges routed around bodies downstream, images, Trefftz loading. MachLine (USU AeroLab, a child process): doublets at the VERTICES, linear over each panel, constant sources, Dirichlet, GMRES, on the same mesh and references; its wake is the in-house plan handed over (below) unless its own sharp-edge rule is chosen. Galerkin: a continuous QUADRATIC doublet (a value per vertex and per edge, cloned along the trailing edges) and a linear source, the equation tested against the basis instead of collocated, the same mesh, plane and wake plan; about four unknowns per vertex, so the dense limit is reached at a third of the triangles -- and it carries a discrete adjoint for the gradient optimiser. The choice holds for the Load Cases trims too."))
 						[ SNew(STextBlock).Text_Lambda([S]() { return FText::FromString(AerotelicAeroTrim::AeroBackendName(S->Backend)); }) ])
 				]
 				// MachLine's wake (2026-12-11): the in-house plan by default -- the tagged trailing edges, routed --

@@ -303,7 +303,37 @@ satisfy: a rigid translation of the whole wing changes nothing, sum over vertice
 this twisted wing (its curved edges' midpoints lie a millimetre off the chords); the aero copy's
 polylines through the mesh vertices are the ones to use.
 
-## 8. What this is not (yet)
+## 8. Into the chain and the application (step 7, 2026-12-22)
+
+**The chain.** `tests/wing_chain_check.cpp` (run by hand) gained a fourth section: the AD
+Jacobian of the half wing (`WingMeshSensitivity`), its mirror, the boolean weld
+(`MeshBooleanDerivative`) and `galerkin::Adjoint` -- dCF/dp = sum over vertices of dCF/dX . dX/dp,
+with no finite difference anywhere -- against (a) central differences of complete Galerkin solves
+on the wing rebuilt at p +- h and (b) the directional difference along the AD direction, for the
+span, both chords, the sweep and a twist pole. With one rule per pair and no far field the chain
+matches both to 1e-6 relative (the sweep's tiny derivative to 4e-5), 19/19 checks; the whole
+adjoint for the seven functionals costs 0.8 s against 1.1 s for the forward on this 1701-unknown
+wing. With the production rules (the distance thresholds, the far-field switch) the same chain
+reads 1% off the differences on the span and chords and 18% on the sweep: the differences
+straddle the thresholds' jumps, the adjoint is the slope between them. A C1 blend of the rules
+across each threshold would remove the jumps for about 10% more kernel evaluations; it is the
+first thing to do before the optimiser uses this gradient. The trailing edge of a TWISTED wing is
+a curve, so a polyline sampled on it must be matched with a tolerance that takes the mesh edges'
+chord midpoints (4e-3 here), or the aero copy's own polylines used.
+
+**The application.** `EAeroBackend::Galerkin = 2` beside the in-house code and MachLine: the
+Panel Method dialog's Solver combo offers "Galerkin (quadratic doublet)", the document carries
+the choice for the session (the Load Cases trims and the commandlets follow it), the environment
+pins it headless (`AEROTELIC_AERO_BACKEND=galerkin`), and `SolveCaseNow` dispatches on
+`backend_tag == 2` to `galerkin::Solve` with the same bodies, plane, wake rules and references,
+handing back its `tripanel::Solution`. Verified headless on the Hershey bar through the Measure
+commandlet (the project's grid, half with its image, alpha 4): Galerkin 3,597 unknowns, C_L 0.692
+(wake 0.694), C_L,alpha 5.73/rad in 11 s; in-house 1,750 unknowns, 0.646 (wake 0.663), 5.25/rad in
+4.2 s; lifting line for AR 20: 5.71/rad. Editor build green (140 s). Not done: the adjoint is not
+reachable from the application yet (the optimiser's driver is the next stage), the Trefftz drag
+functional, the cut-at-plane chain rule, the preconditioner.
+
+## 9. What this is not (yet)
 
 Flat facets: a quadratic potential on a flat triangle approximates a curved surface to second
 order in the geometry, so the cubic convergence of P2 will not show on curved regions until the

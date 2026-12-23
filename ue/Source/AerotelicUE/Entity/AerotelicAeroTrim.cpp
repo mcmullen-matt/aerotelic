@@ -24,6 +24,7 @@
 #include "AerotelicAeroLoads.h"
 #include "AerotelicMassProperties.h"
 #include "AerotelicMachLine.h"
+#include "aerotelic/galerkin_panel.hpp"
 
 namespace AerotelicAeroTrim
 {
@@ -551,7 +552,12 @@ namespace AerotelicAeroTrim
 
 	const TCHAR* AeroBackendName(EAeroBackend B)
 	{
-		return B == EAeroBackend::MachLine ? TEXT("MachLine") : TEXT("In-house panel method");
+		switch (B)
+		{
+			case EAeroBackend::MachLine: return TEXT("MachLine");
+			case EAeroBackend::Galerkin: return TEXT("Galerkin (quadratic doublet)");
+			default: return TEXT("In-house panel method");
+		}
 	}
 
 	tripanel::Options SolveOptions(const FSetup& Setup, const aerotelic::Vec3* MomentReference)
@@ -561,7 +567,7 @@ namespace AerotelicAeroTrim
 		Opt.reference_area = Setup.ReferenceArea > 0.0 ? Setup.ReferenceArea : 1.0;
 		Opt.wake_length = Setup.WakeChords * (Setup.ReferenceLength > 0.0 ? Setup.ReferenceLength : 1.0);
 		if (MomentReference != nullptr) Opt.moment_reference = *MomentReference;
-		Opt.backend_tag = Setup.Backend == EAeroBackend::MachLine ? 1 : 0;
+		Opt.backend_tag = static_cast<int>(Setup.Backend);
 		return Opt;
 	}
 
@@ -573,6 +579,15 @@ namespace AerotelicAeroTrim
 		if (Options.backend_tag == 1)
 		{
 			C.Sol = AerotelicMachLine::Solve(C.Bodies, C.Stream, Options, AerotelicMachLine::SessionOptions());
+		}
+		else if (Options.backend_tag == 2)
+		{
+			// The Galerkin code takes the same bodies, plane, wake rules and
+			// references; its unknowns are ~4 per vertex, so the dense limit is
+			// reached at about a third of the constant panels' triangle count.
+			aerotelic::galerkin::Options G;
+			G.base = Options;
+			C.Sol = aerotelic::galerkin::Solve(C.Bodies, C.Stream, G).solution;
 		}
 		else
 		{

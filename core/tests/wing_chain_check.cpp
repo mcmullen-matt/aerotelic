@@ -30,8 +30,10 @@
 #include <vector>
 
 #include "aerotelic/airfoil.hpp"
+#include "aerotelic/galerkin_panel.hpp"
 #include "aerotelic/mesh.hpp"
 #include "aerotelic/mesh_boolean.hpp"
+#include "aerotelic/tri_panel.hpp"
 #include "aerotelic/wing_model.hpp"
 #include "aerotelic/wing_sensitivity.hpp"
 
@@ -342,6 +344,78 @@ int main(int argc, char** argv) {
 		Check(rel_x <= 2e-2 || std::fabs(chain_Cx - fd_Cx) <= floor_d, F("adjoint chain: dCx/d(" + params[k] + ") = %.6g against %.6g (relative %.2e) or within the solver's noise", chain_Cx, fd_Cx, rel_x));
 	}
 	std::printf("directional differences: %zu parameters x 2 solves in %.1f s (the adjoint took %.1f s%s)\n", params.size(), seconds_fd, skip_adjoint ? 0.0 : seconds, skip_adjoint ? ", skipped" : "");
+
+	// ---- 4. the third column (step 7, 2026-12-22): the Galerkin code's own adjoint ----
+	// The same geometry chain (AD Jacobian, mirror, boolean weld) dotted with
+	// galerkin::Adjoint's dCF/dX, against central differences of complete
+	// Galerkin solves on the wing rebuilt at p +- h, and against the
+	// directional difference along the AD direction. No finite difference
+	// anywhere in the chain itself. The wake is the tagged trailing edge
+	// (the polyline sampled finely with a tolerance that takes the twisted
+	// edge's chord midpoints), the rules frozen to one (uniform_rule) so the
+	// differences read a smooth J; the production rules are reported too.
+	{
+		std::printf("\n--- the Galerkin adjoint through the chain ---\n");
+		auto trailing_edges = [&](const WingModel& wm) {
+			std::vector<Vec3> te;
+			for (int i = 0; i <= 600; ++i) {
+				const double eta = i / 600.0;
+				Mat p = wm.planform().AirfoilCoordsToXyz(eta, Mat::FromRows({{1.0, 0.0}}));
+				te.push_back({p(0, 0), p(0, 1), p(0, 2)});
+			}
+			std::vector<Vec3> port = te;
+			for (Vec3& v : port) v.y = -v.y;
+			return std::vector<std::vector<Vec3>>{te, port};
+		};
+		auto body_of = [&](const TriMesh& mesh, const WingModel& wm) {
+			tripanel::Body b;
+			b.name = "Wing";
+			b.mesh = mesh;
+			b.trailing_edges = trailing_edges(wm);
+			b.trailing_edge_tolerance = 4e-3;   // the twisted edge's chord midpoints sit ~1e-3 off the curve
+			return b;
+		};
+		auto options_for = [&](bool production) {
+			galerkin::Options o;
+			o.base.reference_area = 1.0;
+			o.base.wake_length = 60.0;
+			o.uniform_rule = !production;
+			o.far_ratio = production ? 0.2 : 0.0;
+			return o;
+		};
+		const Vec3 stream{std::cos(alpha * 3.14159265358979323846 / 180.0), 0.0, std::sin(alpha * 3.14159265358979323846 / 180.0)};
+		for (bool production : {false, true}) {
+			const galerkin::Options o = options_for(production);
+			galerkin::Result fwd;
+			const auto t0 = std::chrono::steady_clock::now();
+			galerkin::Sensitivity S = galerkin::Adjoint({body_of(base.full, *wing)}, stream, o, &fwd);
+			const double s_adj = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			std::printf("%s: %d unknowns, %d wake edges, CFz %.6f (wake %.6f), forward %.2f s, adjoint %.2f s (pair loop %.2f, solves %.2f)\n",
+				production ? "production rules" : "uniform rule, no far field", fwd.unknowns, fwd.solution.bodies[0].wake_edges, S.values[2], fwd.solution.lift_from_wake.value_or(0.0), S.seconds_forward, s_adj - S.seconds_forward, S.seconds_pair_loop, S.seconds_adjoint_solve);
+			if (fwd.solution.bodies[0].wake_edges < 10) { Check(false, "Galerkin chain: the trailing edge sheds a wake"); continue; }
+			for (size_t k = 0; k < params.size(); ++k) {
+				// (c) the chain.
+				double chain_z = 0.0, chain_x = 0.0;
+				for (size_t i = 0; i < base.full.vertices.size(); ++i) { chain_z += Dot(S.d_vertex[2][0][i], d_full[k][i]); chain_x += Dot(S.d_vertex[0][0][i], d_full[k][i]); }
+				// (a) rebuilt differences, (b) directional differences.
+				const double h = 1e-3 * scales[k];
+				PlanformSpec plus = ps, minus = ps;
+				PerturbPlanformSpec(plus, params[k], h);
+				PerturbPlanformSpec(minus, params[k], -h);
+				std::unique_ptr<WingModel> wp = MakeWing(plus), wm = MakeWing(minus);
+				FullWing fp = BuildFull(wp->BuildMesh(kTol)), fm = BuildFull(wm->BuildMesh(kTol));
+				TriMesh lp = base.full, lm = base.full;
+				for (size_t i = 0; i < lp.vertices.size(); ++i) { lp.vertices[i] = lp.vertices[i] + d_full[k][i] * h; lm.vertices[i] = lm.vertices[i] - d_full[k][i] * h; }
+				const galerkin::Result rp = galerkin::Solve({body_of(fp.full, *wp)}, stream, o), rm = galerkin::Solve({body_of(fm.full, *wm)}, stream, o);
+				const galerkin::Result dp = galerkin::Solve({body_of(lp, *wing)}, stream, o), dm = galerkin::Solve({body_of(lm, *wing)}, stream, o);
+				const double fd_z = (rp.solution.force_coefficient.z - rm.solution.force_coefficient.z) / (2.0 * h), fd_x = (rp.solution.force_coefficient.x - rm.solution.force_coefficient.x) / (2.0 * h);
+				const double dir_z = (dp.solution.force_coefficient.z - dm.solution.force_coefficient.z) / (2.0 * h), dir_x = (dp.solution.force_coefficient.x - dm.solution.force_coefficient.x) / (2.0 * h);
+				const double rel_z = std::fabs(chain_z - dir_z) / std::max(std::fabs(dir_z), 1e-4), rel_x = std::fabs(chain_x - dir_x) / std::max(std::fabs(dir_x), 1e-4);
+				std::printf("  %s: dCz/dp chain %.6g, directional %.6g, rebuilt %.6g (rel to directional %.1e); dCx/dp %.6g, %.6g, %.6g (%.1e)\n", params[k].c_str(), chain_z, dir_z, fd_z, rel_z, chain_x, dir_x, fd_x, rel_x);
+				if (!production) Check(rel_z < 2e-3 && rel_x < 2e-2, F("Galerkin chain: d(Cz, Cx)/d(" + params[k] + ") by the adjoint matches the directional difference (relative %.1e, %.1e)", rel_z, rel_x));
+			}
+		}
+	}
 
 	std::printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
 	return g_fail == 0 ? 0 : 1;

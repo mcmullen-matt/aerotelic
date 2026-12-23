@@ -2281,3 +2281,27 @@ sum dCFz/dz = 2e-12 (ours) vs -2e-5 (MachLine). GOTCHA: a sampled TE polyline ma
 OPEN: step 7 (third column in wing_chain_check: AD Jacobian x this adjoint; backend tag), the cut-at-plane
 vertices' chain rule (dJ/dX is per PREPARED vertex), the Trefftz drag functional, the preconditioner, the
 piecewise-smooth rule choice (a smooth blend between rules would make J C1).
+
+### 2026-12-22 (later still) -- Step 7: the chain and the backend tag
+
+Matt: "Go on step 7".
+BUILT: (1) core/tests/wing_chain_check.cpp section 4: the geometry chain (WingMeshSensitivity -> mirror ->
+MeshBooleanDerivative) dotted with galerkin::Adjoint's dCF/dX, against rebuilt and directional central differences
+of complete Galerkin solves for span / root chord / tip chord / sweep / a twist pole. With one rule per pair and no
+far field: 1e-6 relative on all five (sweep 4e-5), 19/19; the adjoint for seven functionals 0.8 s vs the forward
+1.1 s (1701 unknowns). With the PRODUCTION rules: 1% off on span/chords, 18% on the tiny sweep derivative -- the
+distance thresholds and the far-field switch make J piecewise smooth, the differences straddle the jumps, the
+adjoint is the slope between them. TO DO before the optimiser: a C1 blend of the rules across each threshold (~10%
+more kernel evaluations). Gotcha: a twisted wing's sampled TE polyline needs tolerance ~4e-3 (chord midpoints of the
+curved edge) or the aero copy's own polylines.
+(2) UE: EAeroBackend::Galerkin = 2 (AerotelicAeroTrim.h), AeroBackendName, SolveOptions tag = enum value,
+SolveCaseNow dispatches tag 2 -> galerkin::Solve(...).solution; the document subsystem's Get/SetAeroBackend carry
+tag 2 and AEROTELIC_AERO_BACKEND=galerkin; the Panel dialog's Solver combo has the third entry + tooltip. Editor
+build green (140 s, 110 actions; Matt's session did not block it). Headless smoke: AerotelicMeasure on
+hershey_bar.yaml "Wing 1", alpha 4, the project's grid, half + image: Galerkin 3,597 unknowns C_L 0.6925 / wake
+0.6940, CL_alpha 5.73/rad, 11.1 s; in-house 1,750 unknowns 0.6456 / 0.6629, 5.25/rad, 4.2 s (lifting line AR 20:
+5.71). run_tests.bat (Document / RealProject / Licence): result in the entry below / the commit.
+For Matt's copy: refresh_snapshot.bat then run_aerotelic_snapshot.bat (the UE DLL changed: the Solver combo).
+OPEN: the rule blend (C1 J), the Trefftz drag functional, the cut-at-plane chain rule, the mass-matrix
+preconditioner, the optimiser driver (single-level SQP over the optimisation YAML's variables) that consumes
+dJ/dp = sum dJ/dX . dX/dp -- the adjoint is not reachable from the application yet.
