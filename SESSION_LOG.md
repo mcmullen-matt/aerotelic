@@ -2239,3 +2239,45 @@ reported with the area fraction; one T-tail seam triangle Cp -6.8 (P0 -0.2); zer
 assembly ~30x the constant panels' per triangle; no adjoint yet (the kernel has no heap or value branches beyond
 the on-plane flag and the log's three forms, ready to template); the app's Solver combo not wired (backend tag).
 Suites: galerkin_panel_check 45/45. tri_panel.cpp and the other core files untouched; the UE side untouched.
+
+### 2026-12-22 (later) -- Step 6: the discrete adjoint of the Galerkin panel code
+
+Matt: "Proceed to step 6".
+BUILT (core): galerkin::Adjoint(bodies, V, options, &forward, &debug) -> Sensitivity: dJ/dX per prepared-mesh vertex
+for CFx/y/z, CMx/y/z and the wake lift. The kernel of sections 3-4 is now ONE template over the scalar (the forward
+runs it on doubles, the adjoint on Dual<12> = a source triangle's 9 corner coordinates + the field point's 3, Dual<9>
+for wake quads), with my own flat-panel multipole far field in T (equals Johnson's to 1e-19) so forward and adjoint
+are the identical discretisation. Per pair and point the dual E_q = sum_b g_b mu_b + sum_c pot_c sig_c, contracted
+against every functional's lambda at once (one evaluation serves all seven); the point's slots scatter to the test
+corners by the barycentrics, the weight by dA_i; mass term via dA; source values' own dependence (patch/facet
+normals, images, the net-flux shift) chained in closed form; loads' dJ/dX and dJ/dmu by Dual<15> per element;
+transposed solve on the kept LU (permutation stored) or GMRES on the matrix transposed in place; per-thread
+accumulators keyed to the call. Frozen: rule per pair, far switch, on-plane flag, cap, wake offsets and length,
+patches, TE matching. Debug plumbing: lambda, explicit/pair/matrix/mass terms, a tangent assembly dA/dX.v.
+TWO BUGS found by the checks: (1) the on-plane doublet used sign(h)|Omega| which has no derivative at h = 0 ->
+coplanar tip-cap pairs lost -> 0.5% of the wing's lift derivative; now the smooth signed Van Oosterom solid angle
+(zero only for the self pair). (2) The 6x6 Gauss-Jordan inverse of the nodal map skipped a row operation when the
+pivot-column entry's VALUE was exactly 0 -- over duals that drops the derivative; symmetric meshes have exact
+zeros (icosphere, tetrahedron) and the loft wing does not, hence 4% on the icosahedron and nothing on the wing.
+Found by differencing the assembled matrix entry by entry against the tangent assembly (the kernel, the nodal map
+and the neighbour-point cases had all passed in isolation; the sum over the six nodal functions matched while the
+split did not -> the map).
+CHECKS: galerkin_panel_check 83/83 (`adjoint` argument runs section 8 alone): kernel rows and nodal influences by
+duals vs differences of the double path 3e-11 (off/on/below the panel, neighbour points, self, every assembly
+point of a tetrahedron); tangent dA.v vs differenced matrix entry by entry 5e-10 of 2.7 (icosahedron), 5e-9 of 4.2
+(icosphere); dJ/dX.v vs central differences of complete solves at two steps with ONE rule for every pair and no far
+field (the distance thresholds make J piecewise smooth; Options::uniform_rule): 2e-9 on the closed bodies (P1/P0
+sources, shift on/off), 1e-5..4e-5 on an 1841-unknown wing with wake and clones (LU and GMRES identical; the rest
+is the frozen wake length, now fixed in the check). With the production rules the adjoint differs from a
+difference across the thresholds' jumps by up to 10% on the small functionals, 0.3% on the lift.
+COST (galerkin_gate --adjoint, 16 threads, 7 functionals): trapezoid 20x48 tip-to-tip 11,961 unknowns: forward
+5.1 s, adjoint 65 s (pair loop 20 s, 7 transposed GMRES 40 s at 355 it) = 12.7 forward solves; my_drone 44x70 half
++ image 12,897 unknowns: forward 7.3 s, adjoint 76 s = 10.5 forward solves. The transposed solves dominate -> the
+mass-matrix preconditioner is the lever (would halve it). MachLine adjoint-dev on the 500-vertex coarse wing: 115 s
+vs our 1.2 s; forces 13% apart on that coarse cambered wing (Cz 1.863 vs 2.113), per-vertex dCFz/dX correlation
+0.88, rms ratio 2.2 (discretisation-specific; the design-direction comparison is step 7); translation identity
+sum dCFz/dz = 2e-12 (ours) vs -2e-5 (MachLine). GOTCHA: a sampled TE polyline matches NO edge of a twisted wing
+(curved TE: edge midpoints 1e-3 off the chords) -> use BuildAeroMesh's polylines through the vertices.
+OPEN: step 7 (third column in wing_chain_check: AD Jacobian x this adjoint; backend tag), the cut-at-plane
+vertices' chain rule (dJ/dX is per PREPARED vertex), the Trefftz drag functional, the preconditioner, the
+piecewise-smooth rule choice (a smooth blend between rules would make J C1).

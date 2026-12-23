@@ -57,6 +57,11 @@ struct Options {
 	int near_subdivisions = 1;
 	double near_radii = 6.0;
 	double mid_radii = 20.0;
+	// One rule (degree 5) for every pair, no distance thresholds: with
+	// far_ratio = 0 the discrete solution is then a smooth function of the
+	// vertices (the thresholds make it piecewise smooth), which the adjoint's
+	// finite-difference checks need. Slower; not for production.
+	bool uniform_rule = false;
 	// Johnson's far-field switch for the inner integral: a source panel whose
 	// extent over its distance to the point is below this takes the multipole.
 	double far_ratio = 0.2;
@@ -102,6 +107,55 @@ struct Result {
 // cannot be solved.
 Result Solve(const std::vector<tripanel::Body>& bodies, const Vec3& free_stream, const Options& options = {});
 
+// ---- the discrete adjoint (step 6, 2026-12-22) ----
+//
+// dJ/dX for every vertex X of the PREPARED meshes (Result::solution.bodies[k].mesh:
+// after the snap to the plane and the cut; the cut vertices' dependence on
+// the input mesh is not chained here) and the functionals J = the force
+// coefficients (3), the moment coefficients (3) and, with a wake, the lift
+// from the wake's circulation. The method: the same kernel as the forward
+// solve instantiated on dual numbers over a source panel's corners and the
+// field point, so for every pair of elements the product lambda^T dA/dX mu
+// comes from one evaluation per quadrature point at ~13 times the forward
+// cost; the transposed solve runs on the kept LU factors (or GMRES on the
+// transposed matrix); the loads' own derivatives by duals over the element.
+// Frozen per evaluation: the outer rules per pair, the far-field switch,
+// the on-plane flag, the speed cap, the wake routing offsets, the source
+// patches. dJ/dp for a design parameter is then sum over vertices of
+// dJ/dX . dX/dp from the geometry kernel's forward-mode AD.
+struct Sensitivity {
+	std::vector<std::string> names;    // "CFx", "CFy", "CFz", "CMx", "CMy", "CMz" [, "CL_wake"]
+	std::vector<double> values;
+	// [functional][body][vertex of the prepared mesh]
+	std::vector<std::vector<std::vector<Vec3>>> d_vertex;
+	double seconds_forward = 0.0, seconds_post = 0.0, seconds_adjoint_solve = 0.0, seconds_pair_loop = 0.0;
+	int adjoint_iterations = 0;        // GMRES on the transposed system (0 for LU)
+	double adjoint_residual = 0.0;
+};
+// The adjoint's pieces, for the checks: per functional the adjoint vector
+// lambda (A^T lambda = dJ/dmu), dJ/dmu, the explicit dJ/dX of the loads at
+// fixed mu, and the pair term -lambda^T dR/dX (the source chain included),
+// per body and vertex. d_vertex = explicit + pair.
+struct AdjointDebug {
+	// Inputs (diagnostics): leave the named pairs out of the kernel part.
+	bool skip_self_pairs = false;
+	bool skip_touching_pairs = false;   // pairs sharing a vertex (the self pair included)
+	// When given ([body][vertex]), the tangent assembly along it: dA/dX . v
+	// (row-major, unknowns squared) and drhs/dX . v from the same dual
+	// kernel, for an entrywise comparison with differenced matrices.
+	std::vector<std::vector<Vec3>> direction;
+	std::vector<double> dA_dir, drhs_dir;
+	std::vector<std::vector<double>> lambda, dJ_dmu;
+	std::vector<std::vector<std::vector<Vec3>>> explicit_term, pair_term;
+	// The pair term's doublet-matrix part alone: -lambda^T (dA/dX) mu (the
+	// mass term included); pair_term - this is the right-hand side's part.
+	std::vector<std::vector<std::vector<Vec3>>> pair_matrix_term;
+	// Of the matrix part, the mass term alone: +1/2 dA (lambda . M mu) per element.
+	std::vector<std::vector<std::vector<Vec3>>> pair_mass_term;
+};
+// Runs the forward solve (returned through `forward` when given) and the adjoint.
+Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_stream, const Options& options = {}, Result* forward = nullptr, AdjointDebug* debug = nullptr);
+
 // ---- the kernel, exposed for the checks ----
 
 // A flat polygon (3 or 4 corners, counter-clockwise about the normal) in
@@ -132,8 +186,27 @@ struct Potentials {
 	double doublet[6] = {};
 };
 Potentials NearPotentials(const FlatPanel& p, double x, double y, double h, double on_plane_h);
+// The multipole far field (Johnson D.4 on a flat panel), the point in world coordinates.
+Potentials FarPotentials(const FlatPanel& p, const Vec3& P);
 // Near or far by Johnson's criterion, the point given in world coordinates.
 Potentials PanelPotentials(const FlatPanel& p, const Vec3& P, double far_ratio);
+
+// For the checks: the potentials of a TRIANGLE panel at P with their
+// derivatives by dual numbers, slots 0-8 the three corners' coordinates,
+// 9-11 the point's. value[0..2] = source rows, [3..8] = doublet rows.
+struct KernelJacobian {
+	double value[9] = {};
+	double d[9][12] = {};
+};
+KernelJacobian PanelPotentialsJacobian(const Vec3* corners, const Vec3& P, double far_ratio);
+// The same for the six NODAL doublet influences of a triangle panel (the
+// P2 basis functions' potentials, through the nodal-to-monomial map) and
+// the source potential of unit corner values s: value[0..5] = nodal
+// doublet, [6..8] = per corner source.
+KernelJacobian PanelNodalJacobian(const Vec3* corners, const Vec3& P, double far_ratio);
+// The same values by the plain double instantiation (what the forward
+// assembly computes), for differencing against the dual path.
+std::array<double, 9> PanelNodalValues(const Vec3* corners, const Vec3& P, double far_ratio);
 
 // The quadrature rules on the unit triangle: barycentric points and weights
 // summing to one. Degrees 2 (3 points), 4 (6), 5 (7), 6 (12).

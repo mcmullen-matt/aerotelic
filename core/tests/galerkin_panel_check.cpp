@@ -117,9 +117,11 @@ std::vector<Vec3> TrailingEdgePolyline(const WingModel& w, double eta0, double e
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
 	setvbuf(stdout, nullptr, _IONBF, 0);
+	const bool adjoint_only = argc > 1 && std::string(argv[1]) == "adjoint";
 	try {
+		if (adjoint_only) goto adjoint_section;
 		// ---- 1. quadrature rules ----
 		for (int degree : {1, 2, 4, 5, 6}) {
 			const TriangleRule& r = TriangleQuadrature(degree);
@@ -567,6 +569,460 @@ int main() {
 			Check(cp_lo > -8.0, F("T-tail: pressures on the fused mesh's well-shaped panels bounded (Cp min %.3f; the seam artefact)", cp_lo));
 			Check(std::fabs(so.solution.lift_from_wake.value_or(0.0) / to.lift_from_wake.value_or(1.0) - 1.0) < 0.05, F("T-tail: the circulation agrees with the constant panels' (%.4f vs %.4f)", so.solution.lift_from_wake.value_or(0.0), to.lift_from_wake.value_or(1.0)));
 			Check(std::fabs(so.solution.force_coefficient.y) < 2e-3, F("T-tail plane off: no side force (%.2e)", so.solution.force_coefficient.y));
+		}
+		// ---- 8. the adjoint ----
+	adjoint_section:
+		{
+			// The far field of section 4 (templated) against Johnson's.
+			{
+				std::mt19937 rng(5);
+				std::uniform_real_distribution<double> U(-1.0, 1.0);
+				const Vec3 tri[3] = {{U(rng), U(rng), U(rng)}, {U(rng), U(rng), U(rng)}, {U(rng), U(rng), U(rng)}};
+				FlatPanel p = MakeFlatPanel(tri, 3);
+				const Vec3 P = p.o + Normalized(Vec3{0.3, -0.5, 0.8}) * (9.0 * p.extent);
+				const Potentials mine = FarPotentials(p, P);
+				const panel::Influence j = panel::FarFieldInfluence(p.local, p.ToLocal(P));
+				double worst = 0.0, scale = 0.0;
+				for (int c = 0; c < 3; ++c) { worst = std::max(worst, std::fabs(mine.source[c] - j.phi_source[c])); scale = std::max(scale, std::fabs(j.phi_source[c])); }
+				for (int c = 0; c < 6; ++c) { worst = std::max(worst, std::fabs(mine.doublet[c] - j.phi_doublet[c])); scale = std::max(scale, std::fabs(j.phi_doublet[c])); }
+				Check(worst < 1e-13 * std::max(scale, 1e-3), F("far field: the templated flat-panel multipole equals Johnson's (worst %.1e on %.2e)", worst, scale));
+			}
+			// The kernel's own derivatives (duals over the corners and the point)
+			// against central differences of the double kernel: a point off the
+			// panel, a point on the panel's plane outside it, and the panel's own
+			// centroid (the self pair: the point moving with the corners).
+			{
+				std::mt19937 rng(23);
+				std::uniform_real_distribution<double> U(-1.0, 1.0);
+				const Vec3 tri[3] = {{U(rng), U(rng), U(rng)}, {U(rng), U(rng), U(rng)}, {U(rng), U(rng), U(rng)}};
+				FlatPanel fp = MakeFlatPanel(tri, 3);
+				struct Case { const char* name; Vec3 P; bool self; };
+				// A point as a neighbour's quadrature point sees this panel: just past
+				// side 0, a fifth of the side's length out, tilted 20 degrees.
+				const Vec3 side_mid = (tri[0] + tri[1]) * 0.5, side_dir = Normalized(tri[1] - tri[0]);
+				const Vec3 outward = Normalized(Cross(side_dir, fp.ez));
+				const Vec3 neighbour_pt = side_mid + (outward * std::cos(0.35) + fp.ez * std::sin(0.35)) * (0.2 * Distance(tri[0], tri[1]));
+				const Vec3 neighbour_below = side_mid + (outward * std::cos(0.35) - fp.ez * std::sin(0.35)) * (0.2 * Distance(tri[0], tri[1]));
+				const Case cases[6] = {{"off the panel", fp.o + fp.ez * 0.4 + fp.ex * 0.3, false}, {"in the plane outside", fp.o + fp.ex * (2.0 * fp.extent), false}, {"the centroid (self)", fp.o, true}, {"a neighbour's point past side 0", neighbour_pt, false},
+					{"below the panel (the inner side)", fp.o - fp.ez * 0.4 + fp.ex * 0.3, false}, {"a neighbour's point past side 0, below", neighbour_below, false}};
+				for (const Case& cs : cases) {
+					// The nodal (P2) influences through the node map, and the per-corner source.
+					{
+						const KernelJacobian J = PanelNodalJacobian(tri, cs.P, 0.0);
+						double worst = 0.0, scale = 0.0;
+						const double h = 1e-6;
+						for (int s = 0; s < 12; ++s) {
+							Vec3 cp[3] = {tri[0], tri[1], tri[2]}, cm[3] = {tri[0], tri[1], tri[2]};
+							Vec3 Pp = cs.P, Pm = cs.P;
+							if (s < 9) { cp[s / 3][s % 3] += h; cm[s / 3][s % 3] -= h; if (cs.self) { Pp = (cp[0] + cp[1] + cp[2]) / 3.0; Pm = (cm[0] + cm[1] + cm[2]) / 3.0; } }
+							else { if (cs.self) continue; Pp[s - 9] += h; Pm[s - 9] -= h; }
+							const std::array<double, 9> Jp = PanelNodalValues(cp, Pp, 0.0), Jm = PanelNodalValues(cm, Pm, 0.0);
+							for (int c = 0; c < 9; ++c) {
+								const double fd = (Jp[c] - Jm[c]) / (2.0 * h);
+								const double ad = J.d[c][s] + (cs.self && s < 9 ? J.d[c][9 + s % 3] / 3.0 : 0.0);
+								worst = std::max(worst, std::fabs(fd - ad));
+								scale = std::max(scale, std::fabs(fd));
+							}
+						}
+						Check(worst < 1e-7 * std::max(scale, 1.0), F(std::string("nodal influences by duals vs differences, ") + cs.name + ": worst %.1e on derivatives to %.2e", worst, scale));
+					}
+					const KernelJacobian J = PanelPotentialsJacobian(tri, cs.P, 0.0);
+					double worst = 0.0, scale = 0.0;
+					const double h = 1e-6;
+					for (int s = 0; s < 12; ++s) {
+						Vec3 cp[3] = {tri[0], tri[1], tri[2]}, cm[3] = {tri[0], tri[1], tri[2]};
+						Vec3 Pp = cs.P, Pm = cs.P;
+						if (s < 9) { cp[s / 3][s % 3] += h; cm[s / 3][s % 3] -= h; if (cs.self) { Pp = (cp[0] + cp[1] + cp[2]) / 3.0; Pm = (cm[0] + cm[1] + cm[2]) / 3.0; } }
+						else { if (cs.self) continue; Pp[s - 9] += h; Pm[s - 9] -= h; }
+						const Potentials pp = PanelPotentials(MakeFlatPanel(cp, 3), Pp, 0.0), pm = PanelPotentials(MakeFlatPanel(cm, 3), Pm, 0.0);
+						for (int c = 0; c < 9; ++c) {
+							const double fd = ((c < 3 ? pp.source[c] : pp.doublet[c - 3]) - (c < 3 ? pm.source[c] : pm.doublet[c - 3])) / (2.0 * h);
+							// the self case: the total derivative = corner slot + point slot x 1/3
+							const double ad = J.d[c][s] + (cs.self && s < 9 ? J.d[c][9 + s % 3] / 3.0 : 0.0);
+							worst = std::max(worst, std::fabs(fd - ad));
+							scale = std::max(scale, std::fabs(fd));
+						}
+					}
+					Check(worst < 1e-7 * std::max(scale, 1.0), F(std::string("kernel derivatives by duals vs differences, ") + cs.name + ": worst %.1e on derivatives to %.2e", worst, scale));
+				}
+			}
+			// dJ/dX against central differences of complete solves along a
+			// random direction, on a small wing with a wake (LU) and on the
+			// same wing through GMRES, at two steps.
+			auto fd_case = [&](const char* name, const tripanel::Body& body, const Vec3& stream, Options o, double h_rel, double tol, int skip = 0, int single_vertex = -1) {
+				Result fwd;
+				AdjointDebug dbg;
+				dbg.skip_self_pairs = skip == 1;
+				dbg.skip_touching_pairs = skip == 2;
+				// The direction field (a smooth random field, or one vertex along x),
+				// also handed to the tangent assembly (the prepared mesh is the input
+				// mesh here: no plane).
+				auto make_dir = [&](const std::vector<Vec3>& verts) {
+					std::mt19937 rng0(42);
+					std::uniform_real_distribution<double> U0(-1.0, 1.0);
+					std::vector<Vec3> d0(verts.size());
+					for (size_t i = 0; i < d0.size(); ++i) {
+						const Vec3& v = verts[i];
+						d0[i] = {0.3 * std::sin(1.7 * v.y + 0.2 * v.x) + 0.1 * U0(rng0), 0.2 * std::cos(0.9 * v.x) + 0.1 * U0(rng0), 0.4 * std::sin(1.3 * v.x + 0.5 * v.y) + 0.1 * U0(rng0)};
+						if (single_vertex >= 0) d0[i] = (static_cast<int>(i) == single_vertex) ? Vec3{1.0, 0.0, 0.0} : Vec3{0.0, 0.0, 0.0};
+					}
+					return d0;
+				};
+				if (body.mesh.vertices.size() <= 50) dbg.direction = {make_dir(body.mesh.vertices)};
+				const auto t0 = std::chrono::steady_clock::now();
+				Sensitivity S = Adjoint({body}, stream, o, &fwd, &dbg);
+				const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+				std::printf("%s: %d unknowns, %s; forward %.2f s, adjoint: post %.2f, solves %.2f (%d it), pair loop %.2f s; %zu functionals\n", name, fwd.unknowns, fwd.solution.direct ? "LU" : "GMRES",
+					S.seconds_forward, S.seconds_post, S.seconds_adjoint_solve, S.adjoint_iterations, S.seconds_pair_loop, S.names.size());
+				(void)secs;
+				// The direction: a smooth random field over the prepared vertices.
+				const TriMesh& m = fwd.solution.bodies[0].mesh;
+				std::vector<Vec3> dir = make_dir(m.vertices);
+				double extent = 0.0;
+				Box3 box;
+				for (const Vec3& v : m.vertices) box.Add(v);
+				extent = box.Diagonal();
+				std::vector<double> adj(S.names.size(), 0.0);
+				for (size_t f = 0; f < S.names.size(); ++f) for (size_t i = 0; i < dir.size(); ++i) adj[f] += Dot(S.d_vertex[f][0][i], dir[i]);
+				for (double hr : {h_rel, 0.3 * h_rel}) {
+					const double h = hr * extent;
+					tripanel::Body plus = body, minus = body;
+					// The prepared mesh is the input mesh here (no plane): move the input vertices.
+					for (size_t i = 0; i < dir.size(); ++i) { plus.mesh.vertices[i] += dir[i] * h; minus.mesh.vertices[i] -= dir[i] * h; }
+					for (auto& line : plus.trailing_edges) for (Vec3& q : line) { /* the polylines must follow the TE vertices: nearest vertex */ (void)q; }
+					Options ok = o;
+					ok.keep_matrix = true;
+					Result rp = Solve({plus}, stream, ok), rm = Solve({minus}, stream, ok);
+					auto value = [&](const Result& r, size_t f) {
+						if (f < 3) return r.solution.force_coefficient[static_cast<int>(f)];
+						if (f < 6) return r.solution.moment_coefficient[static_cast<int>(f - 3)];
+						return r.solution.lift_from_wake.value_or(0.0);
+					};
+					// The residual's directional derivative by differences of the
+					// assembled systems at the base mu: dR.v = ((A+ - A-) mu0 - (rhs+ - rhs-)) / 2h,
+					// against the adjoint's pair term: -lambda . dR.v == pair . v; and
+					// what is left for the explicit term.
+					const size_t N = static_cast<size_t>(fwd.unknowns);
+					std::vector<double> dR(N, 0.0), dAmu(N, 0.0);
+					if (rp.matrix.size() == N * N && rm.matrix.size() == N * N) {
+						for (size_t i = 0; i < N; ++i) {
+							double s = 0.0;
+							for (size_t j = 0; j < N; ++j) s += (rp.matrix[i * N + j] - rm.matrix[i * N + j]) * fwd.mu[j];
+							dAmu[i] = s / (2.0 * h);
+							dR[i] = dAmu[i] - (rp.rhs[i] - rm.rhs[i]) / (2.0 * h);
+						}
+						// Entrywise: the tangent assembly along the same direction against
+						// the differenced matrices (the first step only).
+						if (!dbg.dA_dir.empty() && hr == h_rel) {
+							struct Worst { double fd, tg; size_t i, j; };
+							std::vector<Worst> w;
+							double sum_abs = 0.0, sum_err = 0.0;
+							for (size_t i = 0; i < N; ++i) for (size_t j = 0; j < N; ++j) {
+								const double fd = (rp.matrix[i * N + j] - rm.matrix[i * N + j]) / (2.0 * h);
+								const double tg = dbg.dA_dir[i * N + j];
+								sum_abs += std::fabs(fd); sum_err += std::fabs(fd - tg);
+								w.push_back({fd, tg, i, j});
+							}
+							std::sort(w.begin(), w.end(), [](const Worst& a, const Worst& b) { return std::fabs(a.fd - a.tg) > std::fabs(b.fd - b.tg); });
+							std::printf("  tangent dA.v vs differenced matrix: sum |fd| %.4g, sum |fd - tangent| %.4g; worst entries:", sum_abs, sum_err);
+							for (size_t k = 0; k < 3 && k < w.size(); ++k) std::printf(" [%zu,%zu fd %+.4g tg %+.4g]", w[k].i, w[k].j, w[k].fd, w[k].tg);
+							std::printf("\n");
+							Check(sum_err < 1e-7 * sum_abs, F(std::string(name) + ": the tangent dA/dX.v equals the differenced matrix entry by entry (sum |error| %.1e of %.3g)", sum_err, sum_abs));
+							// Which unknowns are vertices and which edges, for the worst entry.
+							const BodyDofs& D = fwd.dofs[0];
+							auto kind = [&](size_t u) { for (const auto& d6 : D.doublet) for (int k = 0; k < 6; ++k) if (d6[k] == static_cast<int>(u)) return k < 3 ? "vertex" : "edge"; return "?"; };
+							if (!w.empty()) std::printf("  worst entry: row %s unknown, column %s unknown\n", kind(w[0].i), kind(w[0].j));
+							// The elements owning the worst entry's row and column, and the
+							// 6 x 6 block of the first such pair, both ways.
+							// Which element pairs carry the error: for every pair of elements, the
+							// 6 x 6 block's error summed (an entry counts for every pair owning it;
+							// the self pair and the pairs sharing an edge or a vertex are named).
+							{
+								struct PairErr { double err, mag; int t, s; const char* kind; };
+								std::vector<PairErr> pe;
+								for (size_t t = 0; t < D.doublet.size(); ++t) for (size_t s = 0; s < D.doublet.size(); ++s) {
+									double err = 0.0, mag = 0.0;
+									for (int a = 0; a < 6; ++a) for (int bq = 0; bq < 6; ++bq) {
+										const size_t i = D.doublet[t][a], j = D.doublet[s][bq];
+										const double fd = (rp.matrix[i * N + j] - rm.matrix[i * N + j]) / (2.0 * h);
+										err += std::fabs(fd - dbg.dA_dir[i * N + j]); mag += std::fabs(fd);
+									}
+									int shared = 0;
+									for (int a = 0; a < 3; ++a) for (int bq = 0; bq < 3; ++bq) if (D.doublet[t][a] == D.doublet[s][bq]) ++shared;
+									pe.push_back({err, mag, static_cast<int>(t), static_cast<int>(s), t == s ? "self" : (shared == 2 ? "edge" : (shared == 1 ? "vertex" : "apart"))});
+								}
+								std::sort(pe.begin(), pe.end(), [](const PairErr& a, const PairErr& b) { return a.err > b.err; });
+								std::printf("  element pairs by block error (test, source, kind, err, |fd|):");
+								for (size_t k = 0; k < 8 && k < pe.size(); ++k) std::printf(" [%d,%d %s %.3g/%.3g]", pe[k].t, pe[k].s, pe[k].kind, pe[k].err, pe[k].mag);
+								std::printf("\n");
+							}
+							if (!w.empty()) {
+								int te = -1, se = -1, ta = -1, sb = -1;
+								for (size_t t = 0; t < D.doublet.size() && te < 0; ++t) for (int k = 0; k < 6; ++k) if (D.doublet[t][k] == static_cast<int>(w[0].i)) { te = static_cast<int>(t); ta = k; break; }
+								for (size_t t = 0; t < D.doublet.size() && se < 0; ++t) for (int k = 0; k < 6; ++k) if (D.doublet[t][k] == static_cast<int>(w[0].j)) { se = static_cast<int>(t); sb = k; break; }
+								std::printf("  row unknown %zu is local %d of element %d (dofs", w[0].i, ta, te);
+								for (int k = 0; k < 6; ++k) std::printf(" %d", D.doublet[te][k]);
+								std::printf("); column unknown %zu is local %d of element %d (dofs", w[0].j, sb, se);
+								for (int k = 0; k < 6; ++k) std::printf(" %d", D.doublet[se][k]);
+								std::printf(")\n  block fd (rows = element %d's dofs, cols = element %d's):\n", te, se);
+								for (int a = 0; a < 6; ++a) { std::printf("   "); for (int bq = 0; bq < 6; ++bq) std::printf(" %+.4g", (rp.matrix[static_cast<size_t>(D.doublet[te][a]) * N + D.doublet[se][bq]] - rm.matrix[static_cast<size_t>(D.doublet[te][a]) * N + D.doublet[se][bq]]) / (2.0 * h)); std::printf("\n"); }
+								std::printf("  block tangent:\n");
+								for (int a = 0; a < 6; ++a) { std::printf("   "); for (int bq = 0; bq < 6; ++bq) std::printf(" %+.4g", dbg.dA_dir[static_cast<size_t>(D.doublet[te][a]) * N + D.doublet[se][bq]]); std::printf("\n"); }
+								std::printf("  base matrix block:\n");
+								for (int a = 0; a < 6; ++a) { std::printf("   "); for (int bq = 0; bq < 6; ++bq) std::printf(" %+.4g", 0.5 * (rp.matrix[static_cast<size_t>(D.doublet[te][a]) * N + D.doublet[se][bq]] + rm.matrix[static_cast<size_t>(D.doublet[te][a]) * N + D.doublet[se][bq]])); std::printf("\n"); }
+							}
+						}
+					}
+					// The mass term's own directional derivative, rebuilt here from the
+					// DOF map: -1/2 sum_T dA_T.v sum_q w N_a N_b mu_b, contracted with lambda.
+					auto mass_dir = [&](size_t f) {
+						const TriangleRule& r5 = TriangleQuadrature(5);
+						double s = 0.0;
+						for (size_t t = 0; t < m.triangles.size(); ++t) {
+							const auto& tr = m.triangles[t];
+							const Vec3 a = m.vertices[tr[0]], b = m.vertices[tr[1]], c = m.vertices[tr[2]];
+							const Vec3 cr = Cross(b - a, c - a);
+							const double A = 0.5 * Length(cr);
+							const Vec3 n = cr / (2.0 * A);
+							// dA = sum_k grad_k(A) . dir_k, grad_k A = 0.5 n x (opposite edge) by the area formula
+							const Vec3 g0 = Cross(n, c - b) * 0.5, g1 = Cross(n, a - c) * 0.5, g2 = Cross(n, b - a) * 0.5;
+							const double dA = Dot(g0, dir[tr[0]]) + Dot(g1, dir[tr[1]]) + Dot(g2, dir[tr[2]]);
+							double ms = 0.0;
+							for (size_t q = 0; q < r5.points.size(); ++q) {
+								const std::array<double, 6> Nq = P2Basis(r5.points[q]);
+								double L = 0.0, M = 0.0;
+								for (int k = 0; k < 6; ++k) { L += Nq[k] * dbg.lambda[f][fwd.dofs[0].doublet[t][k]]; M += Nq[k] * fwd.mu[fwd.dofs[0].doublet[t][k]]; }
+								ms += r5.weights[q] * L * M;
+							}
+							s += 0.5 * dA * ms;   // -lambda^T d(-1/2 M mu) = +1/2 dA (lambda . M mu)
+						}
+						return s;
+					};
+					double worst_rel = 0.0;
+					std::string worst_name;
+					for (size_t f = 0; f < S.names.size(); ++f) {
+						const double fd = (value(rp, f) - value(rm, f)) / (2.0 * h);
+						const double rel = std::fabs(fd - adj[f]) / std::max(std::fabs(fd), 1e-4);
+						double lam_dR = 0.0, lam_dAmu = 0.0, pair_v = 0.0, pairm_v = 0.0, expl_v = 0.0;
+						for (size_t i = 0; i < N; ++i) { lam_dR -= dbg.lambda[f][i] * dR[i]; lam_dAmu -= dbg.lambda[f][i] * dAmu[i]; }
+						for (size_t i = 0; i < dir.size(); ++i) { pair_v += Dot(dbg.pair_term[f][0][i], dir[i]); pairm_v += Dot(dbg.pair_matrix_term[f][0][i], dir[i]); expl_v += Dot(dbg.explicit_term[f][0][i], dir[i]); }
+						const double mass_v = mass_dir(f);
+						double massadj_v = 0.0;
+						for (size_t i = 0; i < dir.size(); ++i) massadj_v += Dot(dbg.pair_mass_term[f][0][i], dir[i]);
+						std::printf("  %-8s value %+.6f  dJ.v adjoint %+.7g  difference %+.7g  (rel %.1e, h %.1e) | pair %+.7g vs -lambda.dR %+.7g [matrix %+.7g vs %+.7g (mass adjoint %+.7g vs rebuilt %+.7g; kernel %+.7g vs %+.7g); rhs %+.7g vs %+.7g] | explicit %+.7g vs rest %+.7g\n",
+							S.names[f].c_str(), S.values[f], adj[f], fd, rel, h, pair_v, lam_dR, pairm_v, lam_dAmu, massadj_v, mass_v, pairm_v - massadj_v, lam_dAmu - mass_v, pair_v - pairm_v, lam_dR - lam_dAmu, expl_v, fd - lam_dR);
+						if (rel > worst_rel) { worst_rel = rel; worst_name = S.names[f]; }
+					}
+					Check(worst_rel < tol, F(std::string(name) + ": adjoint dJ/dX . v matches central differences at h = %.1e (worst %.1e on " + worst_name + ")", h, worst_rel));
+				}
+				// On a small case: the pair term per vertex coordinate against the
+				// residual's difference, the worst entries listed (a diagnostic).
+				if (m.vertices.size() <= 50) {
+					const size_t N = static_cast<size_t>(fwd.unknowns);
+					const double h = 1e-6 * extent;
+					Options ok = o;
+					ok.keep_matrix = true;
+					struct Entry { double adj, fd; int v, c; };
+					std::vector<Entry> entries;
+					for (size_t v = 0; v < m.vertices.size(); ++v) for (int c = 0; c < 3; ++c) {
+						tripanel::Body plus = body, minus = body;
+						plus.mesh.vertices[v][c] += h;
+						minus.mesh.vertices[v][c] -= h;
+						Result rp = Solve({plus}, stream, ok), rm = Solve({minus}, stream, ok);
+						double lam_dR = 0.0;
+						for (size_t i = 0; i < N; ++i) {
+							double s = 0.0;   // the MATRIX part alone
+							for (size_t j = 0; j < N; ++j) s += (rp.matrix[i * N + j] - rm.matrix[i * N + j]) * fwd.mu[j];
+							lam_dR -= dbg.lambda[2][i] * s / (2.0 * h);
+						}
+						entries.push_back({dbg.pair_matrix_term[2][0][v][c], lam_dR, static_cast<int>(v), c});
+					}
+					std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return std::fabs(a.adj - a.fd) > std::fabs(b.adj - b.fd); });
+					std::printf("  per-coordinate matrix part of CFz, worst 3 of %zu: ", entries.size());
+					for (size_t i = 0; i < std::min<size_t>(3, entries.size()); ++i) std::printf("[v%d.%d adj %+.5g fd %+.5g] ", entries[i].v, entries[i].c, entries[i].adj, entries[i].fd);
+					std::printf("\n");
+					double sum_abs = 0.0, sum_err = 0.0;
+					for (const Entry& e : entries) { sum_abs += std::fabs(e.fd); sum_err += std::fabs(e.adj - e.fd); }
+					std::printf("  per-coordinate: sum |fd| %.5g, sum |adj - fd| %.5g\n", sum_abs, sum_err);
+				}
+				return S;
+			};
+			// A sphere (no wake): forces and moments. The rules are frozen to one
+			// and the far field off (Options::uniform_rule): with the distance
+			// thresholds the discrete J is only piecewise smooth and a difference
+			// at h = 1e-6 reads their jumps.
+			{
+				tripanel::Body b;
+				b.name = "sphere";
+				b.mesh = Icosphere(0);
+				Options o;
+				o.base.reference_area = kPi;
+				o.base.moment_reference = {0.3, 0.1, -0.2};
+				o.uniform_rule = true;
+				o.far_ratio = 0.0;
+				// A tetrahedron: ten unknowns, every pair of faces shares an edge.
+				{
+					tripanel::Body tet;
+					tet.name = "tetrahedron";
+					tet.mesh.vertices = {{1.0, 1.0, 1.0}, {1.0, -1.0, -1.0}, {-1.0, 1.0, -1.0}, {-1.0, -1.0, 1.0}};
+					tet.mesh.triangles = {{0, 1, 2}, {0, 3, 1}, {0, 2, 3}, {1, 3, 2}};
+					tet.mesh.FlipIfInsideOut();
+					Options ot = o;
+					ot.source = SourceMode::FacetConstant;
+					Result ft;
+					AdjointDebug dt;
+					dt.direction = {std::vector<Vec3>(4, Vec3{0.0, 0.0, 0.0})};
+					dt.direction[0][0] = {1.0, 0.0, 0.0};
+					Adjoint({tet}, Vec3{0.9, 0.1, 0.4}, ot, &ft, &dt);
+					const size_t N = static_cast<size_t>(ft.unknowns);
+					const double h = 1e-6;
+					Options ok = ot;
+					ok.keep_matrix = true;
+					tripanel::Body tp = tet, tm = tet;
+					tp.mesh.vertices[0].x += h;
+					tm.mesh.vertices[0].x -= h;
+					Result rp = Solve({tp}, Vec3{0.9, 0.1, 0.4}, ok), rm = Solve({tm}, Vec3{0.9, 0.1, 0.4}, ok);
+					std::printf("tetrahedron, vertex 0 along x: %zu unknowns; dofs per face:", N);
+					for (const auto& d6 : ft.dofs[0].doublet) { std::printf(" ["); for (int k = 0; k < 6; ++k) std::printf("%d ", d6[k]); std::printf("]"); }
+					std::printf("\n");
+					{
+						double sum_abs = 0.0, sum_err = 0.0;
+						for (size_t i = 0; i < N; ++i) for (size_t j = 0; j < N; ++j) {
+							const double fd = (rp.matrix[i * N + j] - rm.matrix[i * N + j]) / (2.0 * h);
+							sum_abs += std::fabs(fd); sum_err += std::fabs(fd - dt.dA_dir[i * N + j]);
+						}
+						Check(sum_err < 1e-7 * sum_abs, F("tetrahedron: the tangent dA/dX.v equals the differenced matrix entry by entry (sum |fd| %.3g, sum |error| %.1e)", sum_abs, sum_err));
+					}
+					// The kernel at the assembly's own points: every Gauss point of every
+					// face against every source face, the derivative with respect to
+					// vertex 0's x (source corner and field point together) by duals
+					// against differences of the double path.
+					{
+						const TriangleRule& r5 = TriangleQuadrature(5);
+						double worst = 0.0;
+						int worst_t = -1, worst_s = -1, worst_q = -1, worst_b = -1;
+						for (size_t s = 0; s < 4; ++s) for (size_t t = 0; t < 4; ++t) for (size_t q = 0; q < r5.points.size(); ++q) {
+							const auto& ts = tet.mesh.triangles[s];
+							const auto& tt = tet.mesh.triangles[t];
+							auto corners_of = [&](const TriMesh& mm, const std::array<int, 3>& tr3, Vec3* out) { for (int k = 0; k < 3; ++k) out[k] = mm.vertices[tr3[k]]; };
+							auto point_of = [&](const TriMesh& mm, const std::array<int, 3>& tr3) { const auto& l = r5.points[q]; return mm.vertices[tr3[0]] * l[0] + mm.vertices[tr3[1]] * l[1] + mm.vertices[tr3[2]] * l[2]; };
+							Vec3 c0[3], cp[3], cm[3];
+							corners_of(tet.mesh, ts, c0); corners_of(tp.mesh, ts, cp); corners_of(tm.mesh, ts, cm);
+							const KernelJacobian J = PanelNodalJacobian(c0, point_of(tet.mesh, tt), 0.0);
+							const std::array<double, 9> Vp = PanelNodalValues(cp, point_of(tp.mesh, tt), 0.0), Vm = PanelNodalValues(cm, point_of(tm.mesh, tt), 0.0);
+							for (int b = 0; b < 9; ++b) {
+								const double fd = (Vp[b] - Vm[b]) / (2.0 * h);
+								double ad = 0.0;
+								for (int k = 0; k < 3; ++k) if (ts[k] == 0) ad += J.d[b][3 * k];
+								for (int k = 0; k < 3; ++k) if (tt[k] == 0) ad += J.d[b][9] * r5.points[q][k];
+								if (std::fabs(fd - ad) > worst) { worst = std::fabs(fd - ad); worst_t = (int)t; worst_s = (int)s; worst_q = (int)q; worst_b = b; }
+							}
+						}
+						std::printf("  kernel at the assembly's points, d/dx of vertex 0: worst |fd - dual| %.2e at test face %d, source face %d, point %d, function %d\n", worst, worst_t, worst_s, worst_q, worst_b);
+						if (worst_t >= 0) {
+							const auto& ts = tet.mesh.triangles[worst_s];
+							const auto& tt = tet.mesh.triangles[worst_t];
+							const auto& l = r5.points[worst_q];
+							Vec3 c0[3];
+							for (int k = 0; k < 3; ++k) c0[k] = tet.mesh.vertices[ts[k]];
+							const Vec3 P = tet.mesh.vertices[tt[0]] * l[0] + tet.mesh.vertices[tt[1]] * l[1] + tet.mesh.vertices[tt[2]] * l[2];
+							FlatPanel fp = MakeFlatPanel(c0, 3);
+							const Vec3 q = fp.ToLocal(P);
+							std::printf("  the point in the source frame: (%.4f, %.4f, h %.4f); corners xi/eta: (%.3f,%.3f) (%.3f,%.3f) (%.3f,%.3f)\n", q.x, q.y, q.z, fp.xi[0], fp.eta[0], fp.xi[1], fp.eta[1], fp.xi[2], fp.eta[2]);
+							const KernelJacobian J = PanelNodalJacobian(c0, P, 0.0);
+							// The monomial rows themselves at this point, slot 0 (corner 0's x).
+							{
+								const KernelJacobian K = PanelPotentialsJacobian(c0, P, 0.0);
+								Vec3 cp[3] = {c0[0], c0[1], c0[2]}, cm[3] = {c0[0], c0[1], c0[2]};
+								cp[0].x += 1e-6; cm[0].x -= 1e-6;
+								const Potentials pp = PanelPotentials(MakeFlatPanel(cp, 3), P, 0.0), pm = PanelPotentials(MakeFlatPanel(cm, 3), P, 0.0);
+								std::printf("  monomial rows at this point, d/d(corner 0 x) (fd, dual):");
+								for (int c = 0; c < 9; ++c) {
+									const double fd = ((c < 3 ? pp.source[c] : pp.doublet[c - 3]) - (c < 3 ? pm.source[c] : pm.doublet[c - 3])) / 2e-6;
+									std::printf(" [%d: %+.4f, %+.4f]", c, fd, K.d[c][0]);
+								}
+								std::printf("\n");
+							}
+							for (double hh : {1e-5, 1e-6, 1e-7}) {
+								tripanel::Body ap = tet, am = tet;
+								ap.mesh.vertices[0].x += hh; am.mesh.vertices[0].x -= hh;
+								Vec3 cp[3], cm[3];
+								for (int k = 0; k < 3; ++k) { cp[k] = ap.mesh.vertices[ts[k]]; cm[k] = am.mesh.vertices[ts[k]]; }
+								const Vec3 Pp = ap.mesh.vertices[tt[0]] * l[0] + ap.mesh.vertices[tt[1]] * l[1] + ap.mesh.vertices[tt[2]] * l[2];
+								const Vec3 Pm = am.mesh.vertices[tt[0]] * l[0] + am.mesh.vertices[tt[1]] * l[1] + am.mesh.vertices[tt[2]] * l[2];
+								const std::array<double, 9> Vp = PanelNodalValues(cp, Pp, 0.0), Vm = PanelNodalValues(cm, Pm, 0.0), V0 = PanelNodalValues(c0, P, 0.0);
+								std::printf("   h %.0e: function (value, fd, dual):", hh);
+								for (int b = 0; b < 9; ++b) {
+									double ad = 0.0;
+									for (int k = 0; k < 3; ++k) if (ts[k] == 0) ad += J.d[b][3 * k];
+									for (int k = 0; k < 3; ++k) if (tt[k] == 0) ad += J.d[b][9] * l[k];
+									std::printf(" [%d: %+.4f, %+.4f, %+.4f]", b, V0[b], (Vp[b] - Vm[b]) / (2.0 * hh), ad);
+								}
+								std::printf("\n");
+							}
+						}
+						Check(worst < 1e-6, F("tetrahedron: the nodal influences' derivatives at every assembly point agree with differences (worst %.1e)", worst));
+					}
+				}
+				fd_case("icosahedron adjoint", b, Vec3{0.9, 0.1, 0.4}, o, 1e-5, 2e-5);
+				fd_case("icosahedron adjoint, vertex 10 along x only", b, Vec3{0.9, 0.1, 0.4}, o, 1e-5, 2e-5, 0, 10);
+				b.mesh = Icosphere(1);
+				fd_case("icosphere 1 adjoint", b, Vec3{0.9, 0.1, 0.4}, o, 1e-5, 2e-5);
+				Options o0 = o;
+				o0.source = SourceMode::FacetConstant;
+				fd_case("icosphere 1 adjoint (P0 source)", b, Vec3{0.9, 0.1, 0.4}, o0, 1e-5, 2e-5);
+				Options on = o;
+				on.zero_net_source = false;
+				fd_case("icosphere 1 adjoint (no shift)", b, Vec3{0.9, 0.1, 0.4}, on, 1e-5, 2e-5);
+			}
+			// A small tip-to-tip wing with a wake and trailing-edge clones.
+			{
+				PlanformSpec ps;
+				ps.semi_span = 3.0; ps.root_chord = 1.0; ps.tip_chord = 0.5; ps.sweep_angle = 10.0;
+				WingModel w0(ps, "Wing");
+				w0.AddSection(Airfoil::Naca4("2412"), 0.0);
+				w0.AddSection(Airfoil::Naca4("0012"), 1.0);
+				w0.mesh.stations = 6; w0.mesh.around = 14; w0.mesh.refine = false;
+				WingModelSpec spec = w0.Serialize();
+				spec.symmetric = true;
+				WingModel w(spec);
+				w.mesh = w0.mesh;
+				tripanel::Body wing;
+				wing.name = "wing";
+				wing.mesh = w.BuildMeshes(0.01)[0].mesh;
+				std::vector<Vec3> te = TrailingEdgePolyline(w0, 0.0, 1.0, 200), te_port = te;
+				for (Vec3& p : te_port) p.y = -p.y;
+				wing.trailing_edges = {te, te_port};
+				// The polylines are matched to the mesh by a tolerance; a moved
+				// mesh must still match: a generous tolerance, the wing's TE
+				// vertices being the only ones near the polylines.
+				wing.trailing_edge_tolerance = 2e-3;
+				const double a = 4.0 * kPi / 180.0;
+				Options o;
+				o.base.reference_area = w.planform().PlanformArea();
+				o.base.moment_reference = {0.25, 0.0, 0.0};
+				o.uniform_rule = true;
+				o.far_ratio = 0.0;
+				// The wake length is fixed: by default it follows the configuration's
+				// bounding box, which the differences move and the adjoint freezes
+				// (the wake's route offsets are frozen per evaluation).
+				o.base.wake_length = 100.0;
+				fd_case("wing adjoint (LU)", wing, Vec3{std::cos(a), 0.0, std::sin(a)}, o, 1e-6, 5e-5);
+				Options og = o;
+				og.direct_max_unknowns = 0;
+				og.base.gmres_tolerance = 1e-12;
+				fd_case("wing adjoint (GMRES)", wing, Vec3{std::cos(a), 0.0, std::sin(a)}, og, 1e-6, 5e-5);
+				Options op = o;
+				op.source = SourceMode::FacetConstant;
+				fd_case("wing adjoint (P0 source)", wing, Vec3{std::cos(a), 0.0, std::sin(a)}, op, 1e-6, 5e-5);
+				// The production rules: the adjoint of the piecewise-smooth J against
+				// a difference whose step crosses the thresholds' jumps (reported, the
+				// tolerance loose).
+				Options oa = o;
+				oa.uniform_rule = false;
+				oa.far_ratio = 0.2;
+				fd_case("wing adjoint (adaptive rules)", wing, Vec3{std::cos(a), 0.0, std::sin(a)}, oa, 1e-6, 1.0);
+			}
 		}
 	} catch (const std::exception& e) {
 		Check(false, std::string("exception: ") + e.what());

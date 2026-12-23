@@ -220,7 +220,90 @@ T-tail (area 1e-5) reads Cp -6.8 where the constant panels read -0.2: element gr
 graded meshes are noisier than a neighbour fit. The per-panel Cp is the centroid value; the
 forces integrate the quadratic exactly.
 
-## 7. What this is not (yet)
+## 7. The discrete adjoint (step 6, built 2026-12-22)
+
+`galerkin::Adjoint(bodies, V, options, &forward, &debug)` returns dJ/dX for every vertex X of the
+prepared meshes and the functionals J = CFx, CFy, CFz, CMx, CMy, CMz and (with a wake) the lift
+from the circulation. With R(mu, X) = A(X) mu - rhs(X) = 0,
+
+    dJ/dX = dJ/dX|_mu - lambda^T dR/dX,     A^T lambda = (dJ/dmu)^T.
+
+**The kernel is one template.** Sections 3-4 are written over the scalar type; the forward
+assembly runs them on doubles and the adjoint on `Dual<12>` (a source triangle's nine corner
+coordinates plus the field point's three) and `Dual<9>` (a wake quad: the shed edge's two vertices
+plus the point; the route offsets are frozen), so both evaluate the IDENTICAL discretisation --
+the far field is section 4's own flat-panel multipole (Johnson D.4 over T; equals his to 1e-19),
+not his double-only routine. Per pair (test i, source j) and quadrature point q the dual
+E_q = sum_b g_b mu_b + sum_c pot_c sig_c carries the derivatives with respect to the source's
+corners (slots 0-8) and the point (9-11); the point is P_q = sum_k lambda_k x_k of the test
+element, so its slots scatter to the test corners by the barycentrics, the weight w_q A_i by
+dA_i/dX, and lambda^T dR/dX is sum_q Lambda_q [ w_q A_i dE_q/dX + E_q w_q dA_i/dX ] with
+Lambda_q = sum_a lambda_a N_a(q). The mass term contributes -1/2 dA_i (lambda . M mu) per
+element. One evaluation per point serves every functional (the contraction with each lambda is
+cheap), so the pair loop costs about 13 forward assemblies for all seven. The source values' own
+dependence (patch normals, or facet normals; the images' mirrored normals; the net-flux shift)
+is chained in closed form from the accumulated sensitivity to each corner value. The explicit
+dJ/dX|_mu and dJ/dmu come from the element loads over `Dual<15>` (nine coordinates, six
+doublets), the wake lift's analytically. The transposed solve uses the kept LU factors (the
+permutation stored; U^T, L^T, swaps undone in reverse) or GMRES on the matrix transposed in
+place. Frozen per evaluation: the outer rule per pair, the far-field switch, the on-plane flag,
+the speed cap, the wake routing offsets and the wake length, the source patches, the trailing-
+edge matching.
+
+**Two derivative lessons.** (1) The on-plane doublet: the signed solid angle must be the smooth
+Van Oosterom formula (it goes to zero like h for a point whose projection is outside the
+polygon, with the derivative the adjoint needs); `sign(h) x |Omega|` has none at h = 0, which
+lost the coplanar tip-cap pairs' derivatives and cost the wing 0.5% of its lift derivative.
+(2) No early-out on a zero VALUE in dual code: the 6 x 6 Gauss-Jordan inverse of the nodal map
+skipped a row operation when the pivot-column entry was exactly zero, which over duals drops
+that entry's derivative. Symmetric meshes (the icosphere, an equilateral face's Vandermonde)
+produce exact zeros, random triangles and the loft wing do not -- hence a 4% error on the
+icosahedron and none on the wing, found by differencing the assembled matrix entry by entry
+against a tangent assembly from the same duals.
+
+**Checks** (`galerkin_panel_check adjoint`, 83 checks in the suite): the kernel's rows and the
+six nodal influences by duals against differences of the double path (3e-11), off, on, below the
+panel, at a neighbour's point, at the self pair, and at every assembly point of a tetrahedron;
+the tangent dA/dX.v against the differenced matrix entry by entry (5e-10 of 2.7 on the
+icosahedron, 5e-9 of 4.2 on the icosphere); dJ/dX.v for all functionals against central
+differences of complete solves at two steps, with one rule for every pair and no far field (the
+distance thresholds make J only piecewise smooth): 2e-9 on the icosahedron and icosphere (P1
+and P0 sources, with and without the shift), 1e-5 to 4e-5 on a 1841-unknown wing with a wake and
+trailing-edge clones (LU and GMRES paths identical; the residual is the frozen wake length and
+the forward's rounding). With the production rules the adjoint of the piecewise-smooth J differs
+from a difference across the thresholds' jumps by up to 10% on the small functionals and 0.3% on
+the lift -- the adjoint is the derivative of the discrete J between the jumps, which is what an
+optimiser wants, and the jumps shrink with mesh resolution.
+
+**Cost** (`galerkin_gate --adjoint`, all seven functionals at once, 16 threads):
+
+| case | unknowns | forward | adjoint: loads / 7 transposed GMRES / pair loop | total | in forward solves |
+|---|---|---|---|---|---|
+| trapezoid wing 20 x 48, tip to tip | 11,961 | 5.1 s | 0.02 / 39.6 s (355 it) / 20.4 s | 65 s | 12.7 |
+| my_drone wing 44 x 70, half + image | 12,897 | 7.3 s | 0.02 / 36.4 s (508 it) / 32.7 s | 76 s | 10.5 |
+
+The pair loop is the ~13 x forward assembly predicted; the transposed solves dominate because
+the Jacobi-GMRES on this system needs 300-500 iterations (the same preconditioner problem as the
+forward's), so a mass-matrix preconditioner would cut the adjoint's cost by half directly, and
+with LU below 3,000 unknowns the solves are free. Against MachLine's adjoint-dev (575 s single-
+threaded for 889 vertices, ~N^2.8): this is O(N^2) at a fixed multiple of the forward, and the
+forward is the one the application already runs.
+
+**Against MachLine's adjoint-dev** (the coarse full wing of `wing_chain_check`: 9 x 22, 2412
+root to 0012 tip, quadratic twist; 500 vertices, 996 triangles; both codes with S_ref = 1):
+MachLine Cz 1.863 in 115 s for its adjoint; this code CFz 2.113 (wake 2.104) in 1.2 s. The
+per-vertex dCFz/dX fields correlate at 0.88 with an rms ratio of 2.2 (ours larger). The forces
+themselves differ by 13% on this coarse cambered wing (the known coarse-mesh gap between the
+codes), and per-vertex derivatives are discretisation-specific -- each scheme's own mesh
+dependence is in them -- so the comparison that means something is dCF/dp along design
+directions through the geometry Jacobian (step 7, `wing_chain_check`'s third column), where the
+MachLine chain was shown to agree with rebuilt differences to 0.03-0.15%. One identity both must
+satisfy: a rigid translation of the whole wing changes nothing, sum over vertices of dCFz/dz =
+1.9e-12 here against -1.6e-5 for MachLine. A sampled trailing-edge polyline matched no edge of
+this twisted wing (its curved edges' midpoints lie a millimetre off the chords); the aero copy's
+polylines through the mesh vertices are the ones to use.
+
+## 8. What this is not (yet)
 
 Flat facets: a quadratic potential on a flat triangle approximates a curved surface to second
 order in the geometry, so the cubic convergence of P2 will not show on curved regions until the

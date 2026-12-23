@@ -11,7 +11,12 @@
 // tip to tip without a plane so MachLine sees the same mesh. Prints tables;
 // no pass/fail (the checks are galerkin_panel_check).
 //
-//   galerkin_gate [--no-machline] [--levels N] [--no-drone] [--no-hershey]
+//   galerkin_gate [--no-machline] [--levels N] [--no-drone] [--no-hershey] [--adjoint]
+//
+// --adjoint (step 6): the discrete adjoint's cost on the trapezoid wing
+// (12k unknowns) and on my_drone's 44 x 70 half wing, and its per-vertex
+// dCFz/dX against MachLine's adjoint-dev branch on the coarse full wing of
+// wing_chain_check (418 vertices), when that build is present.
 
 #include <algorithm>
 #include <chrono>
@@ -275,14 +280,68 @@ void RunWingCase(const WingCase& c, double alpha_deg, const std::string& machlin
 
 } // namespace
 
+namespace {
+
+std::vector<Vec3> ReadPointVectors(const fs::path& vtk, const std::string& name, size_t n, std::string& err) {
+	std::ifstream f(vtk);
+	std::string line;
+	size_t n_points = 0;
+	bool in_points = false;
+	while (std::getline(f, line)) {
+		if (line.rfind("POINT_DATA", 0) == 0) { in_points = true; n_points = std::strtoul(line.c_str() + 10, nullptr, 10); continue; }
+		if (line.rfind("CELL_DATA", 0) == 0) { in_points = false; continue; }
+		if (!in_points || line.rfind("VECTORS " + name + " ", 0) != 0) continue;
+		std::vector<double> vals;
+		vals.reserve(3 * n_points);
+		while (vals.size() < 3 * n_points && std::getline(f, line)) {
+			std::istringstream ss(line);
+			double v;
+			while (ss >> v) vals.push_back(v);
+		}
+		if (vals.size() < 3 * n_points || n > n_points) { err = name + ": " + std::to_string(vals.size()) + " values for " + std::to_string(n_points) + " points"; return {}; }
+		std::vector<Vec3> out(n);
+		for (size_t i = 0; i < n; ++i) out[i] = {vals[3 * i], vals[3 * i + 1], vals[3 * i + 2]};
+		return out;
+	}
+	err = name + " not found in " + vtk.string();
+	return {};
+}
+
+std::vector<Vec3> TrailingEdgePolylineOf(const WingModel& w, int n) {
+	std::vector<Vec3> out;
+	for (int i = 0; i <= n; ++i) {
+		const double eta = static_cast<double>(i) / n;
+		Mat p = w.planform().AirfoilCoordsToXyz(eta, Mat::FromRows({{1.0, 0.0}}));
+		out.push_back({p(0, 0), p(0, 1), p(0, 2)});
+	}
+	return out;
+}
+
+// The adjoint's cost on a case, and the derivatives' size.
+void AdjointTiming(const char* name, const tripanel::Body& body, const Vec3& stream, const galerkin::Options& o) {
+	galerkin::Result fwd;
+	const auto t0 = std::chrono::steady_clock::now();
+	galerkin::Sensitivity S = galerkin::Adjoint({body}, stream, o, &fwd);
+	const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	double max_d = 0.0;
+	for (const Vec3& g : S.d_vertex[2][0]) max_d = std::max(max_d, Length(g));
+	std::printf("\n%s: %d unknowns, %s; forward %.1f s (influence %.1f, solve %.1f); adjoint: loads %.2f s, %zu transposed solves %.1f s (%d it), pair loop %.1f s; total %.1f s = %.1f forward solves; %zu functionals; max |dCFz/dx| %.3g\n",
+		name, fwd.unknowns, fwd.solution.direct ? "LU" : "GMRES", S.seconds_forward, fwd.seconds_influence, fwd.seconds_solve, S.seconds_post, S.names.size(), S.seconds_adjoint_solve, S.adjoint_iterations, S.seconds_pair_loop,
+		total, total / std::max(S.seconds_forward, 1e-9), S.names.size(), max_d);
+	for (size_t f = 0; f < S.names.size(); ++f) std::printf("  %-8s %+.6f\n", S.names[f].c_str(), S.values[f]);
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
 	setvbuf(stdout, nullptr, _IONBF, 0);
-	bool use_machline = true, drone = true, hershey = true, sphere = true;
+	bool use_machline = true, drone = true, hershey = true, sphere = true, adjoint = false;
 	int levels = 4;
 	for (int i = 1; i < argc; ++i) {
 		const std::string a = argv[i];
 		if (a == "--no-machline") use_machline = false;
 		else if (a == "--no-sphere") sphere = false;
+		else if (a == "--adjoint") { adjoint = true; sphere = false; hershey = false; drone = false; }
 		else if (a == "--no-drone") drone = false;
 		else if (a == "--no-hershey") hershey = false;
 		else if (a == "--levels" && i + 1 < argc) levels = std::atoi(argv[++i]);
@@ -369,6 +428,134 @@ int main(int argc, char** argv) {
 			RunWingCase(MakeWingCase(*w, "my_drone wing (project grid)"), 4.0, machline, dir, 2);
 			w->mesh.stations = 44; w->mesh.around = 70;
 			RunWingCase(MakeWingCase(*w, "my_drone wing (44 x 70)"), 4.0, machline, dir, 3, true);
+		}
+	}
+
+	// ---- 4. the adjoint (step 6) ----
+	if (adjoint) {
+		std::printf("\nADJOINT: cost and a comparison with MachLine's adjoint-dev\n");
+		const double a4 = 4.0 * kPi / 180.0;
+		const Vec3 stream{std::cos(a4), 0.0, std::sin(a4)};
+		// (a) the trapezoid wing of the checks, 20 x 48 tip to tip.
+		{
+			PlanformSpec ps;
+			WingModel w0(ps, "Wing");
+			w0.AddSection(Airfoil::Naca4("0012"), 0.0);
+			w0.AddSection(Airfoil::Naca4("0012"), 1.0);
+			w0.mesh.stations = 20; w0.mesh.around = 48; w0.mesh.refine = false;
+			WingModelSpec spec = w0.Serialize();
+			spec.symmetric = true;
+			WingModel w(spec);
+			w.mesh = w0.mesh;
+			tripanel::Body body;
+			body.name = "Wing";
+			body.mesh = w.BuildMeshes(0.01)[0].mesh;
+			std::vector<Vec3> te = TrailingEdgePolylineOf(w0, 400), te_port = te;
+			for (Vec3& p : te_port) p.y = -p.y;
+			body.trailing_edges = {te, te_port};
+			body.trailing_edge_tolerance = 1e-5;
+			galerkin::Options o;
+			o.base.reference_area = w.planform().PlanformArea();
+			AdjointTiming("trapezoid wing 20 x 48, tip to tip", body, stream, o);
+		}
+		// (b) my_drone's 44 x 70 wing as the half with its image.
+		if (fs::exists("C:\\Users\\Matt\\devel_1\\aerotelic\\ue\\Projects\\my_drone.yaml")) {
+			std::string note;
+			std::unique_ptr<WingModel> w = ProjectWing("C:\\Users\\Matt\\devel_1\\aerotelic\\ue\\Projects\\my_drone.yaml", "Wing", note);
+			if (w) {
+				w->mesh.refine = false;
+				w->mesh.stations = 44; w->mesh.around = 70;
+				WingCase c = MakeWingCase(*w, "my_drone wing (44 x 70)");
+				tripanel::Body body;
+				body.name = c.name;
+				body.mesh = c.mesh;
+				body.trailing_edges = c.te;
+				body.trailing_edge_tolerance = 1e-5;
+				galerkin::Options o;
+				o.base.reference_area = c.area;
+				o.base.symmetry_y = 0.0;
+				AdjointTiming("my_drone wing 44 x 70, half with its image", body, stream, o);
+			}
+		}
+		// (c) against MachLine's adjoint-dev on the coarse full wing of wing_chain_check.
+		{
+			const char* env = std::getenv("AEROTELIC_MACHLINE_ADJOINT");
+			const std::string adj_exe = env ? env : "C:\\Users\\Matt\\devel_1\\machline_spike\\MachLine_adjoint\\machline_adj.exe";
+			if (!fs::exists(adj_exe)) std::printf("\nMachLine adjoint-dev not found at %s: comparison skipped\n", adj_exe.c_str());
+			else {
+				PlanformSpec ps;
+				ps.type = "standard"; ps.semi_span = 3.0; ps.root_chord = 1.0; ps.tip_chord = 0.45; ps.sweep_angle = 8.0; ps.sweep_fraction = 0.25;
+				ps.twist_curve.degree = 2;
+				ps.twist_curve.poles = Mat::FromRows({{0.0, 1.5}, {0.5, 0.5}, {1.0, -2.0}});
+				ps.dihedral_curve.degree = 1;
+				ps.dihedral_curve.poles = Mat::FromRows({{0.0, 0.0}, {1.0, 0.0}});
+				WingModel w0(ps, "Wing");
+				w0.AddSection(Airfoil::Naca4("2412"), 0.0);
+				w0.AddSection(Airfoil::Naca4("0012"), 1.0);
+				w0.mesh.stations = 9; w0.mesh.around = 22; w0.mesh.refine = false;
+				WingModelSpec spec = w0.Serialize();
+				spec.symmetric = true;
+				WingModel w(spec);
+				w.mesh = w0.mesh;
+				// The aero copy's trailing-edge polylines pass through the mesh's own
+				// vertices: a sampled polyline misses a twisted wing's curved
+				// trailing edge by a millimetre and matches no edge.
+				const WingCase c = MakeWingCase(w, "coarse full wing");
+				tripanel::Body body;
+				body.name = "Wing";
+				body.mesh = c.mesh;
+				body.trailing_edges = c.te;
+				body.trailing_edge_tolerance = 1e-5;
+				galerkin::Options o;
+				o.base.reference_area = 1.0;   // MachLine's "area": 1
+				galerkin::Result fwd;
+				galerkin::Sensitivity S = galerkin::Adjoint({body}, stream, o, &fwd);
+				const TriMesh& m = fwd.solution.bodies[0].mesh;
+				std::printf("\ncoarse full wing: %zu vertices, %zu triangles, %d unknowns, %d wake edges; Galerkin CFz %.5f, wake lift %.5f (adjoint %.1f s)\n", m.vertices.size(), m.triangles.size(), fwd.unknowns, fwd.solution.bodies[0].wake_edges, S.values[2], fwd.solution.lift_from_wake.value_or(0.0), S.seconds_post + S.seconds_adjoint_solve + S.seconds_pair_loop);
+				// MachLine on the same mesh (its own wake, dirichlet-source-free: the adjoint's requirement).
+				WritePolydata(m, dir / "adjwing.vtk");
+				{
+					std::ofstream f(dir / "input_adjwing.json");
+					char buf[256];
+					std::snprintf(buf, sizeof buf, "%.12g, 0, %.12g", stream.x, stream.z);
+					f << "{\n  \"flow\": { \"freestream_velocity\": [" << buf << "] },\n";
+					f << "  \"geometry\": {\n    \"file\": \"adjwing.vtk\",\n    \"singularity_order\": \"lower\",\n";
+					f << "    \"adjoint_sensitivities\": { \"calc_adjoint\": true },\n";
+					f << "    \"wake_model\": { \"wake_present\": true, \"append_wake\": true, \"wake_shedding_angle\": 120, \"trefftz_distance\": 20.0, \"N_panels\": 1 },\n";
+					f << "    \"reference\": { \"area\": 1.0, \"length\": 1.0, \"CG\": [0, 0, 0] }\n  },\n";
+					f << "  \"solver\": { \"formulation\": \"dirichlet-source-free\", \"matrix_solver\": \"GMRES\", \"control_point_offset\": 1.1e-05, \"run_checks\": false },\n";
+					f << "  \"post_processing\": { \"pressure_rules\": { \"incompressible\": true } },\n";
+					f << "  \"output\": { \"verbose\": true, \"body_file\": \"result_adjwing.vtk\", \"report_file\": \"report_adjwing.json\" }\n}\n";
+				}
+				const auto t0 = std::chrono::steady_clock::now();
+				const std::string cmd = "cd /d \"" + dir.string() + "\" && \"" + adj_exe + "\" input_adjwing.json > log_adjwing.txt 2>&1";
+				std::system(cmd.c_str());
+				const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+				const std::string log = ReadAll(dir / "log_adjwing.txt");
+				if (log.find("MachLine exited successfully") == std::string::npos) std::printf("MachLine adjoint failed (log_adjwing.txt in %s)\n", dir.string().c_str());
+				else {
+					const std::string rep = ReadAll(dir / "report_adjwing.json");
+					const size_t tf = rep.find("\"total_forces\"");
+					const double Cz = JsonNumber(rep, "Cz", tf);
+					std::string err;
+					std::vector<Vec3> dCz = ReadPointVectors(dir / "result_adjwing.vtk", "CFz_sensitivity_adjoint", m.vertices.size(), err);
+					if (dCz.empty()) std::printf("MachLine adjoint: %s\n", err.c_str());
+					else {
+						double ss_ours = 0.0, ss_theirs = 0.0, ss_diff = 0.0, dot = 0.0;
+						for (size_t v = 0; v < m.vertices.size(); ++v) {
+							const Vec3& a = S.d_vertex[2][0][v];
+							const Vec3& b = dCz[v];
+							ss_ours += LengthSq(a); ss_theirs += LengthSq(b); ss_diff += LengthSq(a - b); dot += Dot(a, b);
+						}
+						std::printf("MachLine adjoint-dev: Cz %.5f, %.1f s; per-vertex dCFz/dx: rms Galerkin %.4g, MachLine %.4g, rms difference %.4g (%.1f%% of MachLine's), correlation %.4f\n",
+							Cz, secs, std::sqrt(ss_ours / m.vertices.size()), std::sqrt(ss_theirs / m.vertices.size()), std::sqrt(ss_diff / m.vertices.size()), 100.0 * std::sqrt(ss_diff / ss_theirs), dot / std::sqrt(ss_ours * ss_theirs));
+						// The derivative summed over the vertices of each spanwise band (a crude dCz/d(span) comparison).
+						double dz_ours = 0.0, dz_theirs = 0.0;
+						for (size_t v = 0; v < m.vertices.size(); ++v) { dz_ours += S.d_vertex[2][0][v].z; dz_theirs += dCz[v].z; }
+						std::printf("  sum over vertices of dCFz/dz (a rigid lift of the whole wing: both should be ~0): %.3g vs %.3g\n", dz_ours, dz_theirs);
+					}
+				}
+			}
 		}
 	}
 	return 0;
