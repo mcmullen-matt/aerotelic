@@ -107,18 +107,31 @@ int32 UAerotelicGradientCommandlet::Main(const FString& Params)
 	FParse::Value(*Params, TEXT("Optimization="), OptPath);
 	FParse::Value(*Params, TEXT("GradientProject="), Project);
 	FParse::Value(*Params, TEXT("Out="), OutDir);
-	FParse::Value(*Params, TEXT("Entities="), EntitiesArg);
-	FParse::Value(*Params, TEXT("MomentReference="), MomentArg);
+	// Comma-separated values: FParse::Value stops at a separator unless told not to.
+	FParse::Value(*Params, TEXT("Entities="), EntitiesArg, /*bShouldStopOnSeparator*/ false);
+	FParse::Value(*Params, TEXT("MomentReference="), MomentArg, /*bShouldStopOnSeparator*/ false);
+	// Doubles by hand: FParse::Value's double overload read "32.992235" as 32.
+	auto ParseDouble = [&](const TCHAR* Key, double& Out)
+	{
+		FString Text;
+		if (FParse::Value(*Params, Key, Text, false) && !Text.IsEmpty()) Out = FCString::Atod(*Text);
+	};
 	double Alpha = 4.0, Beta = 0.0, WakeChords = 20.0, ReferenceArea = 0.0, ReferenceLength = 0.0;
-	FParse::Value(*Params, TEXT("Alpha="), Alpha);
-	FParse::Value(*Params, TEXT("Beta="), Beta);
-	FParse::Value(*Params, TEXT("WakeChords="), WakeChords);
+	ParseDouble(TEXT("Alpha="), Alpha);
+	ParseDouble(TEXT("Beta="), Beta);
+	ParseDouble(TEXT("WakeChords="), WakeChords);
 	// The references held FIXED across an optimisation's evaluations (the
 	// driver passes the baseline's): the coefficients are then the forces per
 	// dynamic pressure over one constant area, which is what the gradient
 	// rows differentiate; left at 0 the project's own references are taken.
-	FParse::Value(*Params, TEXT("ReferenceArea="), ReferenceArea);
-	FParse::Value(*Params, TEXT("ReferenceLength="), ReferenceLength);
+	ParseDouble(TEXT("ReferenceArea="), ReferenceArea);
+	ParseDouble(TEXT("ReferenceLength="), ReferenceLength);
+	// The DIMENSIONAL functionals (Matt, 2026-12-23: a lift constraint in
+	// newtons, a pitching moment about the centre of gravity, no trim): the
+	// equivalent airspeed (m/s) and the density (kg/m^3, sea level) give q.
+	double Speed = 0.0, Density = 1.225;
+	ParseDouble(TEXT("Speed="), Speed);
+	ParseDouble(TEXT("Density="), Density);
 	const bool bNoFuse = FParse::Param(*Params, TEXT("NoFuse"));
 	if (OutDir.IsEmpty() || (OptPath.IsEmpty() && Project.IsEmpty()))
 	{
@@ -212,13 +225,36 @@ int32 UAerotelicGradientCommandlet::Main(const FString& Params)
 	AerotelicAeroTrim::DefaultReferences(Entities, Setup.ReferenceArea, Setup.ReferenceLength);
 	if (ReferenceArea > 0.0) Setup.ReferenceArea = ReferenceArea;
 	if (ReferenceLength > 0.0) Setup.ReferenceLength = ReferenceLength;
+	// The mass report of the chosen entities: the weight the lift must carry
+	// and the centre of gravity the pitching moment is taken about
+	// (-MomentReference=cg). Reported every time so a run can watch both
+	// drift with the design (they are held across a run by the driver).
 	aerotelic::Vec3 MomentRef{ 0.0, 0.0, 0.0 };
-	if (!MomentArg.IsEmpty())
 	{
-		TArray<FString> Parts;
-		MomentArg.ParseIntoArray(Parts, TEXT(","), true);
-		if (Parts.Num() == 3) MomentRef = { FCString::Atod(*Parts[0]), FCString::Atod(*Parts[1]), FCString::Atod(*Parts[2]) };
-		else return Finish(1, TEXT("-MomentReference= takes x,y,z"));
+		double MassKg = 0.0;
+		aerotelic::Vec3 Centre{ 0.0, 0.0, 0.0 };
+		FString MassText;
+		// Weighed once each: a boolean result stands for its operands, which
+		// are in the list themselves (the mass report takes the list as given).
+		TArray<AAerotelicEntityActor*> ForMass;
+		for (AAerotelicEntityActor* E : Entities) if (E->GetEntityType() != EntityType::Boolean) ForMass.Add(E);
+		const bool bHasMass = AerotelicAeroTrim::MassAndCentre(ForMass, Doc->GetUnits(), MassKg, Centre, MassText);
+		Result->SetStringField(TEXT("mass_text"), MassText);
+		Result->SetNumberField(TEXT("mass_kg"), MassKg);
+		Result->SetNumberField(TEXT("weight_n"), MassKg * 9.80665);
+		Result->SetArrayField(TEXT("mass_centre"), NumberArray({ Centre.x, Centre.y, Centre.z }));
+		if (MomentArg.Equals(TEXT("cg"), ESearchCase::IgnoreCase))
+		{
+			if (!bHasMass) return Finish(1, TEXT("-MomentReference=cg: the chosen entities have no mass"));
+			MomentRef = Centre;
+		}
+		else if (!MomentArg.IsEmpty())
+		{
+			TArray<FString> Parts;
+			MomentArg.ParseIntoArray(Parts, TEXT(","), true);
+			if (Parts.Num() == 3) MomentRef = { FCString::Atod(*Parts[0]), FCString::Atod(*Parts[1]), FCString::Atod(*Parts[2]) };
+			else return Finish(1, TEXT("-MomentReference= takes x,y,z or cg"));
+		}
 	}
 	Result->SetNumberField(TEXT("reference_area"), Setup.ReferenceArea);
 	Result->SetNumberField(TEXT("reference_length"), Setup.ReferenceLength);
@@ -282,6 +318,18 @@ int32 UAerotelicGradientCommandlet::Main(const FString& Params)
 	// ---- the geometry chain: per wing piece its planform Jacobian, placed ----
 	const int32 NV = static_cast<int32>(Variables.size());
 	const int32 NP = C->GradientPieces.Num();
+	// A wing the case does not panel (left out by -Entities=) has no column.
+	for (FVariable& X : Variables)
+	{
+		if (!X.bSupported) continue;
+		bool bPaneled = false;
+		for (int32 p = 0; p < NP; ++p)
+		{
+			const AerotelicAeroTrim::FGradientPiece& Piece = C->GradientPieces[p];
+			if (Piece.bWing && Piece.Entity.IsValid() && std::string(TCHAR_TO_UTF8(*Piece.Entity->EntityName)) == X.Entity) bPaneled = true;
+		}
+		if (!bPaneled) { X.bSupported = false; X.Reason = TEXT("its wing is not among the paneled entities"); }
+	}
 	// d(placed vertices of piece)/d(variable), empty where the piece does not depend on it.
 	std::vector<std::vector<std::vector<aerotelic::Vec3>>> DPiece(NP, std::vector<std::vector<aerotelic::Vec3>>(NV));
 	const double TGeom0 = FPlatformTime::Seconds();
@@ -431,6 +479,32 @@ int32 UAerotelicGradientCommandlet::Main(const FString& Params)
 	Row = Combine(C->Stream, iMx, iMy, iMz, 1.0 / Chord, V); AddFunctional(TEXT("C_roll"), V, Row, TEXT("rolling moment about the stream, per reference length"));
 	Row = Combine(C->SideDir, iMx, iMy, iMz, 1.0 / Chord, V); AddFunctional(TEXT("Cm"), V, Row, TEXT("pitching moment about the moment reference, per reference length"));
 	Row = Combine(C->LiftDir, iMx, iMy, iMz, 1.0 / Chord, V); AddFunctional(TEXT("Cn"), V, Row, TEXT("yawing moment, per reference length"));
+	// Dimensional, with -Speed=: q = rho V^2 / 2 (SI), the solve's reference
+	// area and length in SI. The coefficients' denominators are constants
+	// of the run, so these rows are the coefficient rows scaled.
+	if (Speed > 0.0)
+	{
+		const double k = Doc->GetUnits().LengthToSI();
+		const double q = 0.5 * Density * Speed * Speed;
+		const double Sref = Setup.ReferenceArea * k * k, Lref = Setup.ReferenceLength * k;
+		Result->SetNumberField(TEXT("speed_mps"), Speed);
+		Result->SetNumberField(TEXT("density"), Density);
+		Result->SetNumberField(TEXT("q_pa"), q);
+		Result->SetNumberField(TEXT("reference_area_si"), Sref);
+		Result->SetNumberField(TEXT("reference_length_si"), Lref);
+		auto Scaled = [&](const aerotelic::Vec3& Dir, int32 ix, int32 iy, int32 iz, double Factor, const FString& Name, const FString& What)
+		{
+			double Val = 0.0;
+			std::vector<double> R = Combine(Dir, ix, iy, iz, Factor, Val);
+			AddFunctional(Name, Val, R, What);
+		};
+		Scaled(C->LiftDir, iFx, iFy, iFz, q * Sref, TEXT("Lift_N"), TEXT("lift from the pressures, newtons"));
+		Scaled(C->Stream, iFx, iFy, iFz, q * Sref, TEXT("Drag_pressure_N"), TEXT("pressure drag along the stream, newtons"));
+		Scaled(C->SideDir, iMx, iMy, iMz, q * Sref, TEXT("My_Nm"), TEXT("pitching moment about the moment reference (the centre of gravity with -MomentReference=cg), newton metres, nose up positive"));
+		const int32 iW = IndexOf("CL_wake"), iD = IndexOf("CDi_trefftz");
+		if (iW >= 0) { std::vector<double> R(NV); for (int32 v = 0; v < NV; ++v) R[v] = Grad[iW][v] * q * Sref; AddFunctional(TEXT("Lift_wake_N"), S.values[iW] * q * Sref, R, TEXT("lift from the shed circulation, newtons")); }
+		if (iD >= 0) { std::vector<double> R(NV); for (int32 v = 0; v < NV; ++v) R[v] = Grad[iD][v] * q * Sref; AddFunctional(TEXT("Drag_induced_N"), S.values[iD] * q * Sref, R, TEXT("Trefftz-plane induced drag, newtons")); }
+	}
 	Result->SetArrayField(TEXT("functionals"), Functionals);
 
 	TArray<TSharedPtr<FJsonValue>> Vars;

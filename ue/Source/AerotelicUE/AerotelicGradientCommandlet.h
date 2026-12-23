@@ -26,7 +26,15 @@
 //   -run=AerotelicGradient -Optimization=<optimization .yaml> -Out=<directory>
 //        [-GradientProject=<project .yaml>] [-Alpha=4] [-Beta=0] [-WakeChords=20]
 //        [-Entities=Wing,Fuselage] [-MomentReference=x,y,z] [-NoFuse]
-//        [-ReferenceArea=S] [-ReferenceLength=L]
+//        [-ReferenceArea=S] [-ReferenceLength=L] [-Speed=V_eas] [-Density=1.225]
+//
+// -MomentReference=cg takes the moment about the chosen entities' centre of
+// gravity (the mass report); mass_kg, weight_n and the centre are reported
+// every time. With -Speed= the DIMENSIONAL functionals are added (Matt's
+// formulation, 2026-12-23: a lift constraint in newtons, a pitching-moment
+// band about the centre of gravity, no trim): Lift_N, Lift_wake_N,
+// Drag_pressure_N, Drag_induced_N, My_Nm at q = rho V^2 / 2 over the run's
+// fixed reference area and length, each with its gradient row.
 //
 // The references: by default the project's own (the wings' planform area,
 // the largest wing's root chord), which a planform variable CHANGES, so

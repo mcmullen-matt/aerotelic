@@ -118,6 +118,9 @@ class Driver:
             cmd.append("-Entities=" + self.args.entities)
         if self.args.moment_reference:
             cmd.append("-MomentReference=" + self.args.moment_reference)
+        if self.args.speed > 0.0:
+            cmd.append("-Speed=%.17g" % self.args.speed)
+            cmd.append("-Density=%.17g" % self.args.density)
         if self.args.no_fuse:
             cmd.append("-NoFuse")
         t0 = time.time()
@@ -155,6 +158,15 @@ class Driver:
         if self.reference_length <= 0.0:
             self.reference_length = float(res.get("reference_length", 0.0))
         log("references held at S_ref %.6g, L_ref %.6g (wake %g lengths)" % (self.reference_area, self.reference_length, self.args.wake_chords))
+        # The centre of gravity likewise: the baseline's, numerically, for
+        # every later evaluation (the mass report moves with the planform and
+        # nothing differentiates it; the drift is logged per evaluation).
+        if self.args.moment_reference.lower() == "cg":
+            c = res.get("mass_centre") or [0.0, 0.0, 0.0]
+            self.args.moment_reference = "%.17g,%.17g,%.17g" % tuple(c)
+            log("moment reference held at the baseline's centre of gravity (%.4f, %.4f, %.4f); mass %.3f kg, weight %.2f N" % (c[0], c[1], c[2], res.get("mass_kg", 0.0), res.get("weight_n", 0.0)))
+        if "q_pa" in res:
+            log("q = %.1f Pa at %.2f m/s EAS; S_ref %.4f m^2" % (res["q_pa"], res.get("speed_mps", 0.0), res.get("reference_area_si", 0.0)))
         names = [f["name"] for f in res["functionals"]]
         log("functionals: " + ", ".join(names))
         for v in self.variables:
@@ -162,7 +174,11 @@ class Driver:
             why = "" if v.get("supported") else "  (" + v.get("reason", "") + ")"
             val = v.get("value", float("nan"))
             log("  %s %-60s value %s%s" % (tag, v["path"], ("%.6g" % val) if isinstance(val, (int, float)) else "-", why))
-        self.active = [i for i, v in enumerate(self.variables) if v.get("supported") and v.get("active", True)]
+        held = set(self.args.hold or [])
+        self.active = [i for i, v in enumerate(self.variables) if v.get("supported") and v.get("active", True) and v["path"] not in held]
+        for p in held:
+            if not any(v["path"] == p for v in self.variables):
+                raise SystemExit("--hold %s: not a variable of the file" % p)
         if not self.active:
             raise SystemExit("no active wing planform variable in the file: nothing to optimise")
         self.lo = [self.variables[i].get("min", -1e300) for i in self.active]
@@ -313,10 +329,13 @@ def main():
     ap.add_argument("--beta", type=float, default=0.0)
     ap.add_argument("--wake-chords", type=float, default=20.0)
     ap.add_argument("--entities", default="", help="comma-separated entity names (default: every panelable entity)")
-    ap.add_argument("--moment-reference", default="", help="x,y,z in project units (default the origin)")
+    ap.add_argument("--moment-reference", default="", help="x,y,z in project units, or 'cg' = the mass report's centre of gravity, held at the baseline's across the run (default the origin)")
+    ap.add_argument("--speed", type=float, default=0.0, help="equivalent airspeed, m/s: adds the dimensional functionals Lift_N, Lift_wake_N, Drag_pressure_N, Drag_induced_N, My_Nm")
+    ap.add_argument("--density", type=float, default=1.225, help="kg/m^3 for q (default sea level)")
     ap.add_argument("--no-fuse", action="store_true")
     ap.add_argument("--reference-area", type=float, default=0.0, help="S_ref held for every evaluation (default: the baseline's own)")
     ap.add_argument("--reference-length", type=float, default=0.0, help="L_ref held for every evaluation (default: the baseline's own)")
+    ap.add_argument("--hold", action="append", help="a variable path of the file to hold at the project's value for this run; repeatable")
     ap.add_argument("--max-iter", type=int, default=20)
     ap.add_argument("--ftol", type=float, default=1e-6)
     ap.add_argument("--fd-check", default="", help="a variable path (or its index among the active ones): compare the adjoint with central differences and stop")
