@@ -31,11 +31,25 @@ struct MeshCutStats {
 	int new_vertices = 0;       // crossing points added
 };
 
+// Where an output vertex came from (2026-12-23, for the adjoint's chain
+// rule through the cut): the input vertices keep their indices and come
+// first; a crossing point of an edge (a, b) is v_a + t (v_b - v_a) with
+// t = d_a / (d_a - d_b), d the signed distances to the plane. With several
+// planes a crossing's a, b may themselves be crossings (higher indices than
+// their endpoints never happen the other way), so a consumer walking the
+// records from the highest index down composes the chain.
+struct MeshCutVertexSource {
+	int a = -1, b = -1;     // a == b: the input vertex a; a != b: the crossing of the edge (a, b)
+	double t = 0.0;
+	bool snapped = false;   // an input vertex moved onto the plane (its normal coordinate is then fixed)
+};
+
 // `parent`, when given, receives the index of the input triangle each
 // output triangle came from (a per-face quantity of the input -- a pressure
-// from a flow solution -- is carried through it).
+// from a flow solution -- is carried through it); `vertex_source` the
+// records above, one per output vertex.
 TriMesh CutMeshByPlanes(const TriMesh& mesh, const std::vector<Plane>& planes, double tol,
-	std::vector<int>* parent = nullptr, MeshCutStats* stats = nullptr);
+	std::vector<int>* parent = nullptr, MeshCutStats* stats = nullptr, std::vector<MeshCutVertexSource>* vertex_source = nullptr);
 
 // The loops on plane `p` of a mesh cut by it (vertices within `tol` of the
 // plane count as on it): each a closed chain of vertex ids, every

@@ -52,6 +52,25 @@ struct WingMeshJacobian {
 WingMeshJacobian WingMeshSensitivity(const WingModel& wing, const std::vector<std::string>& parameters, double tolerance,
 	double s_min = 0.0, double s_max = 1.0);
 
+// The same Jacobian for the AERO COPY (2026-12-23: the mesh the panel
+// method and its adjoint take, WingModel::BuildAeroMesh with its loft grid):
+// the explicit loft over the loft's stations, the sealed section with any
+// deflected flap's kink, tip to tip when the wing is symmetric, with the
+// derived root section and the root bay where the dihedral tilts the root.
+// Every starboard ring vertex is the planform's placement of the frozen 2-D
+// section point AeroSection2DFunction(u, v), evaluated in duals; a root-bay
+// vertex is the frozen blend (1 - u/b) a(v) + (u/b) e(v) of the derived
+// section a (the placement at u = 0 with y dropped) and the section e at
+// the bay's end b (b itself frozen: it is a scan's station); a port vertex
+// is its starboard source's row with y negated; a vertex snapped onto the
+// symmetry plane keeps dy = 0. `mesh` is the aero copy itself (with
+// `trailing_edges` as BuildAeroMesh hands them), so the application solves
+// on the very vertices this differentiates. Not differentiated (noted): a
+// deflected flap's cut moving with the chord; the double trapezoid's kink
+// station is handled as in WingMeshSensitivity.
+WingMeshJacobian WingAeroMeshSensitivity(const WingModel& wing, const std::vector<std::string>& parameters, double tolerance,
+	std::vector<std::vector<Vec3>>* trailing_edges = nullptr, double hinge_blend = 0.05);
+
 // The same path grammar on a PlanformSpec: read, and add `delta` (for the
 // finite-difference checks and an optimiser's trial points). False on an
 // unknown path.

@@ -311,9 +311,12 @@ namespace AerotelicAeroTrim
 				aerotelic::NamedMesh Aero;
 				std::vector<std::vector<aerotelic::Vec3>> Te;
 				std::vector<std::string> Notes;
+				aerotelic::AeroLoftInfo LoftInfo;
 				try
 				{
-					Aero = W->BuildAeroMesh(E->DisplayTolerance(), &Te, &Notes);
+					// With the gradient's records the aero copy is the explicit
+					// loft with its grid (WingAeroMeshSensitivity's mesh).
+					Aero = W->BuildAeroMesh(E->DisplayTolerance(), &Te, &Notes, 0.05, Setup.bGradient ? &LoftInfo : nullptr);
 				}
 				catch (...)
 				{
@@ -331,6 +334,17 @@ namespace AerotelicAeroTrim
 				P.Body.mesh = Aero.mesh;
 				AerotelicMeshing::PlaceMesh(P.Body.mesh, Transform);
 				if (Reflect != nullptr) Reflect->ReflectMesh(P.Body.mesh);
+				if (Setup.bGradient)
+				{
+					FGradientPiece G;
+					G.Entity = E;
+					G.bMirror = L.bMirror;
+					G.bWing = true;
+					G.Transform = Transform;
+					G.ModelMesh = Aero.mesh;
+					G.PlacedMesh = P.Body.mesh;
+					C->GradientPieces.Add(MoveTemp(G));
+				}
 				for (const std::vector<aerotelic::Vec3>& Line : Te) P.Body.trailing_edges.push_back(PlacePoints(Line, Transform, Reflect));
 				// The span axis and the quarter-chord root and tip, for the loading cuts.
 				FVector Axis = Transform.TransformVectorNoScale(FVector(0, 1, 0)).GetSafeNormal();
@@ -375,11 +389,22 @@ namespace AerotelicAeroTrim
 					}
 					P.Share.Triangles = static_cast<int32>(P.Body.mesh.triangles.size());
 					P.Bounds = BoundsOf(P.Body.mesh);
+					if (Setup.bGradient)
+					{
+						FGradientPiece G;
+						G.Entity = E;
+						G.bMirror = L.bMirror;
+						G.bWing = false;
+						G.Transform = Transform;
+						G.PlacedMesh = P.Body.mesh;
+						C->GradientPieces.Add(MoveTemp(G));
+					}
 					Pieces.Add(MoveTemp(P));
 				}
 			}
 		}
 		if (Pieces.Num() == 0) throw std::runtime_error("none of the chosen bodies has a mesh to panel");
+		check(!Setup.bGradient || C->GradientPieces.Num() == Pieces.Num());
 
 		// ---- the mesh check ----
 		aerotelic::Box3 All;
@@ -418,6 +443,12 @@ namespace AerotelicAeroTrim
 			{
 				FPiece& P = Pieces[Members[0]];
 				P.Share.Body = static_cast<int32>(C->Bodies.size());
+				if (Setup.bGradient)
+				{
+					C->GradientPieces[Members[0]].Body = P.Share.Body;
+					C->GradientBodyPieces.push_back({ Members[0] });
+					C->GradientFuses.emplace_back();
+				}
 				C->Owner.push_back(std::vector<int32>(P.Body.mesh.triangles.size(), C->Shares.Num()));
 				C->Shares.Add(P.Share);
 				C->Bodies.push_back(P.Body);
@@ -434,11 +465,17 @@ namespace AerotelicAeroTrim
 			FString Label = Pieces[Members[0]].Share.Name;
 			bool bOk = true;
 			FString Why;
+			std::vector<FGradientFuseStep> Steps;
 			for (int32 k = 1; k < Members.Num() && bOk; ++k)
 			{
+				FGradientFuseStep Step;
+				Step.Piece = Members[k];
+				aerotelic::MeshBooleanProvenance* Prov = Setup.bGradient ? &Step.Provenance : nullptr;
 				try
 				{
-					Fused = aerotelic::MeshBoolean(Fused, Pieces[Members[k]].Body.mesh, aerotelic::MeshBooleanOp::Fuse);
+					aerotelic::TriMesh Result = aerotelic::MeshBoolean(Fused, Pieces[Members[k]].Body.mesh, aerotelic::MeshBooleanOp::Fuse, nullptr, {}, nullptr, Prov);
+					if (Setup.bGradient) { Step.A = std::move(Fused); Step.B = Pieces[Members[k]].Body.mesh; Steps.push_back(std::move(Step)); }
+					Fused = std::move(Result);
 					Label += TEXT(" + ") + Pieces[Members[k]].Share.Name;
 				}
 				catch (const aerotelic::MeshBooleanError& E)
@@ -452,7 +489,10 @@ namespace AerotelicAeroTrim
 					{
 						aerotelic::TriMesh Nudged = Pieces[Members[k]].Body.mesh;
 						Nudged.Translate(Shift);
-						Fused = aerotelic::MeshBoolean(Fused, Nudged, aerotelic::MeshBooleanOp::Fuse);
+						Step.Provenance = aerotelic::MeshBooleanProvenance{};
+						aerotelic::TriMesh Result = aerotelic::MeshBoolean(Fused, Nudged, aerotelic::MeshBooleanOp::Fuse, nullptr, {}, nullptr, Prov);
+						if (Setup.bGradient) { Step.A = std::move(Fused); Step.B = Nudged; Step.bNudged = true; Steps.push_back(std::move(Step)); }
+						Fused = std::move(Result);
 						Label += TEXT(" + ") + Pieces[Members[k]].Share.Name;
 						C->Notes.Add(FString::Printf(TEXT("%s touched %s exactly (%s) and was fused nudged by %.2g %s"), *Pieces[Members[k]].Share.Name, *Label, UTF8_TO_TCHAR(E.what()), Eps, *LengthUnitName()));
 					}
@@ -475,11 +515,24 @@ namespace AerotelicAeroTrim
 				{
 					FPiece& P = Pieces[m];
 					P.Share.Body = static_cast<int32>(C->Bodies.size());
+					if (Setup.bGradient)
+					{
+						C->GradientPieces[m].Body = P.Share.Body;
+						C->GradientBodyPieces.push_back({ m });
+						C->GradientFuses.emplace_back();
+					}
 					C->Owner.push_back(std::vector<int32>(P.Body.mesh.triangles.size(), C->Shares.Num()));
 					C->Shares.Add(P.Share);
 					C->Bodies.push_back(P.Body);
 				}
 				continue;
+			}
+			if (Setup.bGradient)
+			{
+				std::vector<int32> BodyPieces;
+				for (int32 m : Members) { C->GradientPieces[m].Body = static_cast<int32>(C->Bodies.size()); BodyPieces.push_back(m); }
+				C->GradientBodyPieces.push_back(std::move(BodyPieces));
+				C->GradientFuses.push_back(std::move(Steps));
 			}
 			// Who owns each fused triangle: the member whose surface its
 			// centroid lies on (the pieces of a cut triangle lie on the

@@ -14,6 +14,7 @@
 // geometry reads.
 
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -462,6 +463,16 @@ using WingBodyStructurePlan = BodyStructurePlan;
 // is fine for interactive construction but loses section edits on
 // serialize -- this is what closes that gap (also used to carry
 // PropellerModel's blade through its own Serialize()).
+// What the aero copy's explicit loft was made of (WingModel::BuildAeroMesh
+// with `info`): the frozen grid the sensitivity analysis re-evaluates
+// (wing_sensitivity.hpp, WingAeroMeshSensitivity).
+struct AeroLoftInfo {
+	LoftRings rings;                 // every station's vertices and their airfoil parameters (the starboard half)
+	double bay_end = 0.0;            // a symmetric wing with dihedral at the root: the root bay runs from the derived section to this eta (0: no bay)
+	int n_starboard = 0;             // vertices before the port half's reflection was appended (all of them when not symmetric)
+	std::vector<int> port_source;    // per vertex >= n_starboard: the starboard vertex it reflects
+};
+
 struct WingModelSpec {
 	std::string name = "Wing";
 	PlanformSpec planform;
@@ -621,7 +632,24 @@ public:
 	// trailing edge as polylines (model coordinates, one per half) for the
 	// wake; `notes` any deflection clamp. WITHOUT flaps the aero copy is
 	// BuildMeshes()' own "Main" -- the very triangles the viewport shows.
-	NamedMesh BuildAeroMesh(double tolerance, std::vector<std::vector<Vec3>>* trailing_edges = nullptr, std::vector<std::string>* notes = nullptr, double hinge_blend = 0.05) const;
+	// `info`, when given, receives the loft's frozen grid (the rings with
+	// their stations and parameters, the root bay's end, the port half's
+	// reflection map), and the aero copy is then ALWAYS the explicit loft
+	// over the loft's stations -- flaps or not -- so that every vertex is one
+	// evaluation of AeroSection2DFunction at a ring's (u, v) placed by the
+	// planform (the formula WingAeroMeshSensitivity differentiates). Without
+	// flaps that loft is the same surface as the viewport's body but not the
+	// same triangles.
+	NamedMesh BuildAeroMesh(double tolerance, std::vector<std::vector<Vec3>>* trailing_edges = nullptr, std::vector<std::string>* notes = nullptr, double hinge_blend = 0.05,
+		AeroLoftInfo* info = nullptr) const;
+
+	// The aero copy's sealed, kinked 2-D section at station s for the
+	// airfoil parameters v -- BuildAeroMesh's own section closure, with its
+	// caches, as a callable (the sensitivity analysis evaluates it at the
+	// frozen (u, v) of every ring). The 2-D points do not depend on the
+	// planform except through a DEFLECTED flap's cut (the gap divided by the
+	// local chord): that dependence is not differentiated.
+	std::function<Mat(double, const std::vector<double>&)> AeroSection2DFunction(double hinge_blend = 0.05) const;
 
 	// Sorted curve parameters to loft through: the user's sections, root,
 	// tip, chord-law breakpoints, crease brackets, and error-driven

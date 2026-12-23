@@ -12,7 +12,7 @@ namespace {
 // Cuts by one plane in place: `tris` and `parents` are rebuilt, `verts`
 // grows by the crossing points.
 void CutByPlane(std::vector<Vec3>& verts, std::vector<std::array<int, 3>>& tris, std::vector<int>& parents,
-	const Plane& p, double tol, MeshCutStats* stats) {
+	const Plane& p, double tol, MeshCutStats* stats, std::vector<MeshCutVertexSource>& source) {
 	const size_t nv = verts.size();
 	std::vector<double> dist(nv);
 	for (size_t i = 0; i < nv; ++i) {
@@ -20,6 +20,7 @@ void CutByPlane(std::vector<Vec3>& verts, std::vector<std::array<int, 3>>& tris,
 		if (std::abs(d) <= tol) {
 			if (d != 0.0) {
 				verts[i] = verts[i] - p.normal * d;
+				source[i].snapped = true;
 				if (stats) ++stats->snapped_vertices;
 			}
 			d = 0.0;
@@ -37,6 +38,7 @@ void CutByPlane(std::vector<Vec3>& verts, std::vector<std::array<int, 3>>& tris,
 		const double t = da / (da - db);
 		verts.push_back(Lerp(verts[key.first], verts[key.second], t));
 		dist.push_back(0.0);
+		source.push_back(MeshCutVertexSource{key.first, key.second, t, false});
 		const int idx = static_cast<int>(verts.size()) - 1;
 		crossing.emplace(key, idx);
 		if (stats) ++stats->new_vertices;
@@ -101,18 +103,21 @@ void CutByPlane(std::vector<Vec3>& verts, std::vector<std::array<int, 3>>& tris,
 } // namespace
 
 TriMesh CutMeshByPlanes(const TriMesh& mesh, const std::vector<Plane>& planes, double tol,
-	std::vector<int>* parent, MeshCutStats* stats) {
+	std::vector<int>* parent, MeshCutStats* stats, std::vector<MeshCutVertexSource>* vertex_source) {
 	if (stats) *stats = MeshCutStats();
 	TriMesh out = mesh;
 	std::vector<int> parents(mesh.triangles.size());
 	for (size_t i = 0; i < parents.size(); ++i) parents[i] = static_cast<int>(i);
+	std::vector<MeshCutVertexSource> source(mesh.vertices.size());
+	for (size_t i = 0; i < source.size(); ++i) { source[i].a = source[i].b = static_cast<int>(i); }
 	for (const Plane& p : planes) {
 		const double n = Length(p.normal);
 		if (!(n > 0.0)) continue;
 		Plane unit{p.normal / n, p.offset / n};
-		CutByPlane(out.vertices, out.triangles, parents, unit, std::max(tol, 0.0), stats);
+		CutByPlane(out.vertices, out.triangles, parents, unit, std::max(tol, 0.0), stats, source);
 	}
 	if (parent) *parent = std::move(parents);
+	if (vertex_source) *vertex_source = std::move(source);
 	return out;
 }
 

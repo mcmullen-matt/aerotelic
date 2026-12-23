@@ -55,6 +55,7 @@
 #include <vector>
 
 #include "aerotelic/mesh.hpp"
+#include "aerotelic/mesh_cut.hpp"
 #include "aerotelic/transition.hpp"
 #include "aerotelic/vec3.hpp"
 
@@ -233,6 +234,11 @@ struct WakePlan {
 		std::string name;
 		TriMesh mesh;                 // as paneled (BodyResult::mesh)
 		std::vector<int> parent;      // paneled triangle -> input triangle
+		// Per paneled vertex, where it came from in the INPUT mesh (2026-12-23,
+		// the adjoint's chain rule): the input vertex (snapped onto the plane or
+		// not) or a crossing of an input edge made by the cut. Empty when no
+		// plane was given (the vertices are the input's, one to one).
+		std::vector<MeshCutVertexSource> vertex_source;
 		int first_panel = 0;
 		bool cut_at_plane = false;
 		int dropped_in_plane = 0;

@@ -1916,39 +1916,56 @@ std::vector<NamedMesh> WingModel::BuildBodies(double tolerance, std::vector<Wing
 // The aero copy
 // ---------------------------------------------------------------------
 
-NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec3>>* trailing_edges, std::vector<std::string>* notes, double hinge_blend) const {
-	if (user_sections_.empty()) throw std::invalid_argument("No airfoil sections provided to the wing loft");
-	RequirePositiveChord();
-	if (trailing_edges) trailing_edges->clear();
-	const double semi = planform_->SemiSpan();
+namespace {
 
-	// One blended airfoil per station, and per deflected flap its section cut.
+// The aero copy's section closure with its caches: one blended airfoil per
+// station, per deflected flap its section cut, the trailing-edge gap per
+// station. Shared by BuildAeroMesh and AeroSection2DFunction (the
+// sensitivity analysis evaluates the same closure at the frozen grid).
+struct AeroSectionClosure {
+	const WingModel& wing;
+	double hinge_blend;
 	std::map<double, std::shared_ptr<Airfoil>> airfoils;
-	auto airfoil_at = [&](double s) -> const std::shared_ptr<Airfoil>& {
+	std::vector<FlapSpec> deflected;
+	std::map<std::pair<int, double>, FlapCut> cuts;
+	std::map<double, std::array<double, 4>> gaps; // per station: e0x, e0y, gx, gy
+	double clamped_by = 0.0;
+
+	AeroSectionClosure(const WingModel& w, double blend) : wing(w), hinge_blend(blend) {
+		for (const FlapSpec& f : wing.flaps) if (f.deflection_deg != 0.0) deflected.push_back(f);
+	}
+
+	const std::shared_ptr<Airfoil>& AirfoilAt(double s) {
 		double key = RoundKey(s);
 		auto it = airfoils.find(key);
-		if (it == airfoils.end()) it = airfoils.emplace(key, AirfoilAt(s)).first;
+		if (it == airfoils.end()) it = airfoils.emplace(key, wing.AirfoilAt(s)).first;
 		return it->second;
-	};
-	std::vector<FlapSpec> deflected;
-	for (const FlapSpec& f : flaps) if (f.deflection_deg != 0.0) deflected.push_back(f);
-	std::map<std::pair<int, double>, FlapCut> cuts;
-	std::shared_ptr<double> clamped_by = std::make_shared<double>(0.0);
-	auto cut_at = [&](int fi, double s) -> const FlapCut* {
+	}
+
+	const FlapCut* CutAt(int fi, double s) {
 		auto key = std::make_pair(fi, RoundKey(s));
 		auto it = cuts.find(key);
 		if (it != cuts.end()) return &it->second;
 		const FlapSpec& f = deflected[fi];
-		const double chord = planform_->ChordAt(s);
+		const double chord = wing.planform().ChordAt(s);
 		if (!(chord > 0.0)) return nullptr;
 		FlapCut c;
 		try {
-			c = SolveFlapCut(*airfoil_at(s), HingeFraction(f, s), f.gap / chord);
+			c = SolveFlapCut(*AirfoilAt(s), wing.HingeFraction(f, s), f.gap / chord);
 		} catch (const std::invalid_argument&) {
 			return nullptr;
 		}
 		return &cuts.emplace(key, c).first->second;
-	};
+	}
+
+	const std::array<double, 4>& GapAt(double s) {
+		const double key = RoundKey(s);
+		auto it = gaps.find(key);
+		if (it != gaps.end()) return it->second;
+		const std::vector<double> e0 = AirfoilAt(s)->nurbs_curve().Evaluate(0.0), e1 = AirfoilAt(s)->nurbs_curve().Evaluate(1.0);
+		return gaps.emplace(key, std::array<double, 4>{e0[0], e0[1], e1[0] - e0[0], e1[1] - e0[1]}).first->second;
+	}
+
 	// The sealed section at a station, in airfoil coordinates: closed if
 	// blunt, kinked by every deflected flap that spans it. The closure is
 	// decided POINT BY POINT from the point's own parameter and chord
@@ -1959,18 +1976,10 @@ NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec
 	// the ends of whatever contour it is handed, welded arbitrary probe
 	// points together and sent the refinement to its caps (the my_drone fin:
 	// 484,616 triangles and a three-minute freeze, 2026-11-16).
-	std::map<double, std::array<double, 4>> gaps; // per station: e0x, e0y, gx, gy
-	auto gap_at = [&](double s) -> const std::array<double, 4>& {
-		const double key = RoundKey(s);
-		auto it = gaps.find(key);
-		if (it != gaps.end()) return it->second;
-		const std::vector<double> e0 = airfoil_at(s)->nurbs_curve().Evaluate(0.0), e1 = airfoil_at(s)->nurbs_curve().Evaluate(1.0);
-		return gaps.emplace(key, std::array<double, 4>{e0[0], e0[1], e1[0] - e0[0], e1[1] - e0[1]}).first->second;
-	};
-	auto section2d = [&](double s, const std::vector<double>& v) {
-		const std::shared_ptr<Airfoil>& af = airfoil_at(s);
+	Mat Section2D(double s, const std::vector<double>& v) {
+		const std::shared_ptr<Airfoil>& af = AirfoilAt(s);
 		Mat pts2 = af->nurbs_curve().Evaluate(v);
-		const std::array<double, 4>& g = gap_at(s);
+		const std::array<double, 4>& g = GapAt(s);
 		if (std::hypot(g[2], g[3]) > 1e-9) {
 			const double t_le = af->LeadingEdgeParameter();
 			for (int i = 0; i < pts2.rows() && i < static_cast<int>(v.size()); ++i) {
@@ -1984,21 +1993,42 @@ NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec
 		for (size_t fi = 0; fi < deflected.size(); ++fi) {
 			const FlapSpec& f = deflected[fi];
 			if (s < f.eta_root - 1e-9 || s > f.eta_tip + 1e-9) continue;
-			const FlapCut* c = cut_at(static_cast<int>(fi), s);
+			const FlapCut* c = CutAt(static_cast<int>(fi), s);
 			if (c == nullptr) continue;
 			double d = f.deflection_deg;
 			if (c->deflection_down_limit_deg > 0.0 && d > c->deflection_down_limit_deg) d = c->deflection_down_limit_deg;
 			if (c->deflection_up_limit_deg > 0.0 && d < -c->deflection_up_limit_deg) d = -c->deflection_up_limit_deg;
-			*clamped_by = std::max(*clamped_by, std::fabs(f.deflection_deg - d));
+			clamped_by = std::max(clamped_by, std::fabs(f.deflection_deg - d));
 			pts2 = DeflectAboutHinge(pts2, c->x_hinge, c->y_hinge, d, std::max(hinge_blend, 0.0));
 		}
 		return pts2;
-	};
+	}
+};
 
-	// Without flaps the viewport's own body is the aero copy.
+} // namespace
+
+std::function<Mat(double, const std::vector<double>&)> WingModel::AeroSection2DFunction(double hinge_blend) const {
+	auto closure = std::make_shared<AeroSectionClosure>(*this, hinge_blend);
+	return [closure](double s, const std::vector<double>& v) { return closure->Section2D(s, v); };
+}
+
+NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec3>>* trailing_edges, std::vector<std::string>* notes, double hinge_blend, AeroLoftInfo* info) const {
+	if (user_sections_.empty()) throw std::invalid_argument("No airfoil sections provided to the wing loft");
+	RequirePositiveChord();
+	if (trailing_edges) trailing_edges->clear();
+	const double semi = planform_->SemiSpan();
+	if (info) *info = AeroLoftInfo{};
+
+	AeroSectionClosure closure(*this, hinge_blend);
+	const std::vector<FlapSpec>& deflected = closure.deflected;
+	auto airfoil_at = [&](double s) -> const std::shared_ptr<Airfoil>& { return closure.AirfoilAt(s); };
+	auto section2d = [&](double s, const std::vector<double>& v) { return closure.Section2D(s, v); };
+
+	// Without flaps the viewport's own body is the aero copy -- unless the
+	// caller wants the loft's grid, which only the explicit loft has.
 	NamedMesh out;
 	out.name = "Main";
-	if (flaps.empty()) {
+	if (flaps.empty() && info == nullptr) {
 		std::vector<NamedMesh> bodies = BuildMeshes(tolerance);
 		if (bodies.empty()) throw std::runtime_error("the wing has no body to copy for the aero model");
 		out.mesh = bodies[0].mesh;
@@ -2059,9 +2089,17 @@ NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec
 		if (symmetric) src.cap_start = false;
 		LoftOptions base;
 		base.min_v = 24;
+		// The gradient's mesh keeps its topology: the diagonals fixed, so
+		// that a design change does not flip them (mesh.hpp).
+		base.fixed_diagonals = info != nullptr;
 		LoftRings rings;
 		LoftStats stats;
 		out.mesh = TriangulateLoft(src, mesh.Apply(base, tolerance), &stats, nullptr, &rings);
+		if (info) {
+			info->rings = rings;
+			info->bay_end = bay_end;
+			info->n_starboard = static_cast<int>(out.mesh.vertices.size());
+		}
 		if (stats.u_capped || stats.v_capped) {
 			throw std::runtime_error("the aero copy of '" + name + "' did not converge: the loft's refinement ran to its cap of " + std::to_string(stats.n_stations)
 				+ " stations and " + std::to_string(stats.n_ring_points) + " points round the section (" + std::to_string(out.mesh.triangles.size())
@@ -2102,6 +2140,11 @@ NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec
 				added.push_back(r);
 			}
 			m.vertices.insert(m.vertices.end(), added.begin(), added.end());
+			if (info) {
+				info->n_starboard = n0;
+				info->port_source.assign(m.vertices.size(), -1);
+				for (int i = 0; i < n0; ++i) if (port[i] != i) info->port_source[port[i]] = i;
+			}
 			const size_t nt = m.triangles.size();
 			for (size_t t = 0; t < nt; ++t) {
 				const std::array<int, 3> tr = m.triangles[t];
@@ -2109,8 +2152,8 @@ NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec
 				m.triangles.push_back({port[tr[0]], port[tr[2]], port[tr[1]]});
 			}
 		}
-		if (*clamped_by > 1e-9 && notes) {
-			notes->push_back("the aero copy's flap deflection is clamped by up to " + std::to_string(*clamped_by) + " deg to the section's limit, where the flap skin meets the pocket's lip");
+		if (closure.clamped_by > 1e-9 && notes) {
+			notes->push_back("the aero copy's flap deflection is clamped by up to " + std::to_string(closure.clamped_by) + " deg to the section's limit, where the flap skin meets the pocket's lip");
 		}
 	}
 

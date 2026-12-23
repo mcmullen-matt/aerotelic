@@ -274,6 +274,7 @@ struct Prepared {
 	const Body* body = nullptr;
 	BodyResult result;
 	std::vector<PanelGeom> geoms;
+	std::vector<MeshCutVertexSource> vertex_source;   // with a plane: per paneled vertex, its input vertex or edge crossing
 	int first = 0; // the index of its first panel among the unknowns
 	double panel_size = 0.0; // sqrt of the mean panel area: the body's typical panel
 };
@@ -568,7 +569,18 @@ static Solution SolveImpl(const std::vector<Body>& bodies, const Vec3& free_stre
 			// (my_drone's fin: Cp -5e9, 2026-11-16).
 			const double snap = std::max(tiny, 1e-5 * diag);
 			int snapped = 0;
-			for (Vec3& v : mesh.vertices) if (v.y != y0 && std::fabs(v.y - y0) <= snap) { v.y = y0; ++snapped; }
+			p.vertex_source.resize(mesh.vertices.size());
+			for (size_t i = 0; i < mesh.vertices.size(); ++i) {
+				p.vertex_source[i].a = p.vertex_source[i].b = static_cast<int>(i);
+				Vec3& v = mesh.vertices[i];
+				// Every vertex within the snap distance is ON the plane, the ones
+				// already there included: its y is not a free coordinate (a move
+				// smaller than the snap is undone), which the chain rule records.
+				if (std::fabs(v.y - y0) <= snap) {
+					if (v.y != y0) { v.y = y0; ++snapped; }
+					p.vertex_source[i].snapped = true;
+				}
+			}
 			if (snapped > 0) p.result.notes.push_back(b.name + ": " + std::to_string(snapped) + " vertex(es) within " + std::to_string(snap) + " of the symmetry plane put on it");
 			double ymin = 1e300, ymax = -1e300;
 			for (const Vec3& v : mesh.vertices) { ymin = std::min(ymin, v.y); ymax = std::max(ymax, v.y); }
@@ -578,7 +590,12 @@ static Solution SolveImpl(const std::vector<Body>& bodies, const Vec3& free_stre
 				pl.normal = {0.0, 1.0, 0.0};
 				pl.offset = y0;
 				std::vector<int> cut_parent;
-				TriMesh cut = CutMeshByPlanes(mesh, {pl}, tiny, &cut_parent);
+				std::vector<MeshCutVertexSource> cut_source;
+				TriMesh cut = CutMeshByPlanes(mesh, {pl}, tiny, &cut_parent, nullptr, &cut_source);
+				// The cut's own records (the input vertices first, the crossings
+				// appended), the pre-snap above carried over.
+				for (size_t i = 0; i < cut_source.size() && i < p.vertex_source.size(); ++i) cut_source[i].snapped = cut_source[i].snapped || p.vertex_source[i].snapped;
+				p.vertex_source = std::move(cut_source);
 				TriMesh half;
 				half.vertices = cut.vertices;
 				std::vector<int> half_parent;
@@ -766,6 +783,7 @@ static Solution SolveImpl(const std::vector<Body>& bodies, const Vec3& free_stre
 			pb.name = p.result.name;
 			pb.mesh = std::move(p.result.mesh);
 			pb.parent = std::move(p.result.parent);
+			pb.vertex_source = std::move(p.vertex_source);
 			pb.first_panel = p.first;
 			pb.cut_at_plane = p.result.cut_at_plane;
 			pb.dropped_in_plane = p.result.dropped_in_plane;

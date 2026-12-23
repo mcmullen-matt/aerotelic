@@ -9,9 +9,13 @@
 #include <map>
 #include <string>
 
+#include <memory>
+
 #include "aerotelic/galerkin_panel.hpp"
+#include "aerotelic/project_yaml.hpp"
 #include "aerotelic/tri_panel.hpp"
 #include "aerotelic/wing_model.hpp"
+#include "aerotelic/wing_sensitivity.hpp"
 
 using namespace aerotelic;
 
@@ -30,7 +34,11 @@ std::vector<Vec3> TrailingEdgePolyline(const WingModel& w, double eta0, double e
 
 int main(int argc, char** argv) {
 	setvbuf(stdout, nullptr, _IONBF, 0);
-	bool half = false, p0src = false, nofar = false;
+	bool half = false, p0src = false, nofar = false, precond_sweep = false;
+	std::string project, entity = "Wing", dparam = "root_chord";
+	double probe_tol = 1e-3, probe_h = 1e-4, crease_deg = -1.0;
+	bool uniform_rule = false, scan = false, noplane = false;
+	const Vec3 vinf0{std::cos(4.0 * kPi / 180.0), 0.0, std::sin(4.0 * kPi / 180.0)};
 	double alpha_deg = 4.0, wake_length = 0.0, near_radii = 6.0, mid_radii = 20.0;
 	int subdiv = 1, stations = 20, around = 48;
 	std::string naca = "0012";
@@ -38,6 +46,16 @@ int main(int argc, char** argv) {
 	for (int i = 1; i < argc; ++i) {
 		const std::string a = argv[i];
 		if (a == "--half") half = true;
+		else if (a == "--precond") precond_sweep = true;
+		else if (a == "--project" && i + 1 < argc) project = argv[++i];
+		else if (a == "--entity" && i + 1 < argc) entity = argv[++i];
+		else if (a == "--dparam" && i + 1 < argc) dparam = argv[++i];
+		else if (a == "--tol" && i + 1 < argc) probe_tol = std::atof(argv[++i]);
+		else if (a == "--h" && i + 1 < argc) probe_h = std::atof(argv[++i]);
+		else if (a == "--crease" && i + 1 < argc) crease_deg = std::atof(argv[++i]);
+		else if (a == "--uniform") uniform_rule = true;
+		else if (a == "--scan") scan = true;
+		else if (a == "--noplane") noplane = true;
 		else if (a == "--naca" && i + 1 < argc) naca = argv[++i];
 		else if (a == "--ellipsoid" && i + 3 < argc) { ellipsoid[0] = std::atof(argv[++i]); ellipsoid[1] = std::atof(argv[++i]); ellipsoid[2] = std::atof(argv[++i]); }
 		else if (a == "--p0src") p0src = true;
@@ -49,6 +67,115 @@ int main(int argc, char** argv) {
 		else if (a == "--subdiv" && i + 1 < argc) subdiv = std::atoi(argv[++i]);
 		else if (a == "--stations" && i + 1 < argc) stations = std::atoi(argv[++i]);
 		else if (a == "--around" && i + 1 < argc) around = std::atoi(argv[++i]);
+	}
+	// A project's wing through the aero-copy chain (WingAeroMeshSensitivity
+	// + the adjoint with the plane on, references fixed) against central
+	// differences of complete rebuilds: the AerotelicGradient commandlet's
+	// chain without the application.
+	if (!project.empty()) {
+		project_yaml::ProjectFile pf = project_yaml::LoadProjectYaml(project);
+		std::unique_ptr<WingModel> wing;
+		MeshSpec mesh_spec;
+		WingModelSpec spec;
+		for (const project_yaml::ProjectEntity& e : pf.entities) {
+			if (e.type != project_yaml::EntityType::Wing || e.name != entity) continue;
+			spec = std::get<WingModelSpec>(e.model);
+			mesh_spec = e.mesh;
+		}
+		if (noplane) spec.symmetric = true;   // tip to tip, no plane: the image's part in a jump shows by its absence
+		auto make = [&](const WingModelSpec& s) { auto w = std::make_unique<WingModel>(s); w->mesh = mesh_spec; return w; };
+		wing = make(spec);
+		const double tol = probe_tol;
+		std::vector<std::vector<Vec3>> te;
+		WingMeshJacobian J = WingAeroMeshSensitivity(*wing, {dparam}, tol, &te);
+		std::printf("%s / %s: aero copy %zu vertices, %zu triangles, %d uncovered, mismatch %.1e, %zu TE polylines; d/d(%s)\n", project.c_str(), entity.c_str(), J.mesh.vertices.size(), J.mesh.triangles.size(), J.uncovered, J.max_value_mismatch, te.size(), dparam.c_str());
+		for (const std::string& n : J.notes) std::printf("  note: %s\n", n.c_str());
+		auto body_of = [&](const TriMesh& m, const std::vector<std::vector<Vec3>>& lines) {
+			tripanel::Body b; b.name = entity; b.mesh = m; b.trailing_edges = lines;
+			Box3 box; for (const Vec3& v : m.vertices) box.Add(v);
+			b.trailing_edge_tolerance = 1e-6 * box.Diagonal();
+			return b;
+		};
+		galerkin::Options go;
+		go.base.symmetry_y = 0.0;
+		go.base.reference_area = wing->planform().PlanformArea();
+		go.base.wake_length = wake_length > 0.0 ? wake_length : 20.0 * wing->planform().RootChord();
+		if (crease_deg >= 0.0) go.crease_angle_deg = crease_deg;
+		if (noplane) go.base.symmetry_y.reset();
+		if (uniform_rule) { go.uniform_rule = true; go.far_ratio = 0.0; }
+		galerkin::Result fwd;
+		galerkin::Sensitivity S = galerkin::Adjoint({body_of(J.mesh, te)}, vinf0, go, &fwd);
+		std::printf("  forward: %d unknowns, CFz %.6f (wake %.6f), CDi %.6f; adjoint %.1f s\n", fwd.unknowns, S.values[2], fwd.solution.lift_from_wake.value_or(0.0), fwd.induced_drag_trefftz, S.seconds_adjoint_solve + S.seconds_pair_loop);
+		for (const std::string& n : fwd.solution.notes) std::printf("  note: %s\n", n.c_str());
+		const double h = probe_h;
+		WingModelSpec sp = spec, sm = spec;
+		PerturbPlanformSpec(sp.planform, dparam, h);
+		PerturbPlanformSpec(sm.planform, dparam, -h);
+		std::vector<std::vector<Vec3>> tep, tem;
+		AeroLoftInfo ip, im;
+		std::unique_ptr<WingModel> wp = make(sp), wm = make(sm);
+		const TriMesh mp = wp->BuildAeroMesh(tol, &tep, nullptr, 0.05, &ip).mesh, mm = wm->BuildAeroMesh(tol, &tem, nullptr, 0.05, &im).mesh;
+		std::printf("  rebuilt at +-%.2g: %zu / %zu vertices\n", h, mp.vertices.size(), mm.vertices.size());
+		// The geometry rows against the rebuilt meshes.
+		if (mp.vertices.size() == J.mesh.vertices.size() && mm.vertices.size() == J.mesh.vertices.size()) {
+			double worst = 0.0, scale = 0.0;
+			for (size_t i = 0; i < J.mesh.vertices.size(); ++i) {
+				const Vec3 cd = (mp.vertices[i] - mm.vertices[i]) * (1.0 / (2.0 * h));
+				worst = std::max(worst, Length(cd - J.d_vertex[0][i]));
+				scale = std::max(scale, Length(cd));
+			}
+			std::printf("  geometry rows vs rebuilt differences: worst %.2e of %.3g\n", worst, scale);
+		}
+		if (scan) {
+			// Where does J jump? The forward along the parameter, with the
+			// discrete decisions that could flip.
+			std::printf("  scan of d(%s): delta, CFz, CL_wake, unknowns, cloned v/e, wake edges, pairs self/near/mid/far, capped, notes\n", dparam.c_str());
+			for (double d : {-1e-3, -5e-4, -2e-4, -1e-4, -5e-5, 0.0, 5e-5, 1e-4, 2e-4, 5e-4, 1e-3}) {
+				WingModelSpec sd = spec;
+				PerturbPlanformSpec(sd.planform, dparam, d);
+				std::vector<std::vector<Vec3>> ted;
+				AeroLoftInfo id;
+				std::unique_ptr<WingModel> wd = make(sd);
+				const TriMesh md = wd->BuildAeroMesh(tol, &ted, nullptr, 0.05, &id).mesh;
+				const galerkin::Result rd = galerkin::Solve({body_of(md, ted)}, vinf0, go);
+				const tripanel::BodyResult& br = rd.solution.bodies[0];
+				std::printf("  %+9.1e  %.9f  %.9f  %d  %d/%d  %d  %d/%d/%d/%d  %d  %zu\n", d, rd.solution.force_coefficient.z, rd.solution.lift_from_wake.value_or(0.0), rd.unknowns,
+					rd.dofs[0].cloned_vertices, rd.dofs[0].cloned_edges, br.wake_edges, rd.pairs_self, rd.pairs_near, rd.pairs_mid, rd.pairs_far, br.capped_panels, rd.solution.notes.size());
+				// Which panels moved most since the previous point of the scan.
+				static galerkin::Result prev;
+				static double prev_d = 0.0;
+				if (!prev.solution.bodies.empty() && prev.solution.bodies[0].panels.size() == br.panels.size()) {
+					struct Mv { double dcp; size_t t; };
+					std::vector<Mv> mv;
+					double sum_force = 0.0;
+					for (size_t t = 0; t < br.panels.size(); ++t) {
+						const double dcp = br.panels[t].cp - prev.solution.bodies[0].panels[t].cp;
+						mv.push_back({dcp, t});
+						sum_force += std::fabs(dcp) * br.panels[t].area;
+					}
+					std::sort(mv.begin(), mv.end(), [](const Mv& a, const Mv& b) { return std::fabs(a.dcp) > std::fabs(b.dcp); });
+					std::printf("      vs %+9.1e: sum |dCp| A = %.3e; top:", prev_d, sum_force);
+					for (int k = 0; k < 4 && k < (int)mv.size(); ++k) { const auto& P = br.panels[mv[k].t]; std::printf("  dCp %+.3f at (%.3f, %.3f, %.4f) A %.1e", mv[k].dcp, P.centre.x, P.centre.y, P.centre.z, P.area); }
+					std::printf("\n");
+				}
+				prev = rd;
+				prev_d = d;
+			}
+		}
+		const galerkin::Result rp = galerkin::Solve({body_of(mp, tep)}, vinf0, go), rm = galerkin::Solve({body_of(mm, tem)}, vinf0, go);
+		for (size_t f = 0; f < S.names.size(); ++f) {
+			auto value = [&](const galerkin::Result& r) {
+				if (f < 3) return r.solution.force_coefficient[static_cast<int>(f)];
+				if (f < 6) return r.solution.moment_coefficient[static_cast<int>(f - 3)];
+				if (f == 6) return r.solution.lift_from_wake.value_or(0.0);
+				return r.induced_drag_trefftz;
+			};
+			const double fd = (value(rp) - value(rm)) / (2.0 * h);
+			double adj = 0.0;
+			for (size_t i = 0; i < J.mesh.vertices.size() && i < S.d_input_vertex[f][0].size(); ++i) adj += Dot(S.d_input_vertex[f][0][i], J.d_vertex[0][i]);
+			std::printf("  %-12s value %+.6f  adjoint %+.7g  difference %+.7g  (rel %.1e)\n", S.names[f].c_str(), S.values[f], adj, fd, std::fabs(fd - adj) / std::max(std::fabs(fd), 1e-6));
+		}
+		return 0;
 	}
 	// An ellipsoid (no wake, no cloning): the constant-panel code against
 	// the Galerkin one, Cp smoothness.
@@ -146,7 +273,6 @@ int main(int argc, char** argv) {
 		for (const auto& [v, c] : count) { if (c == 1) ++ends; else if (c != 2) ++gaps; }
 		std::printf("trailing edge: %zu mesh edges on the polylines, %zu vertices, %d chain ends, %d vertices with 3+ edges\n", te_edges.size(), count.size(), ends, gaps);
 	}
-	tripanel::Solution p0 = tripanel::Solve({body}, vinf, to);
 	galerkin::Options go;
 	go.base = to;
 	go.source = p0src ? galerkin::SourceMode::FacetConstant : galerkin::SourceMode::VertexLinear;
@@ -154,6 +280,30 @@ int main(int argc, char** argv) {
 	go.near_radii = near_radii;
 	go.mid_radii = mid_radii;
 	if (nofar) go.far_ratio = 0.0;
+	if (precond_sweep) {
+		// The preconditioners on this wing: Jacobi, then the mass solve at
+		// several inner tolerances (the outer solver is flexible GMRES).
+		struct Setting { const char* name; galerkin::Options::Preconditioner p; double tol; int it; };
+		const Setting settings[] = {
+			{"Jacobi", galerkin::Options::Preconditioner::Jacobi, 0.0, 0},
+			{"mass 1e-1 / 5", galerkin::Options::Preconditioner::Mass, 1e-1, 5},
+			{"mass 1e-2 / 10", galerkin::Options::Preconditioner::Mass, 1e-2, 10},
+			{"mass 1e-3 / 30", galerkin::Options::Preconditioner::Mass, 1e-3, 30},
+			{"mass 1e-6 / 60", galerkin::Options::Preconditioner::Mass, 1e-6, 60},
+			{"mass 1e-10 / 100", galerkin::Options::Preconditioner::Mass, 1e-10, 100},
+		};
+		go.direct_max_unknowns = 0;
+		for (const Setting& s : settings) {
+			galerkin::Options gs = go;
+			gs.preconditioner = s.p;
+			gs.mass_cg_tolerance = s.tol;
+			gs.mass_cg_max_iterations = s.it;
+			galerkin::Result rs = galerkin::Solve({body}, vinf, gs);
+			std::printf("  %-18s %d unknowns: GMRES %3d iterations, residual %.1e, solve %.2f s (influence %.2f s), C_L %.5f\n", s.name, rs.unknowns, rs.solution.iterations, rs.solution.residual, rs.seconds_solve, rs.seconds_influence, Dot(rs.solution.force_coefficient, lift));
+		}
+		return 0;
+	}
+	tripanel::Solution p0 = tripanel::Solve({body}, vinf, to);
 	galerkin::Result r = galerkin::Solve({body}, vinf, go);
 	const tripanel::Solution& p2 = r.solution;
 	std::printf("P0: C_L %.4f wake %.4f | P2: C_L %.4f wake %.4f (%d unknowns, %s, %d it, res %.1e)\n", Dot(p0.force_coefficient, lift), p0.lift_from_wake.value_or(0.0), Dot(p2.force_coefficient, lift), p2.lift_from_wake.value_or(0.0), r.unknowns, p2.direct ? "LU" : "GMRES", p2.iterations, p2.residual);

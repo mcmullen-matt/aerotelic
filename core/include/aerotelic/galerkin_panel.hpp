@@ -57,11 +57,30 @@ struct Options {
 	int near_subdivisions = 1;
 	double near_radii = 6.0;
 	double mid_radii = 20.0;
-	// One rule (degree 5) for every pair, no distance thresholds: with
-	// far_ratio = 0 the discrete solution is then a smooth function of the
-	// vertices (the thresholds make it piecewise smooth), which the adjoint's
-	// finite-difference checks need. Slower; not for production.
+	// The rules and the far field are BLENDED across their thresholds (a
+	// smoothstep over +-blend_width of each threshold, both sides evaluated
+	// in the band) so the discrete solution is a C1 function of the vertices
+	// -- what a gradient optimiser needs from the adjoint (2026-12-23; with
+	// hard switches the adjoint read 1% off a difference on a wing's lift
+	// derivative). 0 restores the switches.
+	double blend_width = 0.15;
+	// One rule (degree 5) for every pair, no distance thresholds: the
+	// finite-difference checks' setting. Slower; not for production.
 	bool uniform_rule = false;
+	// The preconditioner of the GMRES solves (forward and adjoint): the
+	// consistent P2 MASS MATRIX (-1/2 M is the free term and the matrix's
+	// dominant part; the mass solve is a sparse conjugate gradient) or the
+	// matrix's diagonal (Jacobi, the constant-panel code's).
+	enum class Preconditioner { Mass, Jacobi };
+	Preconditioner preconditioner = Preconditioner::Mass;
+	// The inner mass solve is an inexact conjugate gradient (the outer
+	// solver is flexible GMRES, so this may be loose): its relative
+	// tolerance and iteration cap.
+	double mass_cg_tolerance = 1e-3;
+	int mass_cg_max_iterations = 30;
+	// The Trefftz-plane induced drag from the shed circulations (section 9 of
+	// the note): computed, and a functional of the adjoint, when set.
+	bool trefftz_drag = true;
 	// Johnson's far-field switch for the inner integral: a source panel whose
 	// extent over its distance to the point is below this takes the multipole.
 	double far_ratio = 0.2;
@@ -93,6 +112,11 @@ struct Result {
 	std::vector<BodyDofs> dofs;        // one per body of `solution`
 	double net_source = 0.0;           // Q_h / (V S): INT sigma dS over the paneled surface before the shift
 	double net_source_after = 0.0;     // the same after the shift
+	// The induced drag coefficient from the Trefftz plane (the shed edges'
+	// circulations, their traces along the stream, the images): NaN without a
+	// wake or with Options::trefftz_drag off.
+	double induced_drag_trefftz = 0.0;
+	bool has_trefftz_drag = false;
 	int unknowns = 0;
 	double seconds_prepare = 0.0, seconds_influence = 0.0, seconds_solve = 0.0, seconds_post = 0.0;
 	// Pairs by outer rule, for the cost report.
@@ -124,10 +148,15 @@ Result Solve(const std::vector<tripanel::Body>& bodies, const Vec3& free_stream,
 // patches. dJ/dp for a design parameter is then sum over vertices of
 // dJ/dX . dX/dp from the geometry kernel's forward-mode AD.
 struct Sensitivity {
-	std::vector<std::string> names;    // "CFx", "CFy", "CFz", "CMx", "CMy", "CMz" [, "CL_wake"]
+	std::vector<std::string> names;    // "CFx", "CFy", "CFz", "CMx", "CMy", "CMz" [, "CL_wake" [, "CDi_trefftz"]]
 	std::vector<double> values;
 	// [functional][body][vertex of the prepared mesh]
 	std::vector<std::vector<std::vector<Vec3>>> d_vertex;
+	// [functional][body][vertex of the INPUT mesh]: d_vertex chained through
+	// the symmetry-plane cut (a crossing point is the lerp of its edge's
+	// endpoints at the plane; a snapped vertex's normal coordinate is fixed).
+	// Without a plane this is d_vertex.
+	std::vector<std::vector<std::vector<Vec3>>> d_input_vertex;
 	double seconds_forward = 0.0, seconds_post = 0.0, seconds_adjoint_solve = 0.0, seconds_pair_loop = 0.0;
 	int adjoint_iterations = 0;        // GMRES on the transposed system (0 for LU)
 	double adjoint_residual = 0.0;
@@ -155,6 +184,20 @@ struct AdjointDebug {
 };
 // Runs the forward solve (returned through `forward` when given) and the adjoint.
 Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_stream, const Options& options = {}, Result* forward = nullptr, AdjointDebug* debug = nullptr);
+
+// ---- the Trefftz-plane induced drag, exposed for the checks ----
+//
+// A shed edge's far-wake sheet: its two end points (world), the circulation
+// (the doublet jump) at the first end, the second end and the midpoint, and
+// the sheet's orientation sign (n_w x s_hat) . d: -1 for a strip built as
+// the solver builds them, +1 for a mirror image.
+struct TrefftzStrip {
+	Vec3 a, b;
+	double gamma[3] = {0.0, 0.0, 0.0};
+	double sign = -1.0;
+};
+// C_Di from the traces of the strips in the plane normal to the stream.
+double TrefftzInducedDrag(const std::vector<TrefftzStrip>& strips, const Vec3& free_stream, double reference_area);
 
 // ---- the kernel, exposed for the checks ----
 

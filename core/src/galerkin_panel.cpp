@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -23,6 +24,8 @@ constexpr double kFourPi = 4.0 * kPi;
 
 using std::sqrt;
 using std::log;
+using std::exp;
+using std::atan;
 using std::atan2;
 using std::fabs;
 
@@ -52,6 +55,46 @@ template <int N> Vec3 ToVec3(const V3<Dual<N>>& v) { return {v.x.v, v.y.v, v.z.v
 template <class T> T FloorAt(const T& x, double floor) { return Value(x) < floor ? T(floor) : x; }
 template <class T> T Clamp11(const T& x) { return Value(x) < -1.0 ? T(-1.0) : (Value(x) > 1.0 ? T(1.0) : x); }
 using std::acos;
+
+// The C1 ramp 3s^2 - 2s^3 on [0, 1], clamped outside (where its derivative is zero).
+template <class T> T Smoothstep(const T& s) {
+	if (Value(s) <= 0.0) return T(0.0);
+	if (Value(s) >= 1.0) return T(1.0);
+	return s * s * (T(3.0) - s * 2.0);
+}
+
+// The distance from P to the triangle (a, b, c) (Ericson 5.1.5), over T:
+// C1 in P and the corners away from the triangle (the regions' branches
+// are decided on values).
+template <class T> T PointTriangleDistanceT(const V3<T>& P, const V3<T>& a, const V3<T>& b, const V3<T>& c) {
+	const V3<T> ab = b - a, ac = c - a, ap = P - a;
+	const T d1 = Dot(ab, ap), d2 = Dot(ac, ap);
+	if (Value(d1) <= 0.0 && Value(d2) <= 0.0) return Length(ap);
+	const V3<T> bp = P - b;
+	const T d3 = Dot(ab, bp), d4 = Dot(ac, bp);
+	if (Value(d3) >= 0.0 && Value(d4) <= Value(d3)) return Length(bp);
+	const T vc = d1 * d4 - d3 * d2;
+	if (Value(vc) <= 0.0 && Value(d1) >= 0.0 && Value(d3) <= 0.0) { const T v = d1 / (d1 - d3); return Length(P - (a + ab * v)); }
+	const V3<T> cp = P - c;
+	const T d5 = Dot(ab, cp), d6 = Dot(ac, cp);
+	if (Value(d6) >= 0.0 && Value(d5) <= Value(d6)) return Length(cp);
+	const T vb = d5 * d2 - d1 * d6;
+	if (Value(vb) <= 0.0 && Value(d2) >= 0.0 && Value(d6) <= 0.0) { const T w = d2 / (d2 - d6); return Length(P - (a + ac * w)); }
+	const T va = d3 * d6 - d5 * d4;
+	if (Value(va) <= 0.0 && Value(d4 - d3) >= 0.0 && Value(d5 - d6) >= 0.0) { const T w = (d4 - d3) / ((d4 - d3) + (d5 - d6)); return Length(P - (b + (c - b) * w)); }
+	const T denom = T(1.0) / (va + vb + vc);
+	const T v = vb * denom, w = vc * denom;
+	return Length(P - (a + ab * v + ac * w));
+}
+
+// The distance from P to a flat panel's polygon (a triangle, or a
+// parallelogram as two triangles).
+template <class T> T PointPolygonDistanceT(const V3<T>& P, const V3<T>* corner, int n) {
+	const T d0 = PointTriangleDistanceT(P, corner[0], corner[1], corner[2]);
+	if (n == 3) return d0;
+	const T d1 = PointTriangleDistanceT(P, corner[0], corner[2], corner[3]);
+	return Value(d1) < Value(d0) ? d1 : d0;
+}
 
 // ---------------------------------------------------------------------------
 // Quadrature on the triangle (Dunavant 1985), barycentric, weights to one
@@ -313,13 +356,26 @@ template <class T> PotT<T> FarPotentialsT(const PanelT<T>& p, const V3<T>& q) {
 	return out;
 }
 
-template <class T> PotT<T> PotentialsAtT(const PanelT<T>& p, const V3<T>& P, double far_ratio) {
+// Near or far by Johnson's ratio rho = extent / distance, BLENDED over
+// +-blend of the threshold (both evaluated in the band, the weight a C1
+// function of the geometry through the duals).
+template <class T> PotT<T> PotentialsAtT(const PanelT<T>& p, const V3<T>& P, double far_ratio, double blend) {
 	PotT<T> out;
 	if (p.degenerate) return out;
 	const V3<T> q = p.ToLocal(P);
 	const T dist = Length(q);
-	if (far_ratio > 0.0 && Value(dist) > 0.0 && Value(p.extent) / Value(dist) < far_ratio) return FarPotentialsT(p, q);
-	return NearPotentialsT(p, q.x, q.y, q.z, 1e-10 * std::max(Value(p.extent), 1e-300));
+	if (!(far_ratio > 0.0) || !(Value(dist) > 0.0)) return NearPotentialsT(p, q.x, q.y, q.z, 1e-10 * std::max(Value(p.extent), 1e-300));
+	const T rho = p.extent / dist;
+	const double lo = far_ratio * (1.0 - blend), hi = far_ratio * (1.0 + blend);
+	if (Value(rho) <= lo) return FarPotentialsT(p, q);
+	if (Value(rho) >= hi || !(blend > 0.0)) return NearPotentialsT(p, q.x, q.y, q.z, 1e-10 * std::max(Value(p.extent), 1e-300));
+	// In the band: w_far = 1 at the far end (rho = lo), 0 at the near end.
+	const T w_far = Smoothstep((T(hi) - rho) / (hi - lo));
+	const PotT<T> f = FarPotentialsT(p, q);
+	const PotT<T> n = NearPotentialsT(p, q.x, q.y, q.z, 1e-10 * std::max(Value(p.extent), 1e-300));
+	for (int c = 0; c < 3; ++c) out.source[c] = n.source[c] + (f.source[c] - n.source[c]) * w_far;
+	for (int c = 0; c < 6; ++c) out.doublet[c] = n.doublet[c] + (f.doublet[c] - n.doublet[c]) * w_far;
+	return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -415,32 +471,104 @@ void MatVec(const std::vector<double>& A, const std::vector<double>& x, std::vec
 	}, threads, 16);
 }
 
-double SolveGmres(const std::vector<double>& A, const std::vector<double>& b, std::vector<double>& x, int n, int threads, double tol, int m, int max_iter, int& iters) {
-	std::vector<double> dinv(n);
+// The sparse P2 mass matrix as element blocks (M = sum_T A_T INT N_a N_b),
+// its product, and a conjugate-gradient solve of M z = r (M is symmetric
+// positive definite; diagonal-scaled CG converges in a few dozen steps).
+struct MassBlock { int dof[6]; double M[6][6]; };
+
+// The assembled mass matrix in compressed rows: the product is row-parallel,
+// which matters because the preconditioner is applied once per GMRES
+// iteration and its CG takes a few dozen products -- serial, those cost as
+// much as the dense matvec they sit beside. Unknowns no element carries
+// (pinned rows) act as the identity.
+struct MassCsr {
+	std::vector<int> row_ptr, col;
+	std::vector<double> val, diag;
+	int n = 0;
+};
+
+MassCsr BuildMassCsr(const std::vector<MassBlock>& blocks, int n) {
+	std::vector<std::vector<std::pair<int, double>>> rows(static_cast<size_t>(n));
+	for (const MassBlock& b : blocks) for (int a = 0; a < 6; ++a) { if (b.dof[a] < 0) continue; for (int c = 0; c < 6; ++c) if (b.dof[c] >= 0 && b.M[a][c] != 0.0) rows[b.dof[a]].push_back({b.dof[c], b.M[a][c]}); }
+	MassCsr M;
+	M.n = n;
+	M.row_ptr.assign(static_cast<size_t>(n) + 1, 0);
+	M.diag.assign(static_cast<size_t>(n), 0.0);
 	for (int i = 0; i < n; ++i) {
-		const double d = A[static_cast<size_t>(i) * n + i];
-		if (std::fabs(d) < 1e-300) throw std::runtime_error("galerkin: a zero diagonal in the influence matrix");
-		dinv[i] = 1.0 / d;
+		auto& r = rows[i];
+		std::sort(r.begin(), r.end(), [](const std::pair<int, double>& x, const std::pair<int, double>& y) { return x.first < y.first; });
+		for (size_t k = 0; k < r.size(); ++k) {
+			if (!M.col.empty() && static_cast<size_t>(M.row_ptr[i]) < M.col.size() && M.col.back() == r[k].first) { M.val.back() += r[k].second; continue; }
+			M.col.push_back(r[k].first);
+			M.val.push_back(r[k].second);
+		}
+		if (r.empty()) { M.col.push_back(i); M.val.push_back(1.0); }
+		M.row_ptr[i + 1] = static_cast<int>(M.col.size());
+		for (int k = M.row_ptr[i]; k < M.row_ptr[i + 1]; ++k) if (M.col[k] == i) M.diag[i] = M.val[k];
+		if (M.diag[i] == 0.0) M.diag[i] = 1.0;
 	}
-	auto apply = [&](const std::vector<double>& y, std::vector<double>& out) {
-		std::vector<double> t(n);
-		for (int i = 0; i < n; ++i) t[i] = dinv[i] * y[i];
-		MatVec(A, t, out, n, threads);
-	};
+	return M;
+}
+
+// Serial on purpose: the product is ~20 N flops, under a tenth of a
+// millisecond at 10^4 unknowns, below the cost of waking a thread pool.
+void MassMatVec(const MassCsr& M, const std::vector<double>& x, std::vector<double>& y) {
+	y.resize(x.size());
+	for (int i = 0; i < M.n; ++i) {
+		double s = 0.0;
+		for (int k = M.row_ptr[i]; k < M.row_ptr[i + 1]; ++k) s += M.val[k] * x[M.col[k]];
+		y[i] = s;
+	}
+}
+
+// Returns the iterations taken.
+int MassSolveCg(const MassCsr& M, const std::vector<double>& r, std::vector<double>& z, int max_iter, double tol) {
+	const size_t n = r.size();
+	z.assign(n, 0.0);
+	std::vector<double> res = r, p(n), q(n), zz(n);
+	auto dot = [](const std::vector<double>& a, const std::vector<double>& b) { double s = 0.0; for (size_t i = 0; i < a.size(); ++i) s += a[i] * b[i]; return s; };
+	for (size_t i = 0; i < n; ++i) zz[i] = res[i] / M.diag[i];
+	p = zz;
+	double rz = dot(res, zz);
+	const double r0 = std::sqrt(dot(r, r));
+	if (!(r0 > 0.0)) return 0;
+	int it = 0;
+	for (; it < max_iter; ++it) {
+		MassMatVec(M, p, q);
+		const double pq = dot(p, q);
+		if (!(std::fabs(pq) > 0.0)) break;
+		const double alpha = rz / pq;
+		for (size_t i = 0; i < n; ++i) { z[i] += alpha * p[i]; res[i] -= alpha * q[i]; }
+		if (std::sqrt(dot(res, res)) < tol * r0) { ++it; break; }
+		for (size_t i = 0; i < n; ++i) zz[i] = res[i] / M.diag[i];
+		const double rz_new = dot(res, zz);
+		const double beta = rz_new / rz;
+		rz = rz_new;
+		for (size_t i = 0; i < n; ++i) p[i] = zz[i] + beta * p[i];
+	}
+	return it;
+}
+
+using Precond = std::function<void(const std::vector<double>&, std::vector<double>&)>;
+
+// Right-preconditioned restarted GMRES in its flexible form (Saad 1993):
+// the preconditioned vectors z_k = P v_k are kept and the update is
+// x += Z coef, so P may vary from one application to the next -- the mass
+// solve is an inexact inner CG. The residual reported is the true one.
+double SolveGmres(const std::vector<double>& A, const std::vector<double>& b, std::vector<double>& x, int n, int threads, double tol, int m, int max_iter, int& iters, const Precond& P) {
 	auto norm = [](const std::vector<double>& v) { double s = 0.0; for (double a : v) s += a * a; return std::sqrt(s); };
 	const double bnorm = std::max(norm(b), 1e-300);
-	std::vector<double> y(n, 0.0);
-	for (int i = 0; i < n; ++i) y[i] = A[static_cast<size_t>(i) * n + i] * x[i];
-	std::vector<double> r(n), Ay(n);
+	x.assign(static_cast<size_t>(n), 0.0);
+	std::vector<double> r(n), Ax(n);
 	iters = 0;
 	double rel = 1.0;
 	while (iters < max_iter) {
-		apply(y, Ay);
-		for (int i = 0; i < n; ++i) r[i] = b[i] - Ay[i];
+		MatVec(A, x, Ax, n, threads);
+		for (int i = 0; i < n; ++i) r[i] = b[i] - Ax[i];
 		double beta = norm(r);
 		rel = beta / bnorm;
 		if (rel < tol) break;
-		std::vector<std::vector<double>> V;
+		std::vector<std::vector<double>> V, Z;
 		V.push_back(r);
 		for (double& a : V[0]) a /= beta;
 		std::vector<double> H(static_cast<size_t>(m + 1) * m, 0.0);
@@ -448,8 +576,10 @@ double SolveGmres(const std::vector<double>& A, const std::vector<double>& b, st
 		g[0] = beta;
 		int k = 0;
 		for (; k < m && iters < max_iter; ++k, ++iters) {
-			std::vector<double> w(n);
-			apply(V[k], w);
+			std::vector<double> w(n), z(n);
+			P(V[k], z);
+			MatVec(A, z, w, n, threads);
+			Z.push_back(std::move(z));
 			for (int i = 0; i <= k; ++i) {
 				double h = 0.0;
 				for (int q = 0; q < n; ++q) h += w[q] * V[i][q];
@@ -484,14 +614,34 @@ double SolveGmres(const std::vector<double>& A, const std::vector<double>& b, st
 			const double d = H[static_cast<size_t>(i) * m + i];
 			coef[i] = std::fabs(d) > 1e-300 ? s / d : 0.0;
 		}
-		for (int j = 0; j < k; ++j) for (int q = 0; q < n; ++q) y[q] += coef[j] * V[j][q];
+		for (int j = 0; j < k; ++j) for (int q = 0; q < n; ++q) x[q] += coef[j] * Z[j][q];
 		if (rel < tol) break;
 	}
-	apply(y, Ay);
-	for (int i = 0; i < n; ++i) r[i] = b[i] - Ay[i];
+	MatVec(A, x, Ax, n, threads);
+	for (int i = 0; i < n; ++i) r[i] = b[i] - Ax[i];
 	rel = norm(r) / bnorm;
-	for (int i = 0; i < n; ++i) x[i] = dinv[i] * y[i];
 	return rel;
+}
+
+Precond JacobiPreconditioner(const std::vector<double>& A, int n) {
+	std::vector<double> dinv(n);
+	for (int i = 0; i < n; ++i) {
+		const double d = A[static_cast<size_t>(i) * n + i];
+		if (std::fabs(d) < 1e-300) throw std::runtime_error("galerkin: a zero diagonal in the influence matrix");
+		dinv[i] = 1.0 / d;
+	}
+	return [dinv](const std::vector<double>& y, std::vector<double>& out) { out.resize(y.size()); for (size_t i = 0; i < y.size(); ++i) out[i] = dinv[i] * y[i]; };
+}
+
+// P = (-1/2 M)^-1: the free term's inverse, so that A P = I - 2 K M^-1 is
+// the identity plus a compact part.
+Precond MassPreconditioner(const MassCsr* M, const Options& options) {
+	const int max_iter = std::max(1, options.mass_cg_max_iterations);
+	const double tol = options.mass_cg_tolerance;
+	return [M, max_iter, tol](const std::vector<double>& y, std::vector<double>& out) {
+		MassSolveCg(*M, y, out, max_iter, tol);
+		for (double& v : out) v *= -2.0;
+	};
 }
 
 void TransposeInPlace(std::vector<double>& A, int n, int threads) {
@@ -577,33 +727,8 @@ template <class T> bool WakeMap(const PanelT<T>& fp, const V3<T>* corner, const 
 	return true;
 }
 
-// The distance from P to the triangle (a, b, c) (Ericson 5.1.5).
-double PointTriangleDistance(const Vec3& P, const Vec3& a, const Vec3& b, const Vec3& c) {
-	const Vec3 ab = b - a, ac = c - a, ap = P - a;
-	const double d1 = aerotelic::Dot(ab, ap), d2 = aerotelic::Dot(ac, ap);
-	if (d1 <= 0.0 && d2 <= 0.0) return aerotelic::Length(ap);
-	const Vec3 bp = P - b;
-	const double d3 = aerotelic::Dot(ab, bp), d4 = aerotelic::Dot(ac, bp);
-	if (d3 >= 0.0 && d4 <= d3) return aerotelic::Length(bp);
-	const double vc = d1 * d4 - d3 * d2;
-	if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) { const double v = d1 / (d1 - d3); return aerotelic::Length(P - (a + ab * v)); }
-	const Vec3 cp = P - c;
-	const double d5 = aerotelic::Dot(ab, cp), d6 = aerotelic::Dot(ac, cp);
-	if (d6 >= 0.0 && d5 <= d6) return aerotelic::Length(cp);
-	const double vb = d5 * d2 - d1 * d6;
-	if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) { const double w = d2 / (d2 - d6); return aerotelic::Length(P - (a + ac * w)); }
-	const double va = d3 * d6 - d5 * d4;
-	if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) { const double w = (d4 - d3) / ((d4 - d3) + (d5 - d6)); return aerotelic::Length(P - (b + (c - b) * w)); }
-	const double denom = 1.0 / (va + vb + vc);
-	const double v = vb * denom, w = vc * denom;
-	return aerotelic::Length(P - (a + ab * v + ac * w));
-}
-
 double PointPanelDistance(const Vec3& P, const PanelT<double>& p) {
-	const Vec3 c0 = ToVec3(p.corner[0]), c1 = ToVec3(p.corner[1]), c2 = ToVec3(p.corner[2]);
-	const double d0 = PointTriangleDistance(P, c0, c1, c2);
-	if (p.n == 3) return d0;
-	return std::min(d0, PointTriangleDistance(P, c0, c2, ToVec3(p.corner[3])));
+	return PointPolygonDistanceT(V3<double>(P), p.corner, p.n);
 }
 
 // ---------------------------------------------------------------------------
@@ -744,6 +869,11 @@ template <class T> void ElementLoads(const V3<T>* v, const T* mu_n, const Vec3& 
 		const V3<T> vq = Vt + g;
 		T cp = T(1.0) - LengthSq(vq) / (vinf * vinf);
 		bool capped = false;
+		// The cap is a hard clamp, frozen in the adjoint, on purpose: a C1
+		// soft cap was tried (2026-12-23) and made the needle panels' Cp
+		// derivative (a quadratic's gradient across a 1e-5 height) flow
+		// into CFy and CMz with a size no difference could follow; the
+		// capped panels are needles whose pressures are not trusted anyway.
 		if (cap) {
 			if (cap->capped[q]) { capped = true; cp = T(cap->cp[q]); }
 		} else if (vmax > 0.0 && Value(LengthSq(vq)) > vmax * vmax) {
@@ -808,6 +938,9 @@ struct Workspace {
 	DenseLuFactors lu;              // kept for the direct path
 	bool direct = true;
 	std::vector<double> rhs, mu;
+	std::vector<MassBlock> mass;    // the P2 mass matrix (the preconditioner)
+	std::vector<double> mass_diag;
+	MassCsr mass_csr;
 	// outer rules
 	TriangleRule rule_self;
 	// post-processing records
@@ -816,15 +949,64 @@ struct Workspace {
 	long long pairs_self = 0, pairs_near = 0, pairs_mid = 0, pairs_far = 0;
 };
 
-const TriangleRule& PickRule(const Workspace& W, const PanelT<double>& test, const PanelT<double>& src, long long* counts) {
-	if (W.options.uniform_rule) { if (counts) ++counts[1]; return TriangleQuadrature(5); }
-	const double dist = PointPanelDistance(ToVec3(test.o), src);
-	const double r_i = test.extent;
-	if (dist < 2.0 * r_i) { if (counts) ++counts[0]; return W.rule_self; }
-	if (dist < W.options.near_radii * r_i) { if (counts) ++counts[1]; return TriangleQuadrature(5); }
-	if (dist < W.options.mid_radii * r_i) { if (counts) ++counts[2]; return TriangleQuadrature(4); }
+// The outer rule of a pair: by x = (distance from the test centroid to the
+// source polygon) / (the test element's extent) against the thresholds
+// 2 / near_radii / mid_radii between the rules [subdivided deg 5, deg 5,
+// deg 4, deg 2]; in a band of +-blend_width about a threshold BOTH rules
+// are used, weighted (1 - w, w) with w a smoothstep of x, so the
+// assembled matrix is a C1 function of the vertices.
+struct RuleChoice {
+	const TriangleRule* a = nullptr;
+	const TriangleRule* b = nullptr;   // null: a alone
+	double w = 0.0;                    // the weight of b
+	int threshold = -1;                // which threshold the band is on (0..2)
+	double x = 0.0;
+};
+
+const TriangleRule* RuleOfIndex(const Workspace& W, int k) {
+	switch (k) {
+		case 0: return &W.rule_self;
+		case 1: return &TriangleQuadrature(5);
+		case 2: return &TriangleQuadrature(4);
+		default: return &TriangleQuadrature(2);
+	}
+}
+
+double RuleThreshold(const Workspace& W, int k) { return k == 0 ? 2.0 : (k == 1 ? W.options.near_radii : W.options.mid_radii); }
+
+RuleChoice ChooseRule(const Workspace& W, const PanelT<double>& test, const PanelT<double>& src, long long* counts) {
+	RuleChoice c;
+	if (W.options.uniform_rule) { if (counts) ++counts[1]; c.a = &TriangleQuadrature(5); return c; }
+	c.x = PointPanelDistance(ToVec3(test.o), src) / std::max(test.extent, 1e-300);
+	const double blend = std::max(W.options.blend_width, 0.0);
+	for (int k = 0; k < 3; ++k) {
+		const double t = RuleThreshold(W, k);
+		if (c.x < t * (1.0 - blend)) { c.a = RuleOfIndex(W, k); if (counts) ++counts[k]; return c; }
+		if (c.x < t * (1.0 + blend)) {
+			c.a = RuleOfIndex(W, k);
+			c.b = RuleOfIndex(W, k + 1);
+			c.threshold = k;
+			c.w = Smoothstep((c.x - t * (1.0 - blend)) / (2.0 * blend * t));
+			if (counts) ++counts[k];
+			return c;
+		}
+	}
+	c.a = RuleOfIndex(W, 3);
 	if (counts) ++counts[3];
-	return TriangleQuadrature(2);
+	return c;
+}
+
+// The blend weight of a pair in a band over T: the same formula with the
+// test corners (slots 0..8 of the caller's seeding) and the source corners
+// (3n coordinates) as duals, so dw/dX comes out of it.
+template <class T> T BlendWeightT(const Workspace& W, const V3<T>* test_corner, const V3<T>* src_corner, int n, int threshold) {
+	const double blend = std::max(W.options.blend_width, 0.0);
+	const double t = RuleThreshold(W, threshold);
+	const V3<T> o = (test_corner[0] + test_corner[1] + test_corner[2]) * (1.0 / 3.0);
+	T extent(0.0);
+	for (int k = 0; k < 3; ++k) { const T r = Length(test_corner[k] - o); if (Value(r) > Value(extent)) extent = r; }
+	const T x = PointPolygonDistanceT(o, src_corner, n) / extent;
+	return Smoothstep((x - t * (1.0 - blend)) / (2.0 * blend * t));
 }
 
 // ---- preparation: plan, topology, unknowns, sources, panels ----
@@ -1073,9 +1255,13 @@ void Assemble(Workspace& W, Result& res) {
 	long long counts[4] = {0, 0, 0, 0};
 	const int n_tests = static_cast<int>(W.panel_of_tri.size());
 	const double far_ratio = W.options.far_ratio;
+	const double blend = std::max(W.options.blend_width, 0.0);
+	W.mass.assign(static_cast<size_t>(n_tests), MassBlock{});
 
 	ParallelFor(static_cast<size_t>(n_tests), [&](size_t ti) {
 		const SourcePanel& test = W.panels[W.panel_of_tri[ti]];
+		MassBlock& mb = W.mass[ti];
+		for (int a = 0; a < 6; ++a) { mb.dof[a] = test.dof[a]; for (int b = 0; b < 6; ++b) mb.M[a][b] = 0.0; }
 		if (test.fp.degenerate) return;
 		thread_local std::vector<double> rows;
 		rows.assign(6 * NN, 0.0);
@@ -1084,25 +1270,24 @@ void Assemble(Workspace& W, Result& res) {
 		long long local[4] = {0, 0, 0, 0};
 		struct QPoint { Vec3 P; double w; std::array<double, 6> N; };
 		thread_local std::vector<QPoint> qpts;
-		auto points_of = [&](const TriangleRule& r) {
+		// The points of a rule, their weights scaled by `scale` (the blend).
+		auto points_of = [&](const TriangleRule& r, double scale) {
 			qpts.resize(r.points.size());
 			for (size_t q = 0; q < r.points.size(); ++q) {
 				const auto& l = r.points[q];
 				qpts[q].P = ToVec3(test.fp.corner[0] * l[0] + test.fp.corner[1] * l[1] + test.fp.corner[2] * l[2]);
-				qpts[q].w = r.weights[q] * area_i;
+				qpts[q].w = r.weights[q] * area_i * scale;
 				qpts[q].N = P2Basis(l);
 			}
 		};
 		for (size_t q = 0; q < rule_mass.points.size(); ++q) {
 			const std::array<double, 6> Nq = P2Basis(rule_mass.points[q]);
 			const double w = rule_mass.weights[q] * area_i;
-			for (int a = 0; a < 6; ++a) for (int b = 0; b < 6; ++b) rows[static_cast<size_t>(a) * NN + test.dof[b]] += -0.5 * w * Nq[a] * Nq[b];
+			for (int a = 0; a < 6; ++a) for (int b = 0; b < 6; ++b) { rows[static_cast<size_t>(a) * NN + test.dof[b]] += -0.5 * w * Nq[a] * Nq[b]; mb.M[a][b] += w * Nq[a] * Nq[b]; }
 		}
-		for (const SourcePanel& src : W.panels) {
-			if (src.fp.degenerate) continue;
-			points_of(PickRule(W, test.fp, src.fp, local));
+		auto source_points = [&](const SourcePanel& src) {
 			for (const QPoint& qp : qpts) {
-				const PotT<double> pot = PotentialsAtT(src.fp, V3<double>(qp.P), far_ratio);
+				const PotT<double> pot = PotentialsAtT(src.fp, V3<double>(qp.P), far_ratio, blend);
 				double g[6];
 				for (int a = 0; a < 6; ++a) {
 					double s = 0.0;
@@ -1117,11 +1302,10 @@ void Assemble(Workspace& W, Result& res) {
 					rhs6[a] -= wa * phi_s;
 				}
 			}
-		}
-		for (const WakePanel& wk : W.wakes) {
-			points_of(PickRule(W, test.fp, wk.fp, local));
+		};
+		auto wake_points = [&](const WakePanel& wk) {
 			for (const QPoint& qp : qpts) {
-				const PotT<double> pot = PotentialsAtT(wk.fp, V3<double>(qp.P), far_ratio);
+				const PotT<double> pot = PotentialsAtT(wk.fp, V3<double>(qp.P), far_ratio, blend);
 				double g[3];
 				for (int k = 0; k < 3; ++k) {
 					double s = 0.0;
@@ -1134,6 +1318,19 @@ void Assemble(Workspace& W, Result& res) {
 					for (int k = 0; k < 3; ++k) { row[wk.up[k]] += wa * g[k]; row[wk.lo[k]] -= wa * g[k]; }
 				}
 			}
+		};
+		for (const SourcePanel& src : W.panels) {
+			if (src.fp.degenerate) continue;
+			const RuleChoice rc = ChooseRule(W, test.fp, src.fp, local);
+			points_of(*rc.a, rc.b ? 1.0 - rc.w : 1.0);
+			source_points(src);
+			if (rc.b) { points_of(*rc.b, rc.w); source_points(src); }
+		}
+		for (const WakePanel& wk : W.wakes) {
+			const RuleChoice rc = ChooseRule(W, test.fp, wk.fp, local);
+			points_of(*rc.a, rc.b ? 1.0 - rc.w : 1.0);
+			wake_points(wk);
+			if (rc.b) { points_of(*rc.b, rc.w); wake_points(wk); }
 		}
 		for (int a = 0; a < 6; ++a) {
 			const int r = test.dof[a];
@@ -1149,6 +1346,9 @@ void Assemble(Workspace& W, Result& res) {
 	W.pairs_self = counts[0]; W.pairs_near = counts[1]; W.pairs_mid = counts[2]; W.pairs_far = counts[3];
 	res.pairs_self = counts[0]; res.pairs_near = counts[1]; res.pairs_mid = counts[2]; res.pairs_far = counts[3];
 	for (size_t r = 0; r < NN; ++r) if (W.A[r * NN + r] == 0.0) { W.A[r * NN + r] = 1.0; W.rhs[r] = 0.0; }
+	W.mass_diag.assign(NN, 0.0);
+	for (const MassBlock& b : W.mass) for (int a = 0; a < 6; ++a) if (b.dof[a] >= 0) W.mass_diag[b.dof[a]] += b.M[a][a];
+	W.mass_csr = BuildMassCsr(W.mass, static_cast<int>(NN));
 }
 
 void SolveSystem(Workspace& W, Result& res, bool keep_for_adjoint) {
@@ -1168,12 +1368,148 @@ void SolveSystem(Workspace& W, Result& res, bool keep_for_adjoint) {
 	} else {
 		W.direct = false;
 		sol.direct = false;
-		sol.residual = SolveGmres(W.A, W.rhs, W.mu, N, threads, W.options.base.gmres_tolerance, W.options.base.gmres_restart, W.options.base.gmres_max_iterations, sol.iterations);
+		const Precond P = W.options.preconditioner == Options::Preconditioner::Mass ? MassPreconditioner(&W.mass_csr, W.options) : JacobiPreconditioner(W.A, N);
+		sol.residual = SolveGmres(W.A, W.rhs, W.mu, N, threads, W.options.base.gmres_tolerance, W.options.base.gmres_restart, W.options.base.gmres_max_iterations, sol.iterations, P);
 		if (!(sol.residual < 1e-4)) throw std::runtime_error("galerkin: GMRES did not converge (relative residual " + std::to_string(sol.residual) + " after " + std::to_string(sol.iterations) + " iterations)");
 		if (!keep_for_adjoint) { W.A.clear(); W.A.shrink_to_fit(); }
 	}
 	res.mu = W.mu;
 	sol.unknowns = N;
+}
+
+// ---------------------------------------------------------------------------
+// The Trefftz-plane induced drag, over T
+// ---------------------------------------------------------------------------
+//
+// Far downstream every shed edge's sheet is a straight trace in the plane
+// normal to the stream: the projection of the strip's far end (a_end, b_end)
+// along d. The doublet jump Gamma(s) is the edge's quadratic (nodes a, b,
+// midpoint), so the trailing vorticity density along +d is kappa(s) =
+// sigma dGamma/ds, sigma = (n_w x s_hat) . d the sheet's orientation (-1 for
+// a strip built as (b, a, a', b'), +1 for its image: vorticity is axial). The
+// kinetic energy per unit length of the two-dimensional flow of these
+// filaments is T = -(rho / 4 pi) INT INT kappa kappa' ln|r - r'| (Kelvin:
+// sum kappa ds = 0), and T is the induced drag: C_Di = -(1 / (2 pi V^2 S))
+// INT INT kappa(s) kappa(s') ln|r(s) - r(s')| ds ds'. The inner integral
+// over a straight trace with linear kappa is closed form (a 2-D source
+// panel of linear strength), the outer by Gauss-Legendre on four
+// sub-intervals of each trace (the integrand has x ln x ends at a shared
+// endpoint).
+
+template <class T> struct TStrip {
+	T p0x, p0y, p1x, p1y;   // the trace's ends in the Trefftz plane (e1, e2)
+	T gamma[3];             // Gamma at a, at b, at the midpoint
+	double sign = -1.0;
+};
+
+template <class T> void TrefftzTrace(const V3<T>& a_end, const V3<T>& b_end, const Vec3& e1, const Vec3& e2, TStrip<T>& s) {
+	const V3<T> E1(e1), E2(e2);
+	s.p0x = Dot(a_end, E1); s.p0y = Dot(a_end, E2);
+	s.p1x = Dot(b_end, E1); s.p1y = Dot(b_end, E2);
+}
+
+// INT_0^L (k0 + k1 s') ln|r - p(s')| ds' for the trace of `j` and the point (rx, ry).
+template <class T> T TrefftzInnerT(const TStrip<T>& j, const T& k0, const T& k1, const T& rx, const T& ry) {
+	const T tx0 = j.p1x - j.p0x, ty0 = j.p1y - j.p0y;
+	const T L = sqrt(tx0 * tx0 + ty0 * ty0);
+	const T tx = tx0 / L, ty = ty0 / L;
+	const T nx = -ty, ny = tx;
+	const T x = (rx - j.p0x) * tx + (ry - j.p0y) * ty;
+	const T h = (rx - j.p0x) * nx + (ry - j.p0y) * ny;
+	const bool flat = std::fabs(Value(h)) < 1e-13 * Value(L);
+	auto F0 = [&](const T& u) {
+		const T q = FloorAt(u * u + h * h, 1e-300);
+		T f = u * log(q) * 0.5 - u;
+		if (!flat) f += h * atan(u / h);
+		return f;
+	};
+	auto F1 = [&](const T& u) {
+		const T q = FloorAt(u * u + h * h, 1e-300);
+		return (q * log(q) - u * u) * 0.25;
+	};
+	const T u1 = -x, u2 = L - x;
+	return (k0 + k1 * x) * (F0(u2) - F0(u1)) + k1 * (F1(u2) - F1(u1));
+}
+
+template <class T> T TrefftzDragT(const std::vector<TStrip<T>>& S, double vinf, double area) {
+	static const double gx[6] = {-0.9324695142031521, -0.6612093864662645, -0.2386191860831969, 0.2386191860831969, 0.6612093864662645, 0.9324695142031521};
+	static const double gw[6] = {0.1713244923791704, 0.3607615730481386, 0.4679139345726910, 0.4679139345726910, 0.3607615730481386, 0.1713244923791704};
+	T E(0.0);
+	for (const TStrip<T>& i : S) {
+		const T dx = i.p1x - i.p0x, dy = i.p1y - i.p0y;
+		const T Li = sqrt(dx * dx + dy * dy);
+		const T c0 = i.gamma[0] * (-3.0) - i.gamma[1] + i.gamma[2] * 4.0;
+		const T c1 = i.gamma[0] * 4.0 + i.gamma[1] * 4.0 - i.gamma[2] * 8.0;
+		for (int sub = 0; sub < 4; ++sub) {
+			for (int q = 0; q < 6; ++q) {
+				const double sh = (sub + 0.5 * (gx[q] + 1.0)) / 4.0;   // s_hat in [0, 1]
+				const double w = 0.5 * gw[q] / 4.0;                     // over s_hat
+				const T kappa = (c0 + c1 * sh) * (i.sign / 1.0) / Li;  // per unit s
+				const T rx = i.p0x + dx * sh, ry = i.p0y + dy * sh;
+				T phi(0.0);
+				for (const TStrip<T>& j : S) {
+					const T djx = j.p1x - j.p0x, djy = j.p1y - j.p0y;
+					const T Lj = sqrt(djx * djx + djy * djy);
+					const T cj0 = j.gamma[0] * (-3.0) - j.gamma[1] + j.gamma[2] * 4.0;
+					const T cj1 = j.gamma[0] * 4.0 + j.gamma[1] * 4.0 - j.gamma[2] * 8.0;
+					const T k0 = cj0 * (j.sign) / Lj, k1 = cj1 * (j.sign) / (Lj * Lj);
+					phi += TrefftzInnerT(j, k0, k1, rx, ry);
+				}
+				E += kappa * phi * (w * Li);   // ds = L ds_hat
+			}
+		}
+	}
+	return E * (-1.0 / (2.0 * kPi * vinf * vinf * std::max(area, 1e-300)));
+}
+
+// The Trefftz-plane basis normal to the stream.
+void TrefftzBasis(const Vec3& d, Vec3& e1, Vec3& e2) {
+	Vec3 up{0.0, 0.0, 1.0};
+	if (std::fabs(aerotelic::Dot(d, up)) > 0.9) up = Vec3{0.0, 1.0, 0.0};
+	e1 = Normalized(aerotelic::Cross(d, up));
+	e2 = aerotelic::Cross(d, e1);
+}
+
+// The strips of a solved case as TStrip<double>: the originals and, with
+// the plane, their images. `strip_index` says which plan strip each is
+// (the image's the same index) and `image` which are images.
+void TrefftzStrips(const Workspace& W, const std::vector<double>& mu, const Result& res, std::vector<TStrip<double>>& out, std::vector<int>& strip_index, std::vector<char>& image) {
+	out.clear(); strip_index.clear(); image.clear();
+	Vec3 e1, e2;
+	TrefftzBasis(W.d, e1, e2);
+	for (size_t k = 0; k < W.plan.strips.size(); ++k) {
+		const tripanel::WakeStrip& w = W.plan.strips[k];
+		const tripanel::WakePlan::PreparedBody& pb = W.plan.bodies[w.body];
+		const BodyDofs& D = res.dofs[w.body];
+		const int tu = w.upper - pb.first_panel, tl = w.lower - pb.first_panel;
+		const int va = W.plan.strip_vertices[k][0], vb = W.plan.strip_vertices[k][1];
+		auto nodes = [&](int t, int* o) {
+			const auto& tr = pb.mesh.triangles[t];
+			int ca = -1, cb = -1;
+			for (int c = 0; c < 3; ++c) { if (tr[c] == va) ca = c; if (tr[c] == vb) cb = c; }
+			if (ca < 0 || cb < 0) return false;
+			o[0] = D.doublet[t][ca]; o[1] = D.doublet[t][cb]; o[2] = D.doublet[t][3 + ((cb == (ca + 1) % 3) ? ca : cb)];
+			return true;
+		};
+		int up[3], lo[3];
+		if (!nodes(tu, up) || !nodes(tl, lo) || w.a_path.size() < 2) continue;
+		TStrip<double> s;
+		for (int i = 0; i < 3; ++i) s.gamma[i] = mu[up[i]] - mu[lo[i]];
+		// The orientation from the first quad (b, a, a', b').
+		const Vec3 a = w.a_path[0], b = w.b_path[0];
+		const Vec3 nw = Normalized(aerotelic::Cross(a - b, w.a_path[1] - b));
+		const Vec3 sh = Normalized(b - a);
+		s.sign = aerotelic::Dot(aerotelic::Cross(nw, sh), W.d) < 0.0 ? -1.0 : 1.0;
+		TrefftzTrace(V3<double>(w.a_path.back()), V3<double>(w.b_path.back()), e1, e2, s);
+		out.push_back(s); strip_index.push_back(static_cast<int>(k)); image.push_back(0);
+		if (W.mirrored) {
+			TStrip<double> m = s;
+			m.sign = -s.sign;
+			auto mirror = [&](Vec3 p) { p.y = 2.0 * W.y0 - p.y; return p; };
+			TrefftzTrace(V3<double>(mirror(w.a_path.back())), V3<double>(mirror(w.b_path.back())), e1, e2, m);
+			out.push_back(m); strip_index.push_back(static_cast<int>(k)); image.push_back(1);
+		}
+	}
 }
 
 // ---- post-processing ----
@@ -1295,6 +1631,17 @@ void Post(Workspace& W, Result& res) {
 		}
 	}
 	if (any) sol.lift_from_wake = 2.0 / (vinf * std::max(W.options.base.reference_area, 1e-300)) * lift;
+	res.has_trefftz_drag = false;
+	if (any && W.options.trefftz_drag) {
+		std::vector<TStrip<double>> strips;
+		std::vector<int> idx;
+		std::vector<char> img;
+		TrefftzStrips(W, W.mu, res, strips, idx, img);
+		if (!strips.empty()) {
+			res.induced_drag_trefftz = TrefftzDragT(strips, vinf, W.options.base.reference_area);
+			res.has_trefftz_drag = true;
+		}
+	}
 	sol.seconds_influence = res.seconds_influence;
 	sol.seconds_solve = res.seconds_solve;
 }
@@ -1383,8 +1730,22 @@ Potentials FarPotentials(const FlatPanel& p, const Vec3& P) {
 	return out;
 }
 
+double TrefftzInducedDrag(const std::vector<TrefftzStrip>& strips, const Vec3& free_stream, double reference_area) {
+	const double vinf = aerotelic::Length(free_stream);
+	if (!(vinf > 0.0) || strips.empty()) return 0.0;
+	Vec3 e1, e2;
+	TrefftzBasis(free_stream * (1.0 / vinf), e1, e2);
+	std::vector<TStrip<double>> S(strips.size());
+	for (size_t k = 0; k < strips.size(); ++k) {
+		for (int i = 0; i < 3; ++i) S[k].gamma[i] = strips[k].gamma[i];
+		S[k].sign = strips[k].sign;
+		TrefftzTrace(V3<double>(strips[k].a), V3<double>(strips[k].b), e1, e2, S[k]);
+	}
+	return TrefftzDragT(S, vinf, reference_area);
+}
+
 Potentials PanelPotentials(const FlatPanel& p, const Vec3& P, double far_ratio) {
-	const PotT<double> r = PotentialsAtT(ToPanelT(p), V3<double>(P), far_ratio);
+	const PotT<double> r = PotentialsAtT(ToPanelT(p), V3<double>(P), far_ratio, 0.0);
 	Potentials out;
 	for (int c = 0; c < 3; ++c) out.source[c] = r.source[c];
 	for (int c = 0; c < 6; ++c) out.doublet[c] = r.doublet[c];
@@ -1400,7 +1761,7 @@ KernelJacobian PanelNodalJacobian(const Vec3* corners, const Vec3& P, double far
 	D C[6][6];
 	DoubletMap(p, nodes, C);
 	const V3<D> Pd{D::Var(P.x, 9), D::Var(P.y, 10), D::Var(P.z, 11)};
-	const PotT<D> r = PotentialsAtT(p, Pd, far_ratio);
+	const PotT<D> r = PotentialsAtT(p, Pd, far_ratio, 0.0);
 	KernelJacobian out;
 	for (int b = 0; b < 6; ++b) {
 		D g(0.0);
@@ -1428,7 +1789,7 @@ std::array<double, 9> PanelNodalValues(const Vec3* corners, const Vec3& P, doubl
 	const V3<double> nodes[6] = {v[0], v[1], v[2], (v[0] + v[1]) * 0.5, (v[1] + v[2]) * 0.5, (v[2] + v[0]) * 0.5};
 	double C[6][6];
 	DoubletMap(p, nodes, C);
-	const PotT<double> r = PotentialsAtT(p, V3<double>(P), far_ratio);
+	const PotT<double> r = PotentialsAtT(p, V3<double>(P), far_ratio, 0.0);
 	std::array<double, 9> out{};
 	for (int b = 0; b < 6; ++b) { double g = 0.0; for (int c = 0; c < 6; ++c) g += r.doublet[c] * C[b][c]; out[b] = g; }
 	for (int k = 0; k < 3; ++k) {
@@ -1449,7 +1810,7 @@ KernelJacobian PanelPotentialsJacobian(const Vec3* corners, const Vec3& P, doubl
 	for (int k = 0; k < 3; ++k) v[k] = V3<D>{D::Var(corners[k].x, 3 * k), D::Var(corners[k].y, 3 * k + 1), D::Var(corners[k].z, 3 * k + 2)};
 	const PanelT<D> p = MakePanelT(v, 3);
 	const V3<D> Pd{D::Var(P.x, 9), D::Var(P.y, 10), D::Var(P.z, 11)};
-	const PotT<D> r = PotentialsAtT(p, Pd, far_ratio);
+	const PotT<D> r = PotentialsAtT(p, Pd, far_ratio, 0.0);
 	KernelJacobian out;
 	for (int c = 0; c < 3; ++c) { out.value[c] = r.source[c].v; for (int s = 0; s < 12; ++s) out.d[c][s] = r.source[c].d[s]; }
 	for (int c = 0; c < 6; ++c) { out.value[3 + c] = r.doublet[c].v; for (int s = 0; s < 12; ++s) out.d[3 + c][s] = r.doublet[c].d[s]; }
@@ -1504,12 +1865,15 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 	const size_t NN = static_cast<size_t>(N);
 	Sensitivity S;
 	const bool have_wake = res.solution.lift_from_wake.has_value();
-	const int NF = have_wake ? 7 : 6;
+	const bool have_drag = have_wake && res.has_trefftz_drag;
+	const int NF = 6 + (have_wake ? 1 : 0) + (have_drag ? 1 : 0);
 	S.names = {"CFx", "CFy", "CFz", "CMx", "CMy", "CMz"};
 	if (have_wake) S.names.push_back("CL_wake");
+	if (have_drag) S.names.push_back("CDi_trefftz");
 	S.values = {res.solution.force_coefficient.x, res.solution.force_coefficient.y, res.solution.force_coefficient.z,
 		res.solution.moment_coefficient.x, res.solution.moment_coefficient.y, res.solution.moment_coefficient.z};
 	if (have_wake) S.values.push_back(*res.solution.lift_from_wake);
+	if (have_drag) S.values.push_back(res.induced_drag_trefftz);
 	const size_t NB = W.plan.bodies.size();
 	S.d_vertex.assign(NF, std::vector<std::vector<Vec3>>(NB));
 	for (int f = 0; f < NF; ++f) for (size_t bi = 0; bi < NB; ++bi) S.d_vertex[f][bi].assign(W.plan.bodies[bi].mesh.vertices.size(), Vec3{0.0, 0.0, 0.0});
@@ -1582,6 +1946,102 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 			S.d_vertex[f][w.body][va] -= dgeom_ddl * (scale * w.mu);
 		}
 	}
+	if (have_drag) {
+		// The Trefftz drag: every ordered pair of traces over Dual<18> (the
+		// first strip's three circulations in slots 0-2 and its edge's two
+		// vertices in 6-11; the second's in 3-5 and 12-17; the same strip in
+		// both roles for the self pair), the frozen far-wake offsets added
+		// after seeding, the image's points mirrored from the seeded vertices.
+		const int f = 6 + (have_wake ? 1 : 0);
+		using D18 = Dual<18>;
+		std::vector<TStrip<double>> strips;
+		std::vector<int> idx;
+		std::vector<char> img;
+		TrefftzStrips(W, W.mu, res, strips, idx, img);
+		Vec3 e1, e2;
+		TrefftzBasis(W.d, e1, e2);
+		struct Ends { Vec3 a, b, off_a, off_b; int va, vb, body; int up[3], lo[3]; };
+		std::vector<Ends> ends(strips.size());
+		for (size_t s = 0; s < strips.size(); ++s) {
+			const tripanel::WakeStrip& w = W.plan.strips[idx[s]];
+			const tripanel::WakePlan::PreparedBody& pb = W.plan.bodies[w.body];
+			const BodyDofs& D = res.dofs[w.body];
+			Ends& e = ends[s];
+			e.body = w.body;
+			e.va = W.plan.strip_vertices[idx[s]][0]; e.vb = W.plan.strip_vertices[idx[s]][1];
+			e.a = pb.mesh.vertices[e.va]; e.b = pb.mesh.vertices[e.vb];
+			e.off_a = w.a_path.back() - w.a_path[0]; e.off_b = w.b_path.back() - w.b_path[0];
+			const int tu = w.upper - pb.first_panel, tl = w.lower - pb.first_panel;
+			auto nodes = [&](int t, int* o) {
+				const auto& tr = pb.mesh.triangles[t];
+				int ca = -1, cb = -1;
+				for (int c = 0; c < 3; ++c) { if (tr[c] == e.va) ca = c; if (tr[c] == e.vb) cb = c; }
+				o[0] = D.doublet[t][ca]; o[1] = D.doublet[t][cb]; o[2] = D.doublet[t][3 + ((cb == (ca + 1) % 3) ? ca : cb)];
+			};
+			nodes(tu, e.up); nodes(tl, e.lo);
+		}
+		auto seeded = [&](size_t s, int gslot, int vslot) {
+			TStrip<D18> t;
+			for (int i = 0; i < 3; ++i) t.gamma[i] = D18::Var(strips[s].gamma[i], gslot + i);
+			const Ends& e = ends[s];
+			V3<D18> a{D18::Var(e.a.x, vslot), D18::Var(e.a.y, vslot + 1), D18::Var(e.a.z, vslot + 2)};
+			V3<D18> b{D18::Var(e.b.x, vslot + 3), D18::Var(e.b.y, vslot + 4), D18::Var(e.b.z, vslot + 5)};
+			Vec3 oa = e.off_a, ob = e.off_b;
+			if (img[s]) { a.y = D18(2.0 * W.y0) - a.y; b.y = D18(2.0 * W.y0) - b.y; oa.y = -oa.y; ob.y = -ob.y; }
+			t.sign = strips[s].sign;
+			TrefftzTrace(a + V3<D18>(oa), b + V3<D18>(ob), e1, e2, t);
+			return t;
+		};
+		const double scale_drag = -1.0 / (2.0 * kPi * vinf * vinf * std::max(options.base.reference_area, 1e-300));
+		std::vector<double> dG(3 * strips.size(), 0.0), dV(6 * strips.size(), 0.0);
+		std::mutex drag_lock;
+		ParallelFor(strips.size(), [&](size_t i) {
+			std::vector<double> dGl(3 * strips.size(), 0.0), dVl(6 * strips.size(), 0.0);
+			for (size_t j = 0; j < strips.size(); ++j) {
+				std::vector<TStrip<D18>> pair;
+				pair.push_back(seeded(i, 0, 6));
+				if (j != i) pair.push_back(seeded(j, 3, 12));
+				// The energy of i's trace against j's (and, for the self pair, against itself):
+				// E_ij = INT_i kappa_i phi_j, taken from TrefftzDragT on the two-strip set minus the two self terms? No:
+				// evaluate directly: kappa_i against the inner of j only.
+				const TStrip<D18>& si = pair[0];
+				const TStrip<D18>& sj = pair[j != i ? 1 : 0];
+				static const double gx[6] = {-0.9324695142031521, -0.6612093864662645, -0.2386191860831969, 0.2386191860831969, 0.6612093864662645, 0.9324695142031521};
+				static const double gw[6] = {0.1713244923791704, 0.3607615730481386, 0.4679139345726910, 0.4679139345726910, 0.3607615730481386, 0.1713244923791704};
+				const D18 dx = si.p1x - si.p0x, dy = si.p1y - si.p0y;
+				const D18 Li = sqrt(dx * dx + dy * dy);
+				const D18 c0 = si.gamma[0] * (-3.0) - si.gamma[1] + si.gamma[2] * 4.0;
+				const D18 c1 = si.gamma[0] * 4.0 + si.gamma[1] * 4.0 - si.gamma[2] * 8.0;
+				const D18 djx = sj.p1x - sj.p0x, djy = sj.p1y - sj.p0y;
+				const D18 Lj = sqrt(djx * djx + djy * djy);
+				const D18 cj0 = sj.gamma[0] * (-3.0) - sj.gamma[1] + sj.gamma[2] * 4.0;
+				const D18 cj1 = sj.gamma[0] * 4.0 + sj.gamma[1] * 4.0 - sj.gamma[2] * 8.0;
+				const D18 k0 = cj0 * sj.sign / Lj, k1 = cj1 * sj.sign / (Lj * Lj);
+				D18 E(0.0);
+				for (int sub = 0; sub < 4; ++sub) for (int q = 0; q < 6; ++q) {
+					const double sh = (sub + 0.5 * (gx[q] + 1.0)) / 4.0, w = 0.5 * gw[q] / 4.0;
+					const D18 kappa = (c0 + c1 * sh) * si.sign / Li;
+					const D18 rx = si.p0x + dx * sh, ry = si.p0y + dy * sh;
+					E += kappa * TrefftzInnerT(sj, k0, k1, rx, ry) * (w * Li);
+				}
+				for (int k = 0; k < 3; ++k) dGl[3 * i + k] += E.d[k] * scale_drag;
+				for (int k = 0; k < 6; ++k) dVl[6 * i + k] += E.d[6 + k] * scale_drag;
+				if (j != i) {
+					for (int k = 0; k < 3; ++k) dGl[3 * j + k] += E.d[3 + k] * scale_drag;
+					for (int k = 0; k < 6; ++k) dVl[6 * j + k] += E.d[12 + k] * scale_drag;
+				}
+			}
+			std::lock_guard<std::mutex> guard(drag_lock);
+			for (size_t k = 0; k < dG.size(); ++k) dG[k] += dGl[k];
+			for (size_t k = 0; k < dV.size(); ++k) dV[k] += dVl[k];
+		}, threads, 1);
+		for (size_t s = 0; s < strips.size(); ++s) {
+			const Ends& e = ends[s];
+			for (int k = 0; k < 3; ++k) { dJ_dmu[f][e.up[k]] += dG[3 * s + k]; dJ_dmu[f][e.lo[k]] -= dG[3 * s + k]; }
+			S.d_vertex[f][e.body][e.va] += Vec3{dV[6 * s], dV[6 * s + 1], dV[6 * s + 2]};
+			S.d_vertex[f][e.body][e.vb] += Vec3{dV[6 * s + 3], dV[6 * s + 4], dV[6 * s + 5]};
+		}
+	}
 	S.seconds_post = std::chrono::duration<double>(Clock::now() - t_post0).count();
 
 	// ---- 2. the adjoint solves: A^T lambda_f = dJ_f/dmu ----
@@ -1592,9 +2052,10 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 		W.lu.lu.clear(); W.lu.lu.shrink_to_fit();
 	} else {
 		TransposeInPlace(W.A, N, threads);
+		const Precond P = options.preconditioner == Options::Preconditioner::Mass ? MassPreconditioner(&W.mass_csr, options) : JacobiPreconditioner(W.A, N);
 		for (int f = 0; f < NF; ++f) {
 			int iters = 0;
-			const double resid = SolveGmres(W.A, dJ_dmu[f], lambda[f], N, threads, options.base.gmres_tolerance, options.base.gmres_restart, options.base.gmres_max_iterations, iters);
+			const double resid = SolveGmres(W.A, dJ_dmu[f], lambda[f], N, threads, options.base.gmres_tolerance, options.base.gmres_restart, options.base.gmres_max_iterations, iters, P);
 			S.adjoint_iterations = std::max(S.adjoint_iterations, iters);
 			S.adjoint_residual = std::max(S.adjoint_residual, resid);
 			if (!(resid < 1e-4)) throw std::runtime_error("galerkin adjoint: GMRES on the transposed system did not converge for " + S.names[f]);
@@ -1665,6 +2126,7 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 	const long call_id = ++call_counter;
 	std::atomic<int> next_thread{0};
 	const double far_ratio = options.far_ratio;
+	const double blend = std::max(options.blend_width, 0.0);
 	const TriangleRule& rule_mass = TriangleQuadrature(5);
 	const int n_tests = static_cast<int>(W.panel_of_tri.size());
 	// The tangent assembly along a direction (diagnostics).
@@ -1697,7 +2159,7 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 			for (int i = 0; i < 9; ++i) dA[i] = A.d[i];
 		}
 		// Lambda at the test element's nodes, per functional.
-		double lam_n[7][6];
+		double lam_n[8][6];
 		for (int f = 0; f < NF; ++f) for (int a = 0; a < 6; ++a) lam_n[f][a] = lambda[f][test.dof[a]];
 		auto add_x = [&](int f, int vertex_global, int comp, double value) { ax[(static_cast<size_t>(f) * NV + vertex_global) * 3 + comp] += value; };
 		auto add_xm = [&](int f, int vertex_global, int comp, double value) { if (axm) (*axm)[(static_cast<size_t>(f) * NV + vertex_global) * 3 + comp] += value; };
@@ -1717,7 +2179,7 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 					for (int a = 0; a < 6; ++a) for (int b = 0; b < 6; ++b) trows[static_cast<size_t>(a) * NN + test.dof[b]] += -0.5 * rule_mass.weights[q] * dA_dir_i * Nq[a] * Nq[b];
 				}
 			}
-			double mass_sum[7] = {0, 0, 0, 0, 0, 0, 0};
+			double mass_sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 			for (size_t q = 0; q < rule_mass.points.size(); ++q) {
 				const std::array<double, 6> Nq = P2Basis(rule_mass.points[q]);
 				double muq = 0.0;
@@ -1736,14 +2198,57 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 		}
 		struct QPoint { Vec3 P; std::array<double, 3> lam; double w; std::array<double, 6> N; };
 		thread_local std::vector<QPoint> qpts;
-		auto points_of = [&](const TriangleRule& r) {
+		auto points_of = [&](const TriangleRule& r, double scale) {
 			qpts.resize(r.points.size());
 			for (size_t q = 0; q < r.points.size(); ++q) {
 				const auto& l = r.points[q];
 				qpts[q].P = ToVec3(test.fp.corner[0] * l[0] + test.fp.corner[1] * l[1] + test.fp.corner[2] * l[2]);
 				qpts[q].lam = l;
-				qpts[q].w = r.weights[q];
+				qpts[q].w = r.weights[q] * scale;
 				qpts[q].N = P2Basis(l);
+			}
+		};
+		// The blend weight's own derivative for a pair in a band: the test corners in
+		// slots 0-8, the source corners (3 or 4, or the wake quad through its edge's
+		// two vertices in slots 9-14 with the frozen offsets) after them.
+		auto blend_term = [&](const RuleChoice& rc, const SourcePanel* src, const WakePanel* wk, const double* Sa, const double* Sb) {
+			using D21 = Dual<21>;
+			V3<D21> tc[3];
+			for (int k = 0; k < 3; ++k) { const Vec3& p = pb.mesh.vertices[tr[k]]; tc[k] = V3<D21>{D21::Var(p.x, 3 * k), D21::Var(p.y, 3 * k + 1), D21::Var(p.z, 3 * k + 2)}; }
+			V3<D21> sc[4];
+			int n = 3, src_vg[4] = {-1, -1, -1, -1};
+			if (src) {
+				const tripanel::WakePlan::PreparedBody& sb = W.plan.bodies[src->body];
+				const auto& str = sb.mesh.triangles[src->tri];
+				const int order[3] = {0, 2, 1};
+				for (int k = 0; k < 3; ++k) {
+					const int vi = str[src->image ? order[k] : k];
+					src_vg[k] = static_cast<int>(vert_base[src->body] + vi);
+					const Vec3& p = sb.mesh.vertices[vi];
+					D21 y = D21::Var(p.y, 9 + 3 * k + 1);
+					if (src->image) y = D21(2.0 * W.y0) - y;
+					sc[k] = V3<D21>{D21::Var(p.x, 9 + 3 * k), y, D21::Var(p.z, 9 + 3 * k + 2)};
+				}
+			} else {
+				n = 4;
+				const tripanel::WakePlan::PreparedBody& sb = W.plan.bodies[wk->body];
+				const Vec3& a0 = sb.mesh.vertices[wk->va];
+				const Vec3& b0 = sb.mesh.vertices[wk->vb];
+				src_vg[0] = static_cast<int>(vert_base[wk->body] + wk->va);
+				src_vg[1] = static_cast<int>(vert_base[wk->body] + wk->vb);
+				V3<D21> a{D21::Var(a0.x, 9), D21::Var(a0.y, 10), D21::Var(a0.z, 11)}, b{D21::Var(b0.x, 12), D21::Var(b0.y, 13), D21::Var(b0.z, 14)};
+				Vec3 o0 = wk->off0, o1 = wk->off1;
+				if (wk->image) { a.y = D21(2.0 * W.y0) - a.y; b.y = D21(2.0 * W.y0) - b.y; o0.y = -o0.y; o1.y = -o1.y; }
+				if (!wk->image) { sc[0] = b + V3<D21>(o0); sc[1] = a + V3<D21>(o0); sc[2] = a + V3<D21>(o1); sc[3] = b + V3<D21>(o1); }
+				else { sc[0] = b + V3<D21>(o0); sc[1] = b + V3<D21>(o1); sc[2] = a + V3<D21>(o1); sc[3] = a + V3<D21>(o0); }
+			}
+			const D21 w = BlendWeightT(W, tc, sc, n, rc.threshold);
+			for (int f = 0; f < NF; ++f) {
+				const double coef = -area_i * (Sb[f] - Sa[f]);   // - lambda^T dR/dw
+				if (coef == 0.0) continue;
+				for (int k = 0; k < 3; ++k) for (int c = 0; c < 3; ++c) add_x(f, static_cast<int>(vbase + tr[k]), c, coef * w.d[3 * k + c]);
+				const int nsrc = src ? 3 : 2;
+				for (int k = 0; k < nsrc; ++k) for (int c = 0; c < 3; ++c) add_x(f, src_vg[k], c, coef * w.d[9 + 3 * k + c]);
 			}
 		};
 		// lambda^T dR/dX for a point: E = (sum_b g_b mu_b + phi_s) in duals; the
@@ -1763,7 +2268,7 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 			const SourcePanel& src = W.panels[j];
 			const SourcePanelAD& ad = pad[j];
 			if (src.fp.degenerate || ad.fp.degenerate) continue;
-			points_of(PickRule(W, test.fp, src.fp, nullptr));
+			const RuleChoice rc = ChooseRule(W, test.fp, src.fp, nullptr);
 			const size_t sbase = vert_base[src.body];
 			int src_vg[3];
 			for (int k = 0; k < 3; ++k) src_vg[k] = static_cast<int>(sbase + ad.vert[k]);
@@ -1774,9 +2279,13 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 				if (!self && src.body == test.body) for (int k = 0; k < 3 && !touching; ++k) for (int l = 0; l < 3; ++l) if (ad.vert[k] == tr[l]) { touching = true; break; }
 				skip_kernel = (debug->skip_self_pairs && self) || (debug->skip_touching_pairs && touching);
 			}
+			double Sa[8] = {0, 0, 0, 0, 0, 0, 0, 0}, Sb[8] = {0, 0, 0, 0, 0, 0, 0, 0};   // the pair's lambda-weighted integrals per rule, for the blend's derivative
+			for (int pass = 0; pass < (rc.b ? 2 : 1); ++pass) {
+			points_of(pass == 0 ? *rc.a : *rc.b, rc.b ? (pass == 0 ? 1.0 - rc.w : rc.w) : 1.0);
+			double* Spass = pass == 0 ? Sa : Sb;
 			for (const QPoint& qp : qpts) {
 				const V3<D12> P{D12::Var(qp.P.x, 9), D12::Var(qp.P.y, 10), D12::Var(qp.P.z, 11)};
-				const PotT<D12> pot = PotentialsAtT(ad.fp, P, far_ratio);
+				const PotT<D12> pot = PotentialsAtT(ad.fp, P, far_ratio, blend);
 				D12 Ed(0.0), Es(0.0);
 				for (int b = 0; b < 6; ++b) {
 					D12 g(0.0);
@@ -1810,27 +2319,27 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 					if (Lq == 0.0) continue;
 					if (!skip_kernel) accumulate(qp, Ed.d.data(), Ed.v, 9, src_vg, Lq, f, j, nullptr, true);
 					accumulate(qp, Es.d.data(), Es.v, 9, src_vg, Lq, f, j, dE_ds, false);
+					// the unscaled rule integral of this pass (qp.w carries the blend weight)
+					Spass[f] += (qp.w / (rc.b ? (pass == 0 ? 1.0 - rc.w : rc.w) : 1.0)) * Lq * (Ed.v + Es.v);
 				}
 			}
-		}
-		if (tangent) {
-			std::lock_guard<std::mutex> guard(tangent_lock);
-			for (int a = 0; a < 6; ++a) {
-				double* dst = &debug->dA_dir[static_cast<size_t>(test.dof[a]) * NN];
-				for (size_t jj = 0; jj < NN; ++jj) dst[jj] += trows[static_cast<size_t>(a) * NN + jj];
-				debug->drhs_dir[test.dof[a]] += trhs[a];
 			}
+			if (rc.b && blend > 0.0) blend_term(rc, &src, nullptr, Sa, Sb);
 		}
 		for (size_t j = 0; j < W.wakes.size(); ++j) {
 			const WakePanel& wk = W.wakes[j];
 			const WakePanelAD& ad = wad[j];
 			if (ad.fp.degenerate) continue;
-			points_of(PickRule(W, test.fp, wk.fp, nullptr));
+			const RuleChoice rc = ChooseRule(W, test.fp, wk.fp, nullptr);
 			const size_t sbase = vert_base[wk.body];
 			const int src_vg[2] = {static_cast<int>(sbase + wk.va), static_cast<int>(sbase + wk.vb)};
+			double Sa[8] = {0, 0, 0, 0, 0, 0, 0, 0}, Sb[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+			for (int pass = 0; pass < (rc.b ? 2 : 1); ++pass) {
+			points_of(pass == 0 ? *rc.a : *rc.b, rc.b ? (pass == 0 ? 1.0 - rc.w : rc.w) : 1.0);
+			double* Spass = pass == 0 ? Sa : Sb;
 			for (const QPoint& qp : qpts) {
 				const V3<D9> P{D9::Var(qp.P.x, 6), D9::Var(qp.P.y, 7), D9::Var(qp.P.z, 8)};
-				const PotT<D9> pot = PotentialsAtT(ad.fp, P, far_ratio);
+				const PotT<D9> pot = PotentialsAtT(ad.fp, P, far_ratio, blend);
 				D9 E(0.0);
 				for (int k = 0; k < 3; ++k) {
 					D9 g(0.0);
@@ -1842,7 +2351,18 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 					for (int a = 0; a < 6; ++a) Lq += qp.N[a] * lam_n[f][a];
 					if (Lq == 0.0) continue;
 					accumulate(qp, E.d.data(), E.v, 6, src_vg, Lq, f, j, nullptr, true);
+					Spass[f] += (qp.w / (rc.b ? (pass == 0 ? 1.0 - rc.w : rc.w) : 1.0)) * Lq * E.v;
 				}
+			}
+			}
+			if (rc.b && blend > 0.0) blend_term(rc, nullptr, &wk, Sa, Sb);
+		}
+		if (tangent) {
+			std::lock_guard<std::mutex> guard(tangent_lock);
+			for (int a = 0; a < 6; ++a) {
+				double* dst = &debug->dA_dir[static_cast<size_t>(test.dof[a]) * NN];
+				for (size_t jj = 0; jj < NN; ++jj) dst[jj] += trows[static_cast<size_t>(a) * NN + jj];
+				debug->drhs_dir[test.dof[a]] += trhs[a];
 			}
 		}
 	}, threads, 2);
@@ -1992,6 +2512,43 @@ Sensitivity Adjoint(const std::vector<tripanel::Body>& bodies, const Vec3& free_
 			const Vec3 g{gx[at], gx[at + 1], gx[at + 2]};
 			S.d_vertex[f][bi][v] += g;
 			if (debug) { debug->pair_term[f][bi][v] = g; debug->pair_matrix_term[f][bi][v] = Vec3{gxm[at], gxm[at + 1], gxm[at + 2]}; debug->pair_mass_term[f][bi][v] = Vec3{gxmass[at], gxmass[at + 1], gxmass[at + 2]}; }
+		}
+	}
+	// ---- 6. through the symmetry-plane cut, to the INPUT vertices ----
+	S.d_input_vertex.assign(NF, std::vector<std::vector<Vec3>>(NB));
+	for (size_t bi = 0; bi < NB; ++bi) {
+		const tripanel::WakePlan::PreparedBody& pb = W.plan.bodies[bi];
+		const std::vector<MeshCutVertexSource>& src = pb.vertex_source;
+		const size_t n_in = bodies[bi].mesh.vertices.size();
+		for (int f = 0; f < NF; ++f) {
+			std::vector<Vec3>& out = S.d_input_vertex[f][bi];
+			if (src.empty()) { out = S.d_vertex[f][bi]; continue; }
+			std::vector<Vec3> work = S.d_vertex[f][bi];
+			// A crossing's record names lower indices: from the top down, hand its
+			// derivative to its edge's ends. P = v_a + t (v_b - v_a), t = (y0 - y_a) / (y_b - y_a):
+			// dP = (1 - t) dv_a + t dv_b + (v_b - v_a) [dt/dy_a dy_a + dt/dy_b dy_b].
+			for (size_t v = work.size(); v-- > 0;) {
+				const MeshCutVertexSource& r = src[v];
+				if (r.a == r.b) continue;
+				const Vec3 g = work[v];
+				const Vec3 va = pb.mesh.vertices[r.a], vb = pb.mesh.vertices[r.b];
+				const Vec3 e = vb - va;
+				const double dy = vb.y - va.y;
+				const double ge = aerotelic::Dot(g, e);
+				const double dt_dya = std::fabs(dy) > 0.0 ? -(1.0 - r.t) / dy : 0.0;
+				const double dt_dyb = std::fabs(dy) > 0.0 ? -r.t / dy : 0.0;
+				work[r.a] += g * (1.0 - r.t) + Vec3{0.0, ge * dt_dya, 0.0};
+				work[r.b] += g * r.t + Vec3{0.0, ge * dt_dyb, 0.0};
+				work[v] = Vec3{0.0, 0.0, 0.0};
+			}
+			out.assign(n_in, Vec3{0.0, 0.0, 0.0});
+			for (size_t v = 0; v < work.size(); ++v) {
+				const MeshCutVertexSource& r = src[v];
+				if (r.a != r.b || r.a < 0 || static_cast<size_t>(r.a) >= n_in) continue;
+				Vec3 g = work[v];
+				if (r.snapped) g.y = 0.0;   // put onto the plane: its y is not the input's any more
+				out[r.a] += g;
+			}
 		}
 	}
 	S.seconds_forward = res.seconds_prepare + res.seconds_influence + res.seconds_solve + res.seconds_post;

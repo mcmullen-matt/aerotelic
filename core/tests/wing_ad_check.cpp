@@ -136,6 +136,77 @@ int main() {
 				{"semi_span", "root_chord", "tip_chord", "kink_fraction", "leading_edge_sweep_angle", "trailing_edge_sweep_angle", "twist_curve.poles[1][1]"},
 				{1.0, 1.0, 1.0, 1.0, 10.0, 10.0, 1.0});
 		}
+		// ---- 5. the AERO COPY (WingAeroMeshSensitivity): the explicit loft,
+		// a symmetric NURBS wing whose root tilts (a root bay), flaps at zero
+		// and at ten degrees -- against central differences of BuildAeroMesh
+		// on the same frozen grid ----
+		{
+			auto run_aero = [&](const std::string& label, const PlanformSpec& ps, bool symmetric, const std::vector<FlapSpec>& flaps,
+				const std::vector<std::string>& params, const std::vector<double>& scales, double rel_tol) {
+				const double tol = 1e-3;   // a real tolerance: the root bay's end is where the section clears the plane by it
+				auto make = [&](const PlanformSpec& p) { std::unique_ptr<WingModel> w = MakeWing(p); w->symmetric = symmetric; w->flaps = flaps; return w; };
+				std::unique_ptr<WingModel> wing = make(ps);
+				std::vector<std::vector<Vec3>> te;
+				WingMeshJacobian J = WingAeroMeshSensitivity(*wing, params, tol, &te);
+				std::printf("%s: %zu vertices, %zu triangles, %zu rings, %d uncovered, value mismatch %.2e, %zu trailing-edge polyline(s)\n", label.c_str(), J.mesh.vertices.size(),
+					J.mesh.triangles.size(), J.rings.u.size(), J.uncovered, J.max_value_mismatch, te.size());
+				for (const std::string& n : J.notes) std::printf("  note: %s\n", n.c_str());
+				Check(J.uncovered == 0, label + ": every vertex is a ring's or a ring's reflection");
+				Check(J.max_value_mismatch < 1e-9, F(label + ": the dual evaluation reproduces the aero copy (worst %.2e)", J.max_value_mismatch));
+				Check(J.mesh.IsClosedManifold(), label + ": the aero copy is closed");
+				Check(te.size() == (symmetric ? 2u : 1u), label + ": the trailing edges come with the mesh");
+				for (size_t k = 0; k < params.size(); ++k) {
+					const double h = 1e-6 * scales[k];
+					PlanformSpec plus = ps, minus = ps;
+					if (!PerturbPlanformSpec(plus, params[k], h) || !PerturbPlanformSpec(minus, params[k], -h)) { Check(false, label + ": perturb " + params[k]); continue; }
+					AeroLoftInfo ip, im;
+					const TriMesh mp = make(plus)->BuildAeroMesh(tol, nullptr, nullptr, 0.05, &ip).mesh, mm = make(minus)->BuildAeroMesh(tol, nullptr, nullptr, 0.05, &im).mesh;
+					if (mp.vertices.size() != J.mesh.vertices.size() || mm.vertices.size() != J.mesh.vertices.size()) {
+						Check(false, label + ": " + params[k] + " keeps the aero copy's topology (" + std::to_string(mp.vertices.size()) + " / " + std::to_string(mm.vertices.size()) + " vs " + std::to_string(J.mesh.vertices.size()) + ")");
+						continue;
+					}
+					double worst = 0.0, scale = 0.0;
+					for (size_t i = 0; i < J.mesh.vertices.size(); ++i) {
+						const Vec3 cd = (mp.vertices[i] - mm.vertices[i]) * (1.0 / (2.0 * h));
+						const Vec3 e = J.d_vertex[k][i] - cd;
+						worst = std::max({worst, std::fabs(e.x), std::fabs(e.y), std::fabs(e.z)});
+						scale = std::max({scale, std::fabs(cd.x), std::fabs(cd.y), std::fabs(cd.z)});
+					}
+					const double rel = worst / std::max(scale, 1e-300);
+					Check(scale > 0.0 && rel < rel_tol, F(label + ": d(aero copy)/d(" + params[k] + ") matches central differences (max |d| %.4g, worst error %.2e, relative %.2e)", scale, worst, rel));
+				}
+			};
+			PlanformSpec ps;
+			ps.type = "nurbs";
+			ps.semi_span = 3.0;
+			ps.rotation_fraction = 0.25;
+			NurbsSpec le, te;
+			le.degree = 2;
+			le.poles = Mat::FromRows({{0.0, 0.0}, {0.5, 0.25}, {1.0, 0.7}});
+			te.degree = 2;
+			te.poles = Mat::FromRows({{0.0, 1.4}, {0.5, 1.15}, {1.0, 1.05}});
+			ps.le_curve = le;
+			ps.te_curve = te;
+			ps.twist_curve.degree = 2;
+			ps.twist_curve.poles = Mat::FromRows({{0.0, 0.0}, {0.5, 1.5}, {1.0, -2.0}});
+			ps.dihedral_curve.degree = 2;
+			ps.dihedral_curve.poles = Mat::FromRows({{0.0, 0.0}, {0.5, 0.01}, {1.0, 0.05}});   // the root tilts: a symmetric wing gets a root bay
+			const std::vector<std::string> params = {"semi_span", "le_curve.poles[1][1]", "te_curve.poles[1][1]", "te_curve.poles[0][1]", "twist_curve.poles[1][1]", "dihedral_curve.poles[1][1]", "dihedral_curve.poles[2][1]"};
+			const std::vector<double> scales = {1.0, 1.0, 1.0, 1.0, 1.0, 0.1, 0.1};
+			FlapSpec flap;
+			flap.name = "Flap";
+			flap.eta_root = 0.55;
+			flap.eta_tip = 0.95;
+			run_aero("aero half", ps, false, {}, params, scales, 1e-6);
+			run_aero("aero symmetric + bay + flap at 0", ps, true, {flap}, params, scales, 1e-6);
+			// Deflected: the cut's chord dependence is frozen, so only the
+			// parameters that leave the chords alone are held to the tight bound.
+			flap.deflection_deg = 10.0;
+			run_aero("aero symmetric + flap at 10", ps, true, {flap}, {"semi_span", "dihedral_curve.poles[2][1]"}, {1.0, 0.1}, 1e-6);
+			// The hinge is a chord fraction read off the PLAN VIEW, which the
+			// twist turns, so the frozen cut leaves a part in a thousand behind.
+			run_aero("aero symmetric + flap at 10, frozen cut", ps, true, {flap}, {"twist_curve.poles[1][1]"}, {1.0}, 1e-2);
+		}
 		// ---- 4. the path grammar refuses what it does not know ----
 		{
 			bool threw = false;

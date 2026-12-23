@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "aerotelic/aero_trim.hpp"
+#include "aerotelic/mesh.hpp"
+#include "aerotelic/mesh_boolean.hpp"
 #include "aerotelic/tri_panel.hpp"
 #include "aerotelic/project_yaml.hpp"
 #include "aerotelic/units.hpp"
@@ -93,6 +95,34 @@ namespace AerotelicAeroTrim
 		bool IsSet() const { return Flap >= 0 && Wing.IsValid(); }
 	};
 
+	// THE GRADIENT'S RECORDS (FSetup::bGradient, 2026-12-23; the
+	// AerotelicGradient commandlet): what the chain rule from the design
+	// parameters to the solved bodies' vertices needs to know about how the
+	// case was assembled. One record per piece (an entity or its reflected
+	// copy): the entity, the placement, the aero copy in MODEL coordinates
+	// (a wing's explicit loft, WingModel::BuildAeroMesh with its loft grid,
+	// the very mesh WingAeroMeshSensitivity differentiates) and the placed
+	// body it became; per solved body the fuse steps that made it, each with
+	// its two operands as the boolean took them (the second nudged when it
+	// was) and the result's provenance (MeshBooleanDerivative composes them).
+	struct FGradientPiece
+	{
+		TWeakObjectPtr<AAerotelicEntityActor> Entity;
+		bool bMirror = false;             // the reflected copy
+		bool bWing = false;
+		FTransform Transform;             // the placement applied to ModelMesh
+		aerotelic::TriMesh ModelMesh;     // a wing's aero copy before placement (empty for other entities)
+		aerotelic::TriMesh PlacedMesh;    // placed and reflected: the operand the fuse took
+		int32 Body = -1;                  // the solved body it ended in
+	};
+	struct FGradientFuseStep
+	{
+		int32 Piece = -1;                 // the piece fused in at this step (B)
+		aerotelic::TriMesh A, B;          // the operands as the boolean took them
+		aerotelic::MeshBooleanProvenance Provenance;
+		bool bNudged = false;             // B was translated by the degenerate-contact nudge (a constant: no derivative)
+	};
+
 	// One operating condition, built and solved.
 	struct FCase
 	{
@@ -129,6 +159,10 @@ namespace AerotelicAeroTrim
 		TArray<FCoefs> ByBody;                   // per share
 		double CpMin = 1.0, CpMax = -1e9;
 		int32 NBody = 0, NWake = 0;
+		// Filled only with FSetup::bGradient (see FGradientPiece).
+		TArray<FGradientPiece> GradientPieces;
+		std::vector<std::vector<int32>> GradientBodyPieces;      // per body: its pieces, the first the base of the fuse
+		std::vector<std::vector<FGradientFuseStep>> GradientFuses; // per body: the fuse steps in order (empty for an unfused body)
 	};
 
 	// Which panel-flow solver (2026-12-11): the in-house constant-panel code on
@@ -153,6 +187,9 @@ namespace AerotelicAeroTrim
 		// component's own length is presumed; 0 leaves the estimate at zero.
 		double ReynoldsPerLength = 0.0;
 		double TransitionReX = aerotelic::kDefaultTransitionReX;   // transition.hpp: the Section Aerodynamics cue's default too
+		// Keep the gradient's records (FGradientPiece / FGradientFuseStep) and
+		// build every wing's aero copy as the explicit loft with its grid.
+		bool bGradient = false;
 		TArray<AAerotelicEntityActor*> LiveEntities() const;
 	};
 

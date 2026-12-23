@@ -2305,3 +2305,90 @@ For Matt's copy: refresh_snapshot.bat then run_aerotelic_snapshot.bat (the UE DL
 OPEN: the rule blend (C1 J), the Trefftz drag functional, the cut-at-plane chain rule, the mass-matrix
 preconditioner, the optimiser driver (single-level SQP over the optimisation YAML's variables) that consumes
 dJ/dp = sum dJ/dX . dX/dp -- the adjoint is not reachable from the application yet.
+
+### 2026-12-23 -- the remaining open items: blend, preconditioner, Trefftz drag, cut chain rule, the adjoint from the application
+
+Matt: "Finish the remaining open items identified above" + "implement the second proposal (the uniform source offset)
+unless it has already been implemented". The offset WAS already in (Options::zero_net_source, default on, the
+shift -Q/S on every corner value, its derivative in the adjoint); now demonstrated by a check: half wing net source
+Q/(V S) 9.3e-4 before the shift, 3e-18 after.
+BUILT (core, galerkin_panel.hpp/.cpp):
+(1) C1 RULE BLEND: smoothstep over +-blend_width (0.15) of each distance threshold (2/6/20) and of the far switch;
+both rules integrated in the band, weights (1-w, w) and their derivative (Dual<21>) in the adjoint. Production-rule
+adjoint vs FD: 1.6e-6 (was 1-18% across the jumps); chain check with production rules 1e-8 on span/chords/sweep/
+twist for CFz, CFx AND dCDi/dp (24/24). Pair loop ~+30% (27 vs 20 s trapezoid 12k; 41 vs 33 s my_drone wing).
+(2) MASS-MATRIX PRECONDITIONER P = (-M/2)^-1, M the consistent P2 mass in CSR; inner CG inexact (1e-3, 30 steps)
+inside FLEXIBLE GMRES (Z vectors kept; an exact inner solve costs as much as the dense matvec per step). HONEST
+RESULT: sphere 7 vs 20 Jacobi iterations (compact K), but on a THIN WING the double layer's +-1/2 jump keeps K's
+spectrum wide: half wing 186 vs 240, tip-to-tip 182 vs 240 (-21% solve time, 3.3 vs 4.2 s); adjoint solves
+trapezoid 280 vs 355 it (36.5 vs 39.6 s), my_drone wing 381 vs 508 it (36.5 s, no time gain). NOT the halving
+predicted; a thin-body preconditioner needs the near field (later). galerkin_probe --precond sweeps settings.
+(3) TREFFTZ-PLANE INDUCED DRAG: C_Di = -1/(2 pi V^2 S) INT INT kappa kappa' ln|r-r'| over the strips' traces,
+kappa = sigma dGamma/ds (sigma from the shedding sense, images opposite), inner integral closed form (2-D linear
+source panel), outer GL 4x6; elliptic loading = CL^2/(pi AR) to 2.2e-3; trapezoid wing 0.00414 vs ideal 0.00397
+(e 0.96); the 8th adjoint functional CDi_trefftz (Dual<18>): adjoint 1e-6, through the chain 1e-7.
+(4) CUT-AT-PLANE CHAIN RULE: CutMeshByPlanes records per prepared vertex identity / crossing (lerp, t = d_a/(d_a-d_b))
+/ snapped (y frozen; EVERY vertex within the snap distance flagged, the ones already on the plane too -- the
+perturbed solve snaps them -- that was a 3.73 vs 1.42 mismatch); Sensitivity::d_input_vertex. Wing cut at the plane
+1.7e-7 on all 8 functionals; icosphere sliced through triangles (48 crossings) 2e-8. galerkin_panel_check 92/92,
+wing_chain_check 36/36.
+(5) THE ADJOINT FROM THE APPLICATION. Core: WingAeroMeshSensitivity differentiates the AERO COPY itself --
+BuildAeroMesh exposes its loft grid (AeroLoftInfo: rings/stations/parameters, root bay end, port reflection map)
+and its sealed-section closure (AeroSection2DFunction); with the grid asked for the aero copy is ALWAYS the explicit
+loft (without flaps the same surface as the viewport body, not the same triangles). Ring vertices = planform
+placement of the frozen 2-D point in duals; root-bay vertices = frozen blend of the derived section and the bay's
+end section; port vertices = source row with y negated; snapped-to-plane vertices dy = 0. wing_ad_check section 5:
+half / symmetric NURBS wing with a root bay + flap at 0 / flap at 10 deg vs central differences of BuildAeroMesh:
+1e-9 (the deflected flap's hinge is read off the PLAN VIEW the twist turns -> frozen, 6e-4 on the twist pole,
+noted). 64/64. UE: FSetup::bGradient -> BuildCase keeps FGradientPiece (entity, placement, model-space aero copy,
+placed body) and FGradientFuseStep (both operands as the boolean took them, nudged or not, + MeshBooleanProvenance)
+per fused body. NEW AerotelicGradient commandlet (-Optimization=<opt yaml> -Out= [-GradientProject=] [-Alpha=]
+[-Beta=] [-WakeChords=] [-Entities=] [-MomentReference=] [-NoFuse]): reads the optimisation YAML, takes every
+entities[name=<wing>].model.planform.<p> variable (thicknesses -> "inner sizing"; placements/others -> "not
+differentiated yet", listed), builds the case with the records, galerkin::Adjoint (Galerkin backend forced),
+planform Jacobian per wing placed/reflected (affine: placed(x+d) - placed(x)), composed through the fuse steps by
+MeshBooleanDerivative, contracted with d_input_vertex -> result.json: functionals CFx..CMz, CL_wake, CDi_trefftz +
+wind-axis CL, CD_pressure, CY, C_roll, Cm, Cn with value + gradient row; variables with values/support; notes.
+NEW ue/tools/galerkin_gradient_opt.py: SLSQP over those variables (file bounds, scaled), --objective (default
+CDi_trefftz), --maximize, --constraint "CL_wake>=0.45" (repeatable), one headless UE run per evaluation on a project
+copy (range_opt's path grammar), history.json / best_project.yaml / summary.json, --fd-check <var> = the end-to-end
+check against central differences of complete evaluations. Editor build green (73 s).
+HEADLESS RUNS: hershey_bar (new Projects/hershey_bar_gradient.yaml: span, chords, two twist poles + a placement var
+to show "unsupported"): 3,074 unknowns, 75 s (forward 10 s, adjoint 65 s), dCL/d(semi_span) 0.082, dCDi/d(root_chord)
+0.0085. my_drone with my_drone_opt10/optimization.yaml (51 variables: 13 planform of Wing/HT/VT get gradients, 36
+thicknesses + 2 anchors + fuselage length listed as unsupported): ONE fused body of 11 pieces (10 fuse steps),
+12,455 unknowns, 159 s (forward 15 s, adjoint 139 s at 337 it, geometry chain 0.1 s), 3 wings differentiated,
+Wing's root bay to eta 0.0035 (frozen end), dCDi/d(semi_span) -0.77, dCL/d(semi_span) 0.70.
+FD CHECKS (driver --fd-check, central differences of complete UE evaluations): hershey twist pole [0][1]: all 14
+functionals to 1.7e-6. Hershey ROOT CHORD: 30% low (CFz adjoint 0.38 vs difference 0.55 at h 1.5e-3) -- also in a
+core-only replica (galerkin_probe --project/--entity/--dparam/--scan: plane on/off, uniform rules, crease 10/60 all
+the same) while h 1e-4/1e-5 matched to 1e-8 => a JUMP of 2e-4 in CFz between +1e-4 and +2e-4 with every count
+unchanged and vertices linear to 2e-13: the movers were PAIRS of adjacent root-strip triangles with +-0.09 Cp =
+quads whose DIAGONAL flipped (the loft splits quads along the shorter/Delaunay diagonal, a function of the
+coordinates). FIX: LoftOptions::fixed_diagonals (mesh.hpp; on for the aero copy whenever its loft grid is asked
+for = the gradient path): root/tip chord now 5e-8 / 3e-7 at h 1e-3. Tried first and REJECTED: a C1 soft speed cap
+(the capped needles face +-y, never touched CFz, and a differentiable cap poured their 1/height velocity gradient
+into CFy/CMz). my_drone semi_span FD: the fuse's unknown count changed across +-3e-4 (12,451 vs 12,459) so that
+difference is across a combinatorial flip and not a check; the twist-type columns are the ones to trust there.
+The fixed diagonal's price: on my_drone's grid CDi 0.0621 -> 0.0733, unknowns 12,455 -> 12,464 (same surface,
+a worse triangulation on the sheared strips; a measure of that grid's distance from convergence). Also: the
+end-to-end FD of a CHORD variable includes S_ref and L_ref (hence the wake length) moving with the planform,
+which the gradient rows do not differentiate -> the commandlet gained -ReferenceArea= / -ReferenceLength= and the
+driver holds the baseline's references for every evaluation (CL = force per q over one constant area). With both
+fixes the Hershey ROOT CHORD column matches central differences of complete UE evaluations to 8e-6 on all 14
+functionals at h 1.5e-3 (CFz 0.380459 vs 0.380457). On my_drone's fused airframe NO end-to-end difference is a
+check: the unknown count changes at +-0.02 deg (12,464/12,472) and still at +-0.002 deg (12,464/12,468) of a twist
+pole -- the fuse's combinatorics (seams, slivers, the nudge) flip at every step tried, and the 6% "disagreement"
+on CL is that flip, not the chain (whose pieces are verified separately: the boolean provenance derivative in
+mesh_boolean_ad_check, the adjoint, and the whole composition on the single-piece Hershey bar). A fused airframe
+needs a fuse whose combinatorics is frozen across a design step before its gradient can be checked by
+differences -- or trusted by a line search.
+Re-verified after the fix: galerkin_panel_check 92/92, wing_ad_check 64/64, wing_chain_check 36/36,
+wing_fixture 1756, flap_mesh 101, mesh_check, tri_panel 60, mesh_cut 22, wing_measure 64, wing_structure 69,
+mesh_boolean_ad 33, aero_trim 42, wing_panels 42; UE run_tests: Document 386/3 (the 3 = the known TACS coarse
+Tri3Shell beam), RealProject 47/0, Licence 42/0.
+NOT DONE / OPEN: S_ref's own derivative (coefficients at the FIXED reference area; multiply by S_ref for F/q), no
+trim (alpha fixed; use a CL constraint), placement/anchor and non-wing variables, the TACS structural chain and
+coupling (stays with range_opt.py), a thin-body preconditioner, the deflected flap's cut, the wake routing and
+other frozen pieces of the forward.
+For Matt's copy: refresh_snapshot.bat then run_aerotelic_snapshot.bat (the UE DLL changed: AeroTrim + commandlet).

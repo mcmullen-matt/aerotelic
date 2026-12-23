@@ -274,7 +274,7 @@ Vec3 TriMesh::TriangleNormal(int t) const {
 // Strips and caps
 // ---------------------------------------------------------------------------
 
-void AppendRuledStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std::vector<int>& ring_b, bool closed) {
+void AppendRuledStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std::vector<int>& ring_b, bool closed, bool fixed_diagonals) {
 	if (ring_a.size() != ring_b.size()) throw std::invalid_argument("AppendRuledStrip: rings differ in size");
 	int n = static_cast<int>(ring_a.size());
 	int n_quads = closed ? n : n - 1;
@@ -321,7 +321,7 @@ void AppendRuledStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std::
 		// Split along the diagonal touching fewer repeated vertices (see
 		// above), then the shorter one: a0-b1 or a1-b0.
 		int rep_a0b1 = repeated(a0) + repeated(b1), rep_a1b0 = repeated(a1) + repeated(b0);
-		bool use_a0b1 = rep_a0b1 != rep_a1b0 ? rep_a0b1 < rep_a1b0 : DistanceSq(pa0, pb1) <= DistanceSq(pa1, pb0);
+		bool use_a0b1 = rep_a0b1 != rep_a1b0 ? rep_a0b1 < rep_a1b0 : (fixed_diagonals || DistanceSq(pa0, pb1) <= DistanceSq(pa1, pb0));
 		if (use_a0b1) {
 			mesh.triangles.push_back({a0, a1, b1});
 			mesh.triangles.push_back({a0, b1, b0});
@@ -332,7 +332,7 @@ void AppendRuledStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std::
 	}
 }
 
-void AppendZigZagStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std::vector<double>& va, const std::vector<int>& ring_b, const std::vector<double>& vb, bool closed) {
+void AppendZigZagStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std::vector<double>& va, const std::vector<int>& ring_b, const std::vector<double>& vb, bool closed, bool fixed_diagonals) {
 	const int na = static_cast<int>(ring_a.size()), nb = static_cast<int>(ring_b.size());
 	if (na == 0 || nb == 0) return;
 	if (static_cast<int>(va.size()) != na || static_cast<int>(vb.size()) != nb) throw std::invalid_argument("AppendZigZagStrip: parameter lists do not match the rings");
@@ -351,6 +351,7 @@ void AppendZigZagStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std:
 	auto prefer_a0b1 = [&](int a0, int a1, int b1, int b0) {
 		int rep_a0b1 = repeated(a0) + repeated(b1), rep_a1b0 = repeated(a1) + repeated(b0);
 		if (rep_a0b1 != rep_a1b0) return rep_a0b1 < rep_a1b0;
+		if (fixed_diagonals) return true;
 		const Vec3& A0 = mesh.vertices[a0];
 		const Vec3& A1 = mesh.vertices[a1];
 		const Vec3& B1 = mesh.vertices[b1];
@@ -399,7 +400,7 @@ void AppendZigZagStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std:
 			continue;
 		}
 		bool advance_a = can_a && (!can_b || nva < nvb);
-		if (can_a && can_b) {
+		if (can_a && can_b && !fixed_diagonals) {
 			double step = std::max(nva - cur_v(va, i), nvb - cur_v(vb, j));
 			if (std::fabs(nva - nvb) <= step) {
 				int a0 = node(ring_a, i), a1 = node(ring_a, i + 1), b1 = node(ring_b, j + 1), b0 = node(ring_b, j);
@@ -999,9 +1000,9 @@ TriMesh TriangulateLoft(const LoftSource& src, const LoftOptions& opt, LoftStats
 	if (stats) *stats = st;
 
 	// ---- strips ----
-	for (int i = 0; i + 1 < nu; ++i) AppendZigZagStrip(mesh, rings[i], ring_v[i], rings[i + 1], ring_v[i + 1], src.closed_curve);
+	for (int i = 0; i + 1 < nu; ++i) AppendZigZagStrip(mesh, rings[i], ring_v[i], rings[i + 1], ring_v[i + 1], src.closed_curve, opt.fixed_diagonals);
 	if (src.periodic_u) {
-		AppendZigZagStrip(mesh, rings[nu - 1], ring_v[nu - 1], rings[0], ring_v[0], src.closed_curve);
+		AppendZigZagStrip(mesh, rings[nu - 1], ring_v[nu - 1], rings[0], ring_v[0], src.closed_curve, opt.fixed_diagonals);
 	} else {
 		// ---- caps ----
 		// The start cap runs against the first ring's direction and the end

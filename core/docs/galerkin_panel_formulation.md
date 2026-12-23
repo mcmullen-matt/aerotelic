@@ -333,14 +333,144 @@ commandlet (the project's grid, half with its image, alpha 4): Galerkin 3,597 un
 reachable from the application yet (the optimiser's driver is the next stage), the Trefftz drag
 functional, the cut-at-plane chain rule, the preconditioner.
 
-## 9. What this is not (yet)
+## 9. The open items closed (2026-12-23)
+
+**The C1 rule blend.** Each pair's outer rule is chosen by the distance from the test
+centroid to the source polygon in units of the test extent against the thresholds 2 / 6 / 20.
+Across a band of +-`blend_width` (0.15 of the threshold) on either side of each threshold both
+neighbouring rules are integrated and combined with the weights (1 - w, w), w the smoothstep
+3t^2 - 2t^3 of the position in the band; the far-field switch is blended the same way between
+0.85 and 1.0 of `far_ratio`. J is then C1 in the vertex coordinates: the adjoint carries the
+weights' own derivative (Dual<21>: the nine test corners and the source's corners) and the two
+rules' difference. The production-rule adjoint now matches central differences to 1.6e-6 on the
+wing (it was 1% to 18% across the jumps), and the chain check with the production rules reads
+1e-8 on all five parameters for CFz, CFx and the induced drag (24/24). Cost: the pair loop grew
+by about a third (27 s against 20 s on the 12k-unknown trapezoid wing; 41 s against 33 s on the
+my_drone wing).
+
+**The mass-matrix preconditioner.** P = (-M/2)^-1 with M the consistent P2 mass matrix assembled
+from the element blocks (sparse, compressed rows), so A P = I - 2 K M^-1 is the identity plus the
+double layer. The inner solve is a diagonally scaled conjugate gradient run inexactly (1e-3, at
+most 30 steps) inside FLEXIBLE GMRES (Saad 1993: the preconditioned Krylov vectors are kept and
+the update is x += Z y, so the preconditioner may vary); an exact inner solve costs as much per
+GMRES step as the dense product and was measured slower. On a closed thick body the compact K
+clusters the spectrum at one: the loft sphere converges in 7 iterations against Jacobi's 20. On
+a thin wing it does NOT: the two faces talk through a nearly +-1/2 jump of the double layer and
+its eigenvalues are not small, so the gain is a factor, not an order -- the half wing 186
+against 240 iterations, the tip-to-tip wing 182 against 240, 21% less solve time (3.3 s against
+4.2 s); the adjoint's transposed solves 280 against 355 iterations on the trapezoid wing (36.5 s
+against 39.6 s) and 381 against 508 on the my_drone wing (36.5 s, unchanged in time: the
+preconditioner's own cost ate the saving). The halving predicted in section 7 did not happen; a
+preconditioner that helps a thin body must carry the near field (a sparse block of the near
+interactions), which is a later item. `Options::preconditioner`, `mass_cg_tolerance`,
+`mass_cg_max_iterations`; `galerkin_probe --precond` sweeps the settings.
+
+**The Trefftz-plane induced drag.** Far downstream every shed strip is a straight trace in the
+plane normal to the stream, carrying the doublet jump Gamma(s) (the edge's quadratic in the
+three nodal values) with the sign sigma = (n_w x s_hat) . d of its shedding sense, and the
+images with the opposite sign. With kappa = sigma dGamma/ds the induced drag is
+
+    C_Di = -1 / (2 pi V^2 S) INT INT kappa(s) kappa(s') ln |r(s) - r(s')| ds ds'
+
+(Munk; the sheet's kinetic energy in the Trefftz plane), the inner integral over a strip taken
+in closed form as a 2-D linear source panel (the log kernel integrated against a linear density
+over a segment), the outer by Gauss-Legendre (4 points on 6 sub-intervals per strip), so the
+self term is exact to the outer rule. The elliptic loading test gives C_L^2 / (pi AR) to 2.2e-3;
+the trapezoid wing's C_Di 0.00414 against the ideal 0.00397 (e = 0.96). It is the eighth
+functional of the adjoint (`CDi_trefftz`, Dual<18> over the strip pairs' corners): its adjoint
+matches central differences to 1e-6, and dCDi/dp through the chain to 1e-7.
+
+**The symmetry-plane cut's chain rule.** `CutMeshByPlanes` records, per prepared vertex, its
+source: an input vertex (identity), a crossing of input edge (a, b) at t = d_a / (d_a - d_b)
+(a lerp, dt/dy_a = -(1 - t) / (y_b - y_a), dt/dy_b = -t / (y_b - y_a)), or a vertex snapped
+onto the plane (its y frozen) -- every vertex within the snap distance is flagged, the ones
+already on the plane included, because the perturbed solve snaps them too. `Sensitivity::
+d_input_vertex` walks the records back: the wing cut at the plane (939 unknowns) matches central
+differences of complete solves to 1.7e-7 on all eight functionals, an icosphere sliced through
+its triangles (48 crossing vertices) to 2e-8.
+
+**The uniform source shift**, asked for again: it was built with the forward (section 5,
+`Options::zero_net_source`, the default) and is now demonstrated -- on the half wing the P1
+source's net flux Q/(V S) is 9.3e-4 before the shift and 3e-18 after, and the shift's derivative
+is in the adjoint.
+
+**The adjoint reachable from the application.** `WingAeroMeshSensitivity` (wing_sensitivity.hpp)
+differentiates the AERO COPY itself: `BuildAeroMesh` now exposes its loft grid (`AeroLoftInfo`:
+rings with stations and parameters, the root bay's end, the port half's reflection map) and its
+sealed-section closure (`AeroSection2DFunction`), and with the grid asked for the aero copy is
+always the explicit loft over the loft's stations (flaps or not -- without flaps it is the same
+surface as the viewport's body, not the same triangles). Each starboard ring vertex is the
+planform's placement of the frozen 2-D point, in duals; a root-bay vertex the frozen blend of
+the derived section and the section at the bay's end; a port vertex its source's row with y
+negated; a vertex snapped onto the plane keeps dy = 0. Checked against central differences of
+BuildAeroMesh (wing_ad_check section 5): the half, a symmetric NURBS wing whose root tilts (a
+root bay) with a flap at zero, and with the flap at ten degrees, all to 1e-9 relative -- except
+the deflected flap's hinge, a chord fraction read off the plan view that the twist turns, which
+is frozen (6e-4 on the twist pole, noted). On the application side `FSetup::bGradient` makes
+`BuildCase` keep the gradient's records -- per piece the entity, placement, the aero copy in
+model coordinates and the placed body; per fused body the fuse steps with both operands as the
+boolean took them (the nudged copy when it was) and the boolean's provenance -- and the
+`AerotelicGradient` commandlet runs the chain: the planform Jacobian of every wing the
+optimisation file names, placed and reflected (affine: the placed perturbed mesh less the placed
+mesh), composed through the fuse steps by `MeshBooleanDerivative`, contracted with
+`galerkin::Adjoint`'s `d_input_vertex` through the symmetry cut, for CFx..CMz, the wake lift,
+the Trefftz drag and the wind-axis CL, CD, CY, Cl, Cm, Cn, at one angle of attack with the
+solve's reference area and moment reference held fixed. Variables that are not
+`entities[name=<wing>].model.planform.<parameter>` are listed as unsupported (thicknesses belong
+to the inner sizing; placements and other bodies' parameters are not differentiated yet).
+`tools/galerkin_gradient_opt.py` is the first single-level driver: SLSQP on those gradients
+with the file's bounds, an aero objective and functional constraints ("CL_wake >= 0.45"), one
+headless UE run per evaluation on a project copy with the trial values set by path, and
+`--fd-check` for the end-to-end comparison of a gradient column with central differences of
+complete evaluations. The TACS structural chain and its coupling stay with the range optimiser.
+
+**What the end-to-end check found (2026-12-23).** On the Hershey bar (half + image, 3,074
+unknowns, 75 s per evaluation) the twist pole's gradient column matched central differences of
+complete UE evaluations to 1.7e-6 on all fourteen functionals, but the root chord's read 30% low
+(CFz 0.38 against 0.55) at a step of 1.5e-3, and in core the same with the plane off, with
+uniform rules and with any crease angle -- while at steps of 1e-4 and 1e-5 it matched to 1e-8. A
+scan along the chord showed J smooth to 1e-4 and then jumping by 2e-4 in CFz between +1e-4 and
++2e-4 while every count (unknowns, clones, wake edges, capped panels) stayed and the vertices
+moved linearly to 2e-13: the panels that moved were PAIRS of adjacent triangles on the root strip
+with opposite Cp changes of 0.09 -- the two halves of a quad whose DIAGONAL had flipped. The loft
+splits each strip quad along the shorter (or locally Delaunay) diagonal, a function of the
+coordinates, so a design change of a part in ten thousand re-triangulates near-square quads and
+the Galerkin solution on them jumps by a few parts in ten thousand. `LoftOptions::fixed_diagonals`
+(on for the aero copy whenever its loft grid is asked for, which the gradient path always does)
+freezes the diagonal; the only combinatorial rules left are the knife-edge ones, which do not read
+the coordinates. With it the root and tip chords match to 5e-8 and 3e-7 at the same step. The
+price is mesh quality on sheared strips (a swept or twisted wing's quads want the shorter
+diagonal half the time): on my_drone's grid the fixed diagonal moved the Trefftz drag from 0.0621
+to 0.0733 and the unknowns from 12,455 to 12,464 -- the same surface, a different and somewhat
+worse triangulation, and a measure of how far that grid is from converged; the viewport's body
+keeps its own rule, so the gradient path's values are its own. A per-strip majority rule would
+keep the quality on sheared strips and still flip on near-square ones; the honest cure is
+resolution. A soft
+(C1) speed cap was tried against the same symptom first and REJECTED: the capped panels are tip-cap
+needles whose normals face +-y, so they never touched CFz, and a differentiable cap made their
+velocity derivative (a quadratic's gradient across a 1e-5 height) flow into CFy and CMz with a
+size no difference could follow; the hard, frozen clamp stays. The lesson for the optimiser is
+general: every piece of the discretisation that reads the geometry to make a discrete choice
+is a jump in J, and the gradient is right between the jumps only -- the loft's diagonals were
+the one such choice left in the wing's chain; the fuse (its seams move smoothly, its
+combinatorics change only when bodies' intersections do) and the rule blend are the others, and
+my_drone's unknown count did change (12,451 against 12,459) across a span step of 3e-4, so a fuse
+flip is in reach of a line search there. The second thing the chord column exposed is not a
+flaw: the project's references follow the planform (S_ref the wings' area, L_ref the root chord
+and with it the wake length), so a difference of two complete evaluations differentiates the
+coefficients' denominators too; the commandlet now takes `-ReferenceArea=` / `-ReferenceLength=`
+and the driver holds the baseline's for every evaluation. With both in place the Hershey bar's
+root-chord column matches the end-to-end differences to 8e-6 on all fourteen functionals.
+
+## 10. What this is not (yet)
 
 Flat facets: a quadratic potential on a flat triangle approximates a curved surface to second
 order in the geometry, so the cubic convergence of P2 will not show on curved regions until the
 mid-edge nodes are placed on the loft and the integrals go to quadrature (curved six-node
 elements, Sauter & Schwab's rules for the singular pairs). Gaps under a panel still need
-adaptive near-singular outer quadrature. The dense matrix is N^2 doubles. No adjoint in this
-spike: the kernel is written to be templated.
+adaptive near-singular outer quadrature. The dense matrix is N^2 doubles. A thin-body
+preconditioner that carries the near field. The reference area's own derivative, the trim, the
+placement and the other bodies' parameters in the gradient; the structural chain.
 
 References: Morino & Kuo 1974; Morino, Appl. Mech. Rev. 46 (1993) 445; Gennaretti, Calcagno,
 Zamboni, Morino, "A high order boundary element formulation for potential incompressible

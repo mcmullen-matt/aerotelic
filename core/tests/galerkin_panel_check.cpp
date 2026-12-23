@@ -347,6 +347,12 @@ int main(int argc, char** argv) {
 				for (size_t k = 0; k < rg.mu.size(); ++k) worst = std::max(worst, std::fabs(rg.mu[k] - ri.mu[k]));
 				std::printf("  GMRES: %d iterations, residual %.1e, solve %.2f s; max |mu - mu_LU| %.1e\n", ri.solution.iterations, ri.solution.residual, ri.seconds_solve, worst);
 				Check(!ri.solution.direct && worst < 1e-6, F("GMRES agrees with LU (%.1e) in %.0f iterations", worst, (double)ri.solution.iterations));
+				// On a closed thick body the double layer is compact and the
+				// mass-preconditioned spectrum clusters at one.
+				Options oj = o; oj.preconditioner = Options::Preconditioner::Jacobi;
+				const Result rj = Solve({b}, {1.0, 0.0, 0.0}, oj);
+				std::printf("  preconditioner on the sphere: mass %d iterations, Jacobi %d\n", ri.solution.iterations, rj.solution.iterations);
+				Check(ri.solution.iterations < rj.solution.iterations, F("sphere: the mass-matrix preconditioner needs fewer GMRES iterations than Jacobi (%.0f vs %.0f)", (double)ri.solution.iterations, (double)rj.solution.iterations));
 				// The symmetry plane.
 				Options os = o; os.direct_max_unknowns = 3000; os.base.symmetry_y = 0.0;
 				Result rs = Solve({b}, {1.0, 0.0, 0.0}, os);
@@ -411,10 +417,35 @@ int main(int argc, char** argv) {
 				return m;
 			};
 			const double cpmin = uncapped_min(s.bodies[0]);
-			std::printf("wing (half + image): %d unknowns (%d cloned vertices, %d cloned edges), %d wake edges, %.2f s (influence %.2f, solve %.2f, %s); C_L pressures %.4f, wake %.4f; constant panels %.4f / %.4f; Johnson wake %.4f; Cp min (well-shaped panels) %.3f\n",
-				r.unknowns, r.dofs[0].cloned_vertices, r.dofs[0].cloned_edges, s.bodies[0].wake_edges, secs, r.seconds_influence, r.seconds_solve, s.direct ? "LU" : "GMRES",
+			std::printf("wing (half + image): %d unknowns (%d cloned vertices, %d cloned edges), %d wake edges, %.2f s (influence %.2f, solve %.2f, %s %d it); C_L pressures %.4f, wake %.4f; constant panels %.4f / %.4f; Johnson wake %.4f; Cp min (well-shaped panels) %.3f\n",
+				r.unknowns, r.dofs[0].cloned_vertices, r.dofs[0].cloned_edges, s.bodies[0].wake_edges, secs, r.seconds_influence, r.seconds_solve, s.direct ? "LU" : "GMRES", s.iterations,
 				cl_p, cl_w, Dot(ts.force_coefficient, lift), ts.lift_from_wake.value_or(0.0), cl_johnson, cpmin);
 			for (const std::string& n : s.notes) std::printf("  note: %s\n", n.c_str());
+			// The source's net flux: the vertex-sampled values on this asymmetric
+			// body do not integrate to zero; the uniform shift makes them.
+			std::printf("  net source Q_h / (V S): %.3e before the shift, %.3e after\n", r.net_source, r.net_source_after);
+			Check(std::fabs(r.net_source) > 1e-9 && std::fabs(r.net_source_after) < 1e-12, F("wing: the source's net flux %.2e is removed by the uniform shift (%.1e after)", r.net_source, r.net_source_after));
+			// The mass-matrix preconditioner against the Jacobi scaling on the
+			// same system. The operator is -M/2 + K with K the double layer, so
+			// (-M/2)^-1 A = I - 2 M^-1 K; on a thin wing K's spectrum is not the
+			// compact operator's cluster at zero (the two faces talk through a
+			// nearly +-1/2 jump), so the gain over Jacobi is a factor, not an order.
+			{
+				Options oj = o;
+				oj.preconditioner = Options::Preconditioner::Jacobi;
+				const Result rj = Solve({half}, vinf, oj);
+				double dmu = 0.0;
+				for (size_t i = 0; i < r.mu.size() && i < rj.mu.size(); ++i) dmu = std::max(dmu, std::fabs(r.mu[i] - rj.mu[i]));
+				std::printf("  preconditioner: mass %d iterations (solve %.2f s), Jacobi %d iterations (solve %.2f s); max |mu - mu_Jacobi| %.1e\n", s.iterations, r.seconds_solve, rj.solution.iterations, rj.seconds_solve, dmu);
+				Check(s.direct || s.iterations < rj.solution.iterations, F("wing: the mass-matrix preconditioner converges in fewer GMRES iterations than Jacobi (%.0f vs %.0f)", (double)s.iterations, (double)rj.solution.iterations));
+			}
+			// The Trefftz-plane induced drag against the ideal elliptic C_L^2 / (pi AR).
+			{
+				const double ar = wing.planform().AspectRatio();
+				const double ideal = cl_w * cl_w / (kPi * ar);
+				std::printf("  Trefftz induced drag C_Di %.5f; ideal C_L^2 / (pi AR) %.5f (e = %.3f); pressure drag along the stream %.5f\n", r.induced_drag_trefftz, ideal, ideal / std::max(r.induced_drag_trefftz, 1e-300), Dot(s.force_coefficient, vinf));
+				Check(r.has_trefftz_drag && r.induced_drag_trefftz > ideal * 0.98 && r.induced_drag_trefftz < ideal * 1.3, F("wing: the Trefftz drag %.5f is the ideal %.5f over a span efficiency between 0.77 and 1.02", r.induced_drag_trefftz, ideal));
+			}
 			Check(r.dofs[0].cloned_edges == s.bodies[0].wake_edges && r.dofs[0].cloned_vertices >= s.bodies[0].wake_edges, F("wing: every shedding edge is cloned (%.0f edges, %.0f vertices)", (double)r.dofs[0].cloned_edges, (double)r.dofs[0].cloned_vertices));
 			Check(std::fabs(cl_w / cl_johnson - 1.0) < 0.1, F("wing: lift from the wake %.4f within 10%% of the higher-order code's %.4f", cl_w, cl_johnson));
 			Check(std::fabs(cl_p / cl_w - 1.0) < 0.1, F("wing: lift from the pressures %.4f agrees with the wake's %.4f", cl_p, cl_w));
@@ -573,6 +604,30 @@ int main(int argc, char** argv) {
 		// ---- 8. the adjoint ----
 	adjoint_section:
 		{
+			// The Trefftz-plane drag of an elliptic loading on a straight line:
+			// C_Di = C_L^2 / (pi AR) exactly in the continuum; here the ellipse
+			// sampled at the nodes of 60 quadratic segments.
+			{
+				const double b = 10.0, S = 10.0, G0 = 0.3;
+				const int n = 60;
+				std::vector<TrefftzStrip> strips(n);
+				auto gamma = [&](double y) { const double u = 2.0 * y / b; return G0 * std::sqrt(std::max(0.0, 1.0 - u * u)); };
+				for (int k = 0; k < n; ++k) {
+					const double y0 = -b / 2.0 + b * k / n, y1 = -b / 2.0 + b * (k + 1) / n;
+					strips[k].a = {0.0, y0, 0.0}; strips[k].b = {0.0, y1, 0.0};
+					strips[k].gamma[0] = gamma(y0); strips[k].gamma[1] = gamma(y1); strips[k].gamma[2] = gamma(0.5 * (y0 + y1));
+					strips[k].sign = -1.0;
+				}
+				const double cdi = TrefftzInducedDrag(strips, {1.0, 0.0, 0.0}, S);
+				const double cl = kPi * G0 * b / (2.0 * S), ar = b * b / S;
+				const double ideal = cl * cl / (kPi * ar);
+				std::printf("Trefftz drag of an elliptic loading: C_Di %.6f, exact %.6f (C_L %.4f, AR %.1f)\n", cdi, ideal, cl, ar);
+				Check(std::fabs(cdi / ideal - 1.0) < 0.01, F("Trefftz drag: the elliptic loading gives C_L^2 / (pi AR) to %.2e", cdi / ideal - 1.0));
+				// Doubling the circulation quadruples it; the sign convention does not matter.
+				for (auto& s : strips) { for (double& g : s.gamma) g *= 2.0; s.sign = 1.0; }
+				const double cdi2 = TrefftzInducedDrag(strips, {1.0, 0.0, 0.0}, S);
+				Check(std::fabs(cdi2 / (4.0 * cdi) - 1.0) < 1e-12, F("Trefftz drag: quadratic in the circulation, sign-free (%.3e)", cdi2 / (4.0 * cdi) - 1.0));
+			}
 			// The far field of section 4 (templated) against Johnson's.
 			{
 				std::mt19937 rng(5);
@@ -696,7 +751,8 @@ int main(int argc, char** argv) {
 					auto value = [&](const Result& r, size_t f) {
 						if (f < 3) return r.solution.force_coefficient[static_cast<int>(f)];
 						if (f < 6) return r.solution.moment_coefficient[static_cast<int>(f - 3)];
-						return r.solution.lift_from_wake.value_or(0.0);
+						if (f == 6) return r.solution.lift_from_wake.value_or(0.0);
+						return r.induced_drag_trefftz;
 					};
 					// The residual's directional derivative by differences of the
 					// assembled systems at the base mu: dR.v = ((A+ - A-) mu0 - (rhs+ - rhs-)) / 2h,
@@ -1015,13 +1071,93 @@ int main(int argc, char** argv) {
 				Options op = o;
 				op.source = SourceMode::FacetConstant;
 				fd_case("wing adjoint (P0 source)", wing, Vec3{std::cos(a), 0.0, std::sin(a)}, op, 1e-6, 5e-5);
-				// The production rules: the adjoint of the piecewise-smooth J against
-				// a difference whose step crosses the thresholds' jumps (reported, the
-				// tolerance loose).
+				// The production rules, BLENDED across their thresholds and the far
+				// field's: J is C1 now and the adjoint must match the differences as
+				// closely as with one rule (the blend weights' own derivatives are in
+				// it). With the hard switches this read 3% to 150% off (2026-12-22).
 				Options oa = o;
 				oa.uniform_rule = false;
 				oa.far_ratio = 0.2;
-				fd_case("wing adjoint (adaptive rules)", wing, Vec3{std::cos(a), 0.0, std::sin(a)}, oa, 1e-6, 1.0);
+				oa.blend_width = 0.15;
+				fd_case("wing adjoint (production rules, blended)", wing, Vec3{std::cos(a), 0.0, std::sin(a)}, oa, 1e-6, 2e-4);
+				// The half wing with its image: the chain rule through the cut to the
+				// INPUT vertices, against differences of the input mesh (the wing built
+				// tip to tip and cut at y = 0 by the solver; vertices near the plane are
+				// snapped, so their y is not a variable).
+				{
+					Options oc = oa;
+					oc.base.symmetry_y = 0.0;
+					Result fwd;
+					Sensitivity Sc = Adjoint({wing}, Vec3{std::cos(a), 0.0, std::sin(a)}, oc, &fwd);
+					std::printf("wing cut at the plane: %d unknowns, %zu prepared vertices of %zu input (%d cut), adjoint %.2f s\n", fwd.unknowns, fwd.solution.bodies[0].mesh.vertices.size(), wing.mesh.vertices.size(), (int)fwd.solution.bodies[0].cut_at_plane, Sc.seconds_pair_loop + Sc.seconds_adjoint_solve);
+					std::vector<Vec3> dir(wing.mesh.vertices.size());
+					std::mt19937 rng(7);
+					std::uniform_real_distribution<double> U(-1.0, 1.0);
+					for (size_t i = 0; i < dir.size(); ++i) { const Vec3& v = wing.mesh.vertices[i]; dir[i] = {0.3 * std::sin(1.3 * v.y + 0.2 * v.x) + 0.1 * U(rng), 0.2 * std::cos(0.7 * v.x + 0.4 * v.y) + 0.1 * U(rng), 0.4 * std::sin(1.1 * v.x) + 0.1 * U(rng)}; }
+					Box3 box;
+					for (const Vec3& v : wing.mesh.vertices) box.Add(v);
+					const double h = 1e-6 * box.Diagonal();
+					tripanel::Body plus = wing, minus = wing;
+					for (size_t i = 0; i < dir.size(); ++i) { plus.mesh.vertices[i] += dir[i] * h; minus.mesh.vertices[i] -= dir[i] * h; }
+					const Result rp = Solve({plus}, Vec3{std::cos(a), 0.0, std::sin(a)}, oc), rm = Solve({minus}, Vec3{std::cos(a), 0.0, std::sin(a)}, oc);
+					double worst_rel = 0.0;
+					std::string worst_name;
+					for (size_t f = 0; f < Sc.names.size(); ++f) {
+						auto value = [&](const Result& r) {
+							if (f < 3) return r.solution.force_coefficient[static_cast<int>(f)];
+							if (f < 6) return r.solution.moment_coefficient[static_cast<int>(f - 3)];
+							if (f == 6) return r.solution.lift_from_wake.value_or(0.0);
+							return r.induced_drag_trefftz;
+						};
+						const double fd = (value(rp) - value(rm)) / (2.0 * h);
+						double adj = 0.0;
+						for (size_t i = 0; i < dir.size(); ++i) adj += Dot(Sc.d_input_vertex[f][0][i], dir[i]);
+						const double rel = std::fabs(fd - adj) / std::max(std::fabs(fd), 1e-4);
+						std::printf("  %-11s value %+.6f  dJ.v through the cut %+.7g  difference %+.7g  (rel %.1e)\n", Sc.names[f].c_str(), Sc.values[f], adj, fd, rel);
+						if (rel > worst_rel) { worst_rel = rel; worst_name = Sc.names[f]; }
+					}
+					Check(worst_rel < 2e-3, F("wing cut at the plane: dJ/d(input vertices) through the cut's chain rule matches central differences (worst %.1e on " + worst_name + ")", worst_rel));
+				}
+				// An icosphere cut by the plane: here the plane slices through
+				// triangles, so the prepared mesh has crossing vertices whose
+				// positions are lerps of input edges (the chain rule's other branch).
+				{
+					tripanel::Body ico;
+					ico.name = "icosphere";
+					ico.mesh = Icosphere(2);
+					// Tilt it so no vertex lies on y = 0 and the crossings are generic.
+					for (Vec3& v : ico.mesh.vertices) { const double c = std::cos(0.3), s = std::sin(0.3); const double y = c * v.y - s * v.z, z = s * v.y + c * v.z; v.y = y + 0.07; v.z = z; }
+					Options oc;
+					oc.base.reference_area = kPi;
+					oc.base.symmetry_y = 0.0;
+					oc.base.moment_reference = {0.2, 0.0, -0.1};
+					oc.uniform_rule = true;
+					oc.far_ratio = 0.0;
+					Result fwd;
+					Sensitivity Sc = Adjoint({ico}, Vec3{0.9, 0.1, 0.4}, oc, &fwd);
+					std::printf("icosphere cut at the plane: %d unknowns, %zu prepared vertices of %zu input\n", fwd.unknowns, fwd.solution.bodies[0].mesh.vertices.size(), ico.mesh.vertices.size());
+					Check(fwd.solution.bodies[0].cut_at_plane, "icosphere cut at the plane: the body was cut (crossing vertices exist)");
+					std::vector<Vec3> dir(ico.mesh.vertices.size());
+					std::mt19937 rng(9);
+					std::uniform_real_distribution<double> U(-1.0, 1.0);
+					for (Vec3& d : dir) d = {U(rng), U(rng), U(rng)};
+					const double h = 2e-6;
+					tripanel::Body plus = ico, minus = ico;
+					for (size_t i = 0; i < dir.size(); ++i) { plus.mesh.vertices[i] += dir[i] * h; minus.mesh.vertices[i] -= dir[i] * h; }
+					const Result rp = Solve({plus}, Vec3{0.9, 0.1, 0.4}, oc), rm = Solve({minus}, Vec3{0.9, 0.1, 0.4}, oc);
+					double worst_rel = 0.0;
+					std::string worst_name;
+					for (size_t f = 0; f < std::min<size_t>(Sc.names.size(), 6); ++f) {
+						auto value = [&](const Result& r) { return f < 3 ? r.solution.force_coefficient[static_cast<int>(f)] : r.solution.moment_coefficient[static_cast<int>(f - 3)]; };
+						const double fd = (value(rp) - value(rm)) / (2.0 * h);
+						double adj = 0.0;
+						for (size_t i = 0; i < dir.size(); ++i) adj += Dot(Sc.d_input_vertex[f][0][i], dir[i]);
+						const double rel = std::fabs(fd - adj) / std::max(std::fabs(fd), 1e-4);
+						std::printf("  %-8s dJ.v through the cut %+.7g  difference %+.7g  (rel %.1e)\n", Sc.names[f].c_str(), adj, fd, rel);
+						if (rel > worst_rel) { worst_rel = rel; worst_name = Sc.names[f]; }
+					}
+					Check(worst_rel < 2e-4, F("icosphere cut at the plane: the crossing vertices' chain rule matches central differences (worst %.1e on " + worst_name + ")", worst_rel));
+				}
 			}
 		}
 	} catch (const std::exception& e) {

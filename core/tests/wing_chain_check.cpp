@@ -381,6 +381,7 @@ int main(int argc, char** argv) {
 			o.base.wake_length = 60.0;
 			o.uniform_rule = !production;
 			o.far_ratio = production ? 0.2 : 0.0;
+			o.blend_width = 0.15;   // the production rules blended across their thresholds (2026-12-23)
 			return o;
 		};
 		const Vec3 stream{std::cos(alpha * 3.14159265358979323846 / 180.0), 0.0, std::sin(alpha * 3.14159265358979323846 / 180.0)};
@@ -393,10 +394,11 @@ int main(int argc, char** argv) {
 			std::printf("%s: %d unknowns, %d wake edges, CFz %.6f (wake %.6f), forward %.2f s, adjoint %.2f s (pair loop %.2f, solves %.2f)\n",
 				production ? "production rules" : "uniform rule, no far field", fwd.unknowns, fwd.solution.bodies[0].wake_edges, S.values[2], fwd.solution.lift_from_wake.value_or(0.0), S.seconds_forward, s_adj - S.seconds_forward, S.seconds_pair_loop, S.seconds_adjoint_solve);
 			if (fwd.solution.bodies[0].wake_edges < 10) { Check(false, "Galerkin chain: the trailing edge sheds a wake"); continue; }
+			const int f_drag = static_cast<int>(S.names.size()) - 1;   // "CDi_trefftz", the last
 			for (size_t k = 0; k < params.size(); ++k) {
 				// (c) the chain.
-				double chain_z = 0.0, chain_x = 0.0;
-				for (size_t i = 0; i < base.full.vertices.size(); ++i) { chain_z += Dot(S.d_vertex[2][0][i], d_full[k][i]); chain_x += Dot(S.d_vertex[0][0][i], d_full[k][i]); }
+				double chain_z = 0.0, chain_x = 0.0, chain_d = 0.0;
+				for (size_t i = 0; i < base.full.vertices.size(); ++i) { chain_z += Dot(S.d_vertex[2][0][i], d_full[k][i]); chain_x += Dot(S.d_vertex[0][0][i], d_full[k][i]); chain_d += Dot(S.d_vertex[f_drag][0][i], d_full[k][i]); }
 				// (a) rebuilt differences, (b) directional differences.
 				const double h = 1e-3 * scales[k];
 				PlanformSpec plus = ps, minus = ps;
@@ -410,9 +412,10 @@ int main(int argc, char** argv) {
 				const galerkin::Result dp = galerkin::Solve({body_of(lp, *wing)}, stream, o), dm = galerkin::Solve({body_of(lm, *wing)}, stream, o);
 				const double fd_z = (rp.solution.force_coefficient.z - rm.solution.force_coefficient.z) / (2.0 * h), fd_x = (rp.solution.force_coefficient.x - rm.solution.force_coefficient.x) / (2.0 * h);
 				const double dir_z = (dp.solution.force_coefficient.z - dm.solution.force_coefficient.z) / (2.0 * h), dir_x = (dp.solution.force_coefficient.x - dm.solution.force_coefficient.x) / (2.0 * h);
-				const double rel_z = std::fabs(chain_z - dir_z) / std::max(std::fabs(dir_z), 1e-4), rel_x = std::fabs(chain_x - dir_x) / std::max(std::fabs(dir_x), 1e-4);
-				std::printf("  %s: dCz/dp chain %.6g, directional %.6g, rebuilt %.6g (rel to directional %.1e); dCx/dp %.6g, %.6g, %.6g (%.1e)\n", params[k].c_str(), chain_z, dir_z, fd_z, rel_z, chain_x, dir_x, fd_x, rel_x);
-				if (!production) Check(rel_z < 2e-3 && rel_x < 2e-2, F("Galerkin chain: d(Cz, Cx)/d(" + params[k] + ") by the adjoint matches the directional difference (relative %.1e, %.1e)", rel_z, rel_x));
+				const double fd_d = (rp.induced_drag_trefftz - rm.induced_drag_trefftz) / (2.0 * h), dir_d = (dp.induced_drag_trefftz - dm.induced_drag_trefftz) / (2.0 * h);
+				const double rel_z = std::fabs(chain_z - dir_z) / std::max(std::fabs(dir_z), 1e-4), rel_x = std::fabs(chain_x - dir_x) / std::max(std::fabs(dir_x), 1e-4), rel_d = std::fabs(chain_d - dir_d) / std::max(std::fabs(dir_d), 1e-5);
+				std::printf("  %s: dCz/dp chain %.6g, directional %.6g, rebuilt %.6g (rel to directional %.1e); dCx/dp %.6g, %.6g, %.6g (%.1e); dCDi/dp %.6g, %.6g, %.6g (%.1e)\n", params[k].c_str(), chain_z, dir_z, fd_z, rel_z, chain_x, dir_x, fd_x, rel_x, chain_d, dir_d, fd_d, rel_d);
+				Check(rel_z < 2e-3 && rel_x < 2e-2 && rel_d < 2e-2, F(std::string("Galerkin chain (") + (production ? "production rules, blended" : "one rule") + "): d(Cz, Cx, CDi)/d(" + params[k] + ") by the adjoint matches the directional difference (relative %.1e, %.1e, %.1e)", rel_z, rel_x, rel_d));
 			}
 		}
 	}

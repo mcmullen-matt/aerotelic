@@ -1,0 +1,27 @@
+# A gradient check set-up (2026-12-23): the Hershey bar's planform variables
+# for the AerotelicGradient commandlet / tools/galerkin_gradient_opt.py.
+aerotelic_optimization: 1
+project: hershey_bar.yaml
+description: Hershey bar planform variables for the aero gradient (no structure)
+design_variables:
+  - path: entities[name=Wing 1].model.planform.semi_span
+    min: 5
+    max: 15
+  - path: entities[name=Wing 1].model.planform.root_chord
+    min: 0.5
+    max: 2
+  - path: entities[name=Wing 1].model.planform.tip_chord
+    min: 0.2
+    max: 2
+  - path: entities[name=Wing 1].model.planform.twist_curve.poles[0][1]
+    min: -10
+    max: 10
+  - path: entities[name=Wing 1].model.planform.twist_curve.poles[1][1]
+    min: -10
+    max: 10
+  - path: entities[name=Wing 1].placement.translation[2]
+    min: -1
+    max: 1
+run:
+  output: hershey_bar_gradient
+  max_evals: 20

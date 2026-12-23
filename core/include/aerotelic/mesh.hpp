@@ -252,6 +252,18 @@ struct LoftOptions {
 	double max_aspect = 6.0;
 	// Below this, a section is treated as collapsed to an apex.
 	double apex_tolerance = 1e-9;
+	// FROZEN TOPOLOGY (2026-12-23, the gradient's mesh): every strip quad is
+	// split along the same diagonal (a0-b1) and the zig-zag between rings of
+	// different parameters follows the parametric rule alone, instead of
+	// the shorter / locally Delaunay diagonal. The usual rule makes the
+	// triangulation a function of the geometry: a design change of a part
+	// in ten thousand flips the diagonals of near-square quads and the
+	// solution on them jumps by a few parts in ten thousand -- a derivative
+	// that is right everywhere else reads 30% wrong against a difference
+	// across such a flip. With this on, the only combinatorial rules left
+	// are the repeated-vertex (knife-edge) ones, which do not depend on the
+	// coordinates.
+	bool fixed_diagonals = false;
 	// Reverse the triangles if the result's signed volume is negative. Off
 	// for the segments of a chain, which are open (their signed volume
 	// means nothing) and must keep the one winding their shared
@@ -355,14 +367,14 @@ TriMesh TriangulateLoftChain(std::vector<LoftSource> segments, const std::vector
 // The ruled strip between two rings sharing their point count (and
 // correspondence), without refinement: quads split along the shorter
 // diagonal. `closed` joins the last point back to the first.
-void AppendRuledStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std::vector<int>& ring_b, bool closed);
+void AppendRuledStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std::vector<int>& ring_b, bool closed, bool fixed_diagonals = false);
 
 // The strip between two rings sampled at their own along-curve parameters
 // (ascending, both starting at v = 0): walking both by parameter, the ring
 // whose next parameter is smaller advances with a triangle, equal
 // parameters advance both with a quad (split as AppendRuledStrip does).
 // Rings of equal parameter lists give AppendRuledStrip's result.
-void AppendZigZagStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std::vector<double>& va, const std::vector<int>& ring_b, const std::vector<double>& vb, bool closed);
+void AppendZigZagStrip(TriMesh& mesh, const std::vector<int>& ring_a, const std::vector<double>& va, const std::vector<int>& ring_b, const std::vector<double>& vb, bool closed, bool fixed_diagonals = false);
 
 // Triangulates a closed, simple (non-self-intersecting), near-planar
 // polygon given by vertex indices into `mesh`, by ear clipping in its
