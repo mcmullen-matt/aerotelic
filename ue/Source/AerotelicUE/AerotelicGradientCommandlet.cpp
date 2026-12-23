@@ -4,6 +4,7 @@
 #include "Misc/FileHelper.h"
 #include "HAL/FileManager.h"
 #include "Dom/JsonObject.h"
+#include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 
@@ -103,10 +104,13 @@ int32 UAerotelicGradientCommandlet::Main(const FString& Params)
 		UE_LOG(LogAerotelicGradient, Error, TEXT("no document subsystem"));
 		return 1;
 	}
-	FString OptPath, Project, OutDir, EntitiesArg, MomentArg;
+	FString OptPath, Project, OutDir, EntitiesArg, MomentArg, GridArg;
 	FParse::Value(*Params, TEXT("Optimization="), OptPath);
 	FParse::Value(*Params, TEXT("GradientProject="), Project);
 	FParse::Value(*Params, TEXT("Out="), OutDir);
+	// -Grid=<json>: the wings' aero grids to PRESCRIBE (a baseline result.json,
+	// whose "grids" field holds them, or that object on its own).
+	FParse::Value(*Params, TEXT("Grid="), GridArg);
 	// Comma-separated values: FParse::Value stops at a separator unless told not to.
 	FParse::Value(*Params, TEXT("Entities="), EntitiesArg, /*bShouldStopOnSeparator*/ false);
 	FParse::Value(*Params, TEXT("MomentReference="), MomentArg, /*bShouldStopOnSeparator*/ false);
@@ -133,9 +137,14 @@ int32 UAerotelicGradientCommandlet::Main(const FString& Params)
 	ParseDouble(TEXT("Speed="), Speed);
 	ParseDouble(TEXT("Density="), Density);
 	const bool bNoFuse = FParse::Param(*Params, TEXT("NoFuse"));
+	// Without -Grid=, the wings' grids are harvested from a first (refined)
+	// build and PRESCRIBED to the build that is solved, so that this result's
+	// "grids" reproduce this very mesh when passed back; -NoFreezeGrid solves
+	// the refined build itself (the project's own grid, as the app panels it).
+	const bool bNoFreezeGrid = FParse::Param(*Params, TEXT("NoFreezeGrid"));
 	if (OutDir.IsEmpty() || (OptPath.IsEmpty() && Project.IsEmpty()))
 	{
-		UE_LOG(LogAerotelicGradient, Error, TEXT("usage: -run=AerotelicGradient -Optimization=<yaml> -Out=<dir> [-GradientProject=<yaml>] [-Alpha=4] [-Beta=0] [-WakeChords=20] [-Entities=a,b] [-MomentReference=x,y,z] [-NoFuse]"));
+		UE_LOG(LogAerotelicGradient, Error, TEXT("usage: -run=AerotelicGradient -Optimization=<yaml> -Out=<dir> [-GradientProject=<yaml>] [-Alpha=4] [-Beta=0] [-WakeChords=20] [-Entities=a,b] [-MomentReference=x,y,z|cg] [-NoFuse] [-ReferenceArea=S] [-ReferenceLength=L] [-Speed=V] [-Density=rho] [-Grid=<baseline result.json>] [-NoFreezeGrid]"));
 		return 1;
 	}
 	OutDir = FPaths::ConvertRelativePathToFull(OutDir);
@@ -222,6 +231,33 @@ int32 UAerotelicGradientCommandlet::Main(const FString& Params)
 	Setup.bSymmetry = AerotelicAeroTrim::DefaultSymmetry(Entities);
 	Setup.Backend = AerotelicAeroTrim::EAeroBackend::Galerkin;
 	Setup.bGradient = true;
+	// The prescribed grids (the driver passes the baseline's result.json):
+	// every evaluation of a run then lofts the same stations and ring
+	// parameters, so the functionals are one function of the design and not
+	// a comparison across two refinements.
+	if (!GridArg.IsEmpty())
+	{
+		GridArg = FPaths::ConvertRelativePathToFull(GridArg);
+		FString Text;
+		if (!FFileHelper::LoadFileToString(Text, *GridArg)) return Finish(1, TEXT("-Grid=: could not read ") + GridArg);
+		TSharedPtr<FJsonObject> Root;
+		TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Text);
+		if (!FJsonSerializer::Deserialize(Reader, Root) || !Root.IsValid()) return Finish(1, TEXT("-Grid=: not a JSON object: ") + GridArg);
+		TSharedPtr<FJsonObject> Grids = Root->HasTypedField<EJson::Object>(TEXT("grids")) ? Root->GetObjectField(TEXT("grids")) : Root;
+		for (const TPair<FString, TSharedPtr<FJsonValue>>& Pair : Grids->Values)
+		{
+			const TSharedPtr<FJsonObject>* G = nullptr;
+			if (!Pair.Value.IsValid() || !Pair.Value->TryGetObject(G) || G == nullptr || !G->IsValid()) continue;
+			aerotelic::AeroLoftGrid Grid;
+			const TArray<TSharedPtr<FJsonValue>>* U = nullptr;
+			const TArray<TSharedPtr<FJsonValue>>* V = nullptr;
+			if ((*G)->TryGetArrayField(TEXT("u"), U)) for (const TSharedPtr<FJsonValue>& X : *U) Grid.u.push_back(X->AsNumber());
+			if ((*G)->TryGetArrayField(TEXT("v"), V)) for (const TSharedPtr<FJsonValue>& X : *V) Grid.v.push_back(X->AsNumber());
+			if (!Grid.empty()) Setup.FrozenGrids.Add(Pair.Key, Grid);
+		}
+		if (Setup.FrozenGrids.Num() == 0) return Finish(1, TEXT("-Grid=: no wing grid (u, v arrays) in ") + GridArg);
+		Notes.Add(FString::Printf(TEXT("aero grids prescribed from %s for %d wing(s)"), *GridArg, Setup.FrozenGrids.Num()));
+	}
 	AerotelicAeroTrim::DefaultReferences(Entities, Setup.ReferenceArea, Setup.ReferenceLength);
 	if (ReferenceArea > 0.0) Setup.ReferenceArea = ReferenceArea;
 	if (ReferenceLength > 0.0) Setup.ReferenceLength = ReferenceLength;
@@ -286,6 +322,15 @@ int32 UAerotelicGradientCommandlet::Main(const FString& Params)
 	double TAdjoint = 0.0;
 	try
 	{
+		if (Setup.FrozenGrids.Num() == 0 && !bNoFreezeGrid)
+		{
+			// The harvest: the refined build's grids, then the build to solve
+			// on them (the one every later evaluation of a run reproduces).
+			TSharedPtr<FCase> Probe = AerotelicAeroTrim::BuildCase(Setup, Alpha, Beta);
+			for (const AerotelicAeroTrim::FGradientPiece& Piece : Probe->GradientPieces)
+				if (Piece.bWing && !Piece.bMirror && Piece.Entity.IsValid() && !Piece.Grid.empty()) Setup.FrozenGrids.Add(Piece.Entity->EntityName, Piece.Grid);
+			Notes.Add(FString::Printf(TEXT("the aero grids of %d wing(s) were harvested from a first, refined build and prescribed to the build solved (result.json's \"grids\": pass this file back with -Grid= to loft the same mesh; -NoFreezeGrid solves the refined build itself)"), Setup.FrozenGrids.Num()));
+		}
 		C = AerotelicAeroTrim::BuildCase(Setup, Alpha, Beta);
 		const tripanel::Options Opt = AerotelicAeroTrim::SolveOptions(Setup, &MomentRef);
 		galerkin::Options G;
@@ -352,7 +397,7 @@ int32 UAerotelicGradientCommandlet::Main(const FString& Params)
 		aerotelic::WingMeshJacobian J;
 		try
 		{
-			J = aerotelic::WingAeroMeshSensitivity(*W, ParamsHere, E->DisplayTolerance());
+			J = aerotelic::WingAeroMeshSensitivity(*W, ParamsHere, E->DisplayTolerance(), nullptr, 0.05, Setup.FrozenGrids.Find(E->EntityName));
 		}
 		catch (const std::exception& Ex)
 		{
@@ -534,6 +579,21 @@ int32 UAerotelicGradientCommandlet::Main(const FString& Params)
 		Bodies.Add(MakeShared<FJsonValueObject>(J));
 	}
 	Result->SetArrayField(TEXT("bodies"), Bodies);
+	// The wings' aero grids as built (prescribed or refined): a later
+	// evaluation passes this file back with -Grid= to loft the same ones.
+	{
+		TSharedPtr<FJsonObject> Grids = MakeShared<FJsonObject>();
+		for (const AerotelicAeroTrim::FGradientPiece& Piece : C->GradientPieces)
+		{
+			if (!Piece.bWing || Piece.bMirror || !Piece.Entity.IsValid() || Piece.Grid.empty()) continue;
+			TSharedPtr<FJsonObject> G = MakeShared<FJsonObject>();
+			G->SetArrayField(TEXT("u"), NumberArray(Piece.Grid.u));
+			G->SetArrayField(TEXT("v"), NumberArray(Piece.Grid.v));
+			G->SetBoolField(TEXT("prescribed"), Setup.FrozenGrids.Contains(Piece.Entity->EntityName));
+			Grids->SetObjectField(Piece.Entity->EntityName, G);
+		}
+		Result->SetObjectField(TEXT("grids"), Grids);
+	}
 	{
 		TSharedPtr<FJsonObject> Coefs = MakeShared<FJsonObject>();
 		Coefs->SetNumberField(TEXT("CL"), C->CL);

@@ -67,9 +67,11 @@ WingMeshJacobian WingMeshSensitivity(const WingModel& wing, const std::vector<st
 // `trailing_edges` as BuildAeroMesh hands them), so the application solves
 // on the very vertices this differentiates. Not differentiated (noted): a
 // deflected flap's cut moving with the chord; the double trapezoid's kink
-// station is handled as in WingMeshSensitivity.
+// station is handled as in WingMeshSensitivity. `frozen` prescribes the
+// loft grid (BuildAeroMesh's), so that the mesh differentiated is the one
+// the case was built on across an optimisation's evaluations.
 WingMeshJacobian WingAeroMeshSensitivity(const WingModel& wing, const std::vector<std::string>& parameters, double tolerance,
-	std::vector<std::vector<Vec3>>* trailing_edges = nullptr, double hinge_blend = 0.05);
+	std::vector<std::vector<Vec3>>* trailing_edges = nullptr, double hinge_blend = 0.05, const AeroLoftGrid* frozen = nullptr);
 
 // The same path grammar on a PlanformSpec: read, and add `delta` (for the
 // finite-difference checks and an optimiser's trial points). False on an

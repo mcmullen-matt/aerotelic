@@ -195,14 +195,14 @@ WingMeshJacobian WingMeshSensitivity(const WingModel& wing, const std::vector<st
 }
 
 WingMeshJacobian WingAeroMeshSensitivity(const WingModel& wing, const std::vector<std::string>& parameters, double tolerance,
-	std::vector<std::vector<Vec3>>* trailing_edges, double hinge_blend) {
+	std::vector<std::vector<Vec3>>* trailing_edges, double hinge_blend, const AeroLoftGrid* frozen) {
 	using D = Dual<kSlots>;
 	WingMeshJacobian J;
 	J.parameters = parameters;
 
-	// The aero copy and its frozen grid.
+	// The aero copy and its frozen grid (prescribed, when the caller has one).
 	AeroLoftInfo info;
-	NamedMesh aero = wing.BuildAeroMesh(tolerance, trailing_edges, &J.notes, hinge_blend, &info);
+	NamedMesh aero = wing.BuildAeroMesh(tolerance, trailing_edges, &J.notes, hinge_blend, &info, frozen);
 	J.mesh = std::move(aero.mesh);
 	J.rings = info.rings;
 	const size_t nv = J.mesh.vertices.size();

@@ -27,6 +27,21 @@
 //        [-GradientProject=<project .yaml>] [-Alpha=4] [-Beta=0] [-WakeChords=20]
 //        [-Entities=Wing,Fuselage] [-MomentReference=x,y,z] [-NoFuse]
 //        [-ReferenceArea=S] [-ReferenceLength=L] [-Speed=V_eas] [-Density=1.225]
+//        [-Grid=<a baseline's result.json>] [-NoFreezeGrid]
+//
+// -Grid= PRESCRIBES every wing's aero grid (the loft's stations and the
+// parameters round a ring, result.json's "grids" field, written by every
+// run): the error-driven refinement sizes a grid from the geometry, so a
+// design step that shrank a tip chord doubled my_drone's panel count and
+// the optimiser compared two discretisations; with the baseline's grids
+// passed back, every evaluation of a run lofts the same grid and the
+// functionals are one smooth function of the design (wing_model.hpp,
+// AeroLoftGrid). Without -Grid= the grids are harvested from a first,
+// refined build and prescribed to the build solved, so a baseline's
+// "grids" reproduce the baseline's own mesh exactly (a refined ring set is
+// closed under the airfoil's mirror map only approximately, and re-closing
+// it would add a point); -NoFreezeGrid solves the refined build itself.
+// The gradient driver passes the baseline's file to every later evaluation.
 //
 // -MomentReference=cg takes the moment about the chosen entities' centre of
 // gravity (the mass report); mass_kg, weight_n and the centre are reported

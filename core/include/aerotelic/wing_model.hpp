@@ -473,6 +473,27 @@ struct AeroLoftInfo {
 	std::vector<int> port_source;    // per vertex >= n_starboard: the starboard vertex it reflects
 };
 
+// A PRESCRIBED grid for the aero copy (2026-12-23, the gradient loop): the
+// loft's stations and the parameters round every ring, taken as given with
+// no refinement, so that every evaluation of an optimisation lofts the SAME
+// grid. The error-driven refinement sizes the grid from the geometry (the
+// chordal tolerance is a fraction of the body's diagonal, stations are added
+// where strips sag or stretch): a design step that shrinks a tip chord by a
+// tenth doubled my_drone's panel count, and an objective compared across two
+// grids is not the same function. Fill it from a baseline's AeroLoftInfo
+// (u = rings.u, v = the longest ring's ring_v); both ends are implied.
+struct AeroLoftGrid {
+	std::vector<double> u;
+	std::vector<double> v;
+	bool empty() const { return u.empty() || v.empty(); }
+	static AeroLoftGrid From(const AeroLoftInfo& info) {
+		AeroLoftGrid g;
+		g.u = info.rings.u;
+		for (const std::vector<double>& rv : info.rings.ring_v) if (rv.size() > g.v.size()) g.v = rv;
+		return g;
+	}
+};
+
 struct WingModelSpec {
 	std::string name = "Wing";
 	PlanformSpec planform;
@@ -639,9 +660,13 @@ public:
 	// evaluation of AeroSection2DFunction at a ring's (u, v) placed by the
 	// planform (the formula WingAeroMeshSensitivity differentiates). Without
 	// flaps that loft is the same surface as the viewport's body but not the
-	// same triangles.
+	// same triangles. `frozen`, when given and not empty, PRESCRIBES the
+	// grid (AeroLoftGrid): the loft runs over exactly those stations and
+	// ring parameters with the refinement off, so a design change moves the
+	// vertices and nothing else (the root bay's end is still scanned for the
+	// blend, but not seeded: its station is the frozen one).
 	NamedMesh BuildAeroMesh(double tolerance, std::vector<std::vector<Vec3>>* trailing_edges = nullptr, std::vector<std::string>* notes = nullptr, double hinge_blend = 0.05,
-		AeroLoftInfo* info = nullptr) const;
+		AeroLoftInfo* info = nullptr, const AeroLoftGrid* frozen = nullptr) const;
 
 	// The aero copy's sealed, kinked 2-D section at station s for the
 	// airfoil parameters v -- BuildAeroMesh's own section closure, with its

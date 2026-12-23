@@ -315,8 +315,9 @@ namespace AerotelicAeroTrim
 				try
 				{
 					// With the gradient's records the aero copy is the explicit
-					// loft with its grid (WingAeroMeshSensitivity's mesh).
-					Aero = W->BuildAeroMesh(E->DisplayTolerance(), &Te, &Notes, 0.05, Setup.bGradient ? &LoftInfo : nullptr);
+					// loft with its grid (WingAeroMeshSensitivity's mesh); on a
+					// prescribed grid when the set-up names one for this wing.
+					Aero = W->BuildAeroMesh(E->DisplayTolerance(), &Te, &Notes, 0.05, Setup.bGradient ? &LoftInfo : nullptr, Setup.FrozenGrids.Find(E->EntityName));
 				}
 				catch (...)
 				{
@@ -343,6 +344,7 @@ namespace AerotelicAeroTrim
 					G.Transform = Transform;
 					G.ModelMesh = Aero.mesh;
 					G.PlacedMesh = P.Body.mesh;
+					G.Grid = aerotelic::AeroLoftGrid::From(LoftInfo);
 					C->GradientPieces.Add(MoveTemp(G));
 				}
 				for (const std::vector<aerotelic::Vec3>& Line : Te) P.Body.trailing_edges.push_back(PlacePoints(Line, Transform, Reflect));

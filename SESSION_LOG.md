@@ -2405,3 +2405,57 @@ taper, washout). Why so little: the ideal is CL^2/(pi AR) = 0.008472, so the bas
 effect. The loop itself did what it should: monotone descent, constraint active, exit mode 0, no line-search
 noise (the frozen diagonals). Driver fix: the best-feasible filter used 1e-9 and rejected the converged point
 (CL 0.729595 vs 0.7296) -> tolerance 1e-5 relative. Run folder devel_1\aerotelic_opt\gradient\hershey_opt1.
+
+### 2026-12-23 (afternoon) -- Matt's formulation of the design loop; the session STALLED (credit balance) mid-run
+
+Matt: "3. Trim - we need a constraint on My about the Cg - the penalty associated with attempting to trim a vehicle
+every step is not worth it (at this point). 4. Reference area - ... pose an optimization that has a constraint on
+lift in dimensional units (lbf or Newtons) not some non-dimensional coefficient. Otherwise lets start on the
+gradient driven design loop."
+BUILT (commit 1725996): commandlet -Speed= / -Density= -> q and the DIMENSIONAL functionals Lift_N, Lift_wake_N,
+Drag_pressure_N, Drag_induced_N, My_Nm (about -MomentReference=x,y,z or =cg, the mass report's centre), each with
+its gradient row (the coefficient rows scaled); the mass report of the chosen entities every run (weight_n,
+mass_centre); driver --speed/--moment-reference cg/--hold. Two defects found: FParse::Value truncates a
+comma-separated switch (the tailplane silently dropped out of -Entities=Wing,HT) and reads "32.992235" as 32 ->
+bShouldStopOnSeparator=false and Atod by hand; the mass report counted a boolean AND its operands (34.8 -> 29.6 kg).
+BASELINE NUMBERS: my_drone fused airframe 29.60 kg = 290.3 N, CG (0.1406, 0.006, 0.063) m (the 20 kg "Misc" mass
+at x = -0.08 and four 1 kg motors at x = -0.33 / +0.63 dominate); cruise 32.99 m/s EAS, q = 666.7 Pa. Wing + HT
+alone (the fused airframe's combinatorics flip at every step, so the loop panels the two wings; 2,764 unknowns,
+~110-160 s per evaluation of which the adjoint is 3 s and the rest Unreal start-up + project build): Lift_N 673,
+Lift_wake_N 684, Drag_induced_N 23.68, My_Nm about the CG -453 (the HT at root twist +6.8 deg LIFTS; the x-aft
+convention: nose up positive). Tailplane root-twist FD check 1.1e-7 on all 19 functionals.
+TWO LOOP ATTEMPTS, BOTH FAILED (run folders my_drone_loop1 / my_drone_loop2): minimise Drag_induced_N s.t.
+Lift_wake_N >= 290.292, -3 <= My_Nm <= 3, spans held, 10 variables (wing TE poles x3 + twist x3, HT TE x2 + twist
+x2). loop1: SLSQP's first full step drove the HT tip TE pole to the bound -> negative chord -> abort. loop2 (a
+move limit of 10% of the range per round): round 1 moved every variable to the box corner, then evaluated THE
+SAME point 14 times (differences in the 9th digit; the cache keyed to 15 digits) and exited with mode 8 "positive
+directional derivative" -- the My band is unreachable inside one box and SLSQP has no elastic mode; round 2's
+first step put the HT tip TE pole (0.076 after round 1) below the LE curve's tip value -> negative chord -> abort.
+AND the GRID CHANGED between evaluations: 2,660 -> 4,568 panels (the aero copy's error-driven refinement sizes
+the grid from the geometry: DisplayTolerance is 0.15% of the body's diagonal, stations are added where strips
+sag), so the 8.35 N "drag" of the corner was on a different discretisation from the baseline's 23.68 N.
+The session ran out of credit while reading loop2's log; the diagnosis above is from the next session.
+
+### 2026-12-23 (evening, resumed session) -- the loop made to work: frozen grid, elastic constraints, back-off
+
+Resumed from the stall (the user: "inspect the logs, identify where the agent stopped, and resume").
+BUILT:
+(1) PRESCRIBED AERO GRID (core): AeroLoftGrid {u, v} in wing_model.hpp; BuildAeroMesh(..., frozen) lofts exactly
+    those stations and ring parameters with the refinement off (tolerance 1e30, max_aspect 0, no structured grid,
+    fixed diagonals; the root bay's end still scanned for the blend but not seeded); WingAeroMeshSensitivity passes
+    it through. UE: FSetup::FrozenGrids (by entity name), FGradientPiece::Grid, BuildCase builds on it; the
+    commandlet writes every wing's grid to result.json ("grids") and takes -Grid=<a baseline's result.json>. The
+    driver freezes to the baseline's grids by default (--no-freeze-grid). The mirror closure of the ring
+    parameters is idempotent on a closed set (mesh.cpp: "already matched" within 1e-9), so the frozen v passes
+    through unchanged. wing_ad_check 64/64, wing_fixture 1756, flap_mesh 101.
+(2) DRIVER (galerkin_gradient_opt.py): ELASTIC constraints g_k/c_k + s_k >= 0, s_k >= 0, rho sum s_k on the
+    objective (rho = --penalty 10 x |J0|; c_k = max(|bound|, baseline violation)) -- the L1 exact penalty: an
+    infeasible start is reduced as far as the box allows, and once feasible the penalty is inactive (rho above the
+    multipliers: dD/dL ~ 2D/L ~ 0.07 N/N x 290 = 20 N << 240 N); the slacks start at the baseline's violation so
+    SLSQP's first QP is consistent. Cache keyed to 1e-9 of each variable's range. A BuildFailure (ok = false)
+    ends the round, which restarts from the same centre with the move limit halved (at most 4 halvings). A
+    variable bounded below by zero moves at most half its value per round. Rounds stop when a round moves < 10%
+    of its box AND the point is feasible. summary.json: rounds, best, least_infeasible; the FD check now prints
+    the unknown count of fd_plus/fd_minus against the baseline's and flags a changed grid.
+    tests/test_galerkin_gradient_opt_loop.py: the loop on a quadratic model with a fake commandlet -- infeasible
+    start to the constrained minimum (2, 3) in 6 model calls; the back-off through 3 halvings.

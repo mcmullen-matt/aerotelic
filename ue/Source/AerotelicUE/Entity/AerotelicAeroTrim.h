@@ -114,6 +114,7 @@ namespace AerotelicAeroTrim
 		aerotelic::TriMesh ModelMesh;     // a wing's aero copy before placement (empty for other entities)
 		aerotelic::TriMesh PlacedMesh;    // placed and reflected: the operand the fuse took
 		int32 Body = -1;                  // the solved body it ended in
+		aerotelic::AeroLoftGrid Grid;     // the aero copy's loft grid (stations, ring parameters): a later evaluation freezes to it
 	};
 	struct FGradientFuseStep
 	{
@@ -190,6 +191,11 @@ namespace AerotelicAeroTrim
 		// Keep the gradient's records (FGradientPiece / FGradientFuseStep) and
 		// build every wing's aero copy as the explicit loft with its grid.
 		bool bGradient = false;
+		// By entity name: build that wing's aero copy on this PRESCRIBED grid
+		// (no refinement) -- the gradient driver passes the baseline's, so
+		// every evaluation of a run panels the same grid (wing_model.hpp,
+		// AeroLoftGrid). Wings not named refine as usual.
+		TMap<FString, aerotelic::AeroLoftGrid> FrozenGrids;
 		TArray<AAerotelicEntityActor*> LiveEntities() const;
 	};
 

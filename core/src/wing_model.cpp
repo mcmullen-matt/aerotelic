@@ -2012,12 +2012,14 @@ std::function<Mat(double, const std::vector<double>&)> WingModel::AeroSection2DF
 	return [closure](double s, const std::vector<double>& v) { return closure->Section2D(s, v); };
 }
 
-NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec3>>* trailing_edges, std::vector<std::string>* notes, double hinge_blend, AeroLoftInfo* info) const {
+NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec3>>* trailing_edges, std::vector<std::string>* notes, double hinge_blend, AeroLoftInfo* info,
+	const AeroLoftGrid* frozen) const {
 	if (user_sections_.empty()) throw std::invalid_argument("No airfoil sections provided to the wing loft");
 	RequirePositiveChord();
 	if (trailing_edges) trailing_edges->clear();
 	const double semi = planform_->SemiSpan();
 	if (info) *info = AeroLoftInfo{};
+	const bool use_frozen = frozen != nullptr && !frozen->empty();
 
 	AeroSectionClosure closure(*this, hinge_blend);
 	const std::vector<FlapSpec>& deflected = closure.deflected;
@@ -2028,16 +2030,22 @@ NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec
 	// caller wants the loft's grid, which only the explicit loft has.
 	NamedMesh out;
 	out.name = "Main";
-	if (flaps.empty() && info == nullptr) {
+	if (flaps.empty() && info == nullptr && !use_frozen) {
 		std::vector<NamedMesh> bodies = BuildMeshes(tolerance);
 		if (bodies.empty()) throw std::runtime_error("the wing has no body to copy for the aero model");
 		out.mesh = bodies[0].mesh;
 	} else {
 		// The stations: the loft's own, the deflected flaps' ends, the root
-		// bay's end on a symmetric wing with dihedral at the root.
+		// bay's end on a symmetric wing with dihedral at the root -- or, with
+		// a prescribed grid, exactly its stations (which hold the baseline's
+		// flap ends and bay end already).
 		std::vector<double> seeds = {0.0, 1.0};
-		for (double s : LoftStations(60, tolerance)) if (s > 0.0 && s < 1.0) seeds.push_back(s);
-		for (const FlapSpec& f : deflected) for (double e : {f.eta_root, f.eta_tip}) if (e > 1e-9 && e < 1.0 - 1e-9) seeds.push_back(e);
+		if (use_frozen) {
+			for (double s : frozen->u) if (s > 0.0 && s < 1.0) seeds.push_back(s);
+		} else {
+			for (double s : LoftStations(60, tolerance)) if (s > 0.0 && s < 1.0) seeds.push_back(s);
+			for (const FlapSpec& f : deflected) for (double e : {f.eta_root, f.eta_tip}) if (e > 1e-9 && e < 1.0 - 1e-9) seeds.push_back(e);
+		}
 		double bay_end = 0.0;
 		if (symmetric) {
 			const Mat af0 = airfoil_at(0.0)->nurbs_curve().Sample(64);
@@ -2054,7 +2062,7 @@ NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec
 					const double s = static_cast<double>(i) / kScan;
 					if (min_y(s) >= std::max(tolerance, 1e-12)) { bay_end = s; break; }
 				}
-				seeds.push_back(bay_end);
+				if (!use_frozen) seeds.push_back(bay_end);
 				if (notes) notes->push_back("symmetric wing with dihedral at the root: the aero copy's root bay runs to eta " + std::to_string(bay_end) + " from the derived section in the symmetry plane");
 			}
 		}
@@ -2087,14 +2095,36 @@ NamedMesh WingModel::BuildAeroMesh(double tolerance, std::vector<std::vector<Vec
 		};
 		src.mirror_v = [&](double s, double v) { return airfoil_at(s)->MirrorParameter(v); };
 		if (symmetric) src.cap_start = false;
+		if (use_frozen) {
+			for (double v : frozen->v) if (v > 0.0 && v < 1.0) src.v_seeds.push_back(v);
+			// No mirror closure either: a refined ring set is closed only
+			// approximately (the closure SNAPS points onto their twins), so
+			// re-closing a prescribed set adds a point here and there and the
+			// count drifts. The prescribed parameters stand as given -- the
+			// matched upper/lower rows matter to the tet mesher, not to a
+			// panel mesh.
+			src.mirror_v = nullptr;
+		}
 		LoftOptions base;
 		base.min_v = 24;
 		// The gradient's mesh keeps its topology: the diagonals fixed, so
 		// that a design change does not flip them (mesh.hpp).
-		base.fixed_diagonals = info != nullptr;
+		base.fixed_diagonals = info != nullptr || use_frozen;
+		LoftOptions opt = mesh.Apply(base, tolerance);
+		if (use_frozen) {
+			// The prescribed grid as it stands: no chordal or aspect refinement,
+			// no structured grid over it, the minimum rule below its counts.
+			opt.tolerance = 1e30;
+			opt.max_aspect = 0.0;
+			opt.grid_u = 0;
+			opt.grid_v = 0;
+			opt.min_u = 2;
+			opt.min_v = 3;
+			if (notes) notes->push_back("aero copy on the prescribed grid: " + std::to_string(seeds.size()) + " stations x " + std::to_string(src.v_seeds.size() + 2) + " points round the section, no refinement");
+		}
 		LoftRings rings;
 		LoftStats stats;
-		out.mesh = TriangulateLoft(src, mesh.Apply(base, tolerance), &stats, nullptr, &rings);
+		out.mesh = TriangulateLoft(src, opt, &stats, nullptr, &rings);
 		if (info) {
 			info->rings = rings;
 			info->bay_end = bay_end;
