@@ -2459,3 +2459,37 @@ BUILT:
     the unknown count of fd_plus/fd_minus against the baseline's and flags a changed grid.
     tests/test_galerkin_gradient_opt_loop.py: the loop on a quadratic model with a fake commandlet -- infeasible
     start to the constrained minimum (2, 3) in 6 model calls; the back-off through 3 halvings.
+(3) HARVEST-AND-PRESCRIBE: the first frozen FD check (my_drone_wt_fd3) had fd_plus = fd_minus = 2,831 unknowns
+    against the baseline's 2,764 -- the Wing's prescribed build gained one ring parameter (27 -> 28): a refined
+    ring set is closed under the airfoil's mirror map only APPROXIMATELY (the closure snaps points onto their
+    twins), so re-closing the prescribed set adds a point. Now the mirror closure is off on a prescribed grid and
+    the commandlet, without -Grid=, builds once refined to harvest the grids and then builds and solves on them
+    (-NoFreezeGrid for the refined build itself), so a baseline's grids reproduce its own mesh. Verified
+    (my_drone_wt_fd4, HT tip TE pole, h 1e-3): 2,764 = 2,764 = 2,764 unknowns, baseline CDi 0.0270723 identical
+    to the refined build's, adjoint vs central differences 6e-6 on all 19 functionals (2e-3 with the grid
+    drifting). Committed as 8385250.
+THE LOOP RELAUNCHED 14:20 (my_drone_loop3, detached): same posing as loop2 (Drag_induced_N min, Lift_wake_N >=
+290.292, -3 <= My_Nm <= 3, spans held, 10 variables), --move-limit 0.2 --rounds 8 --max-iter 15 --ftol 1e-5 with
+the new driver.
+RESULT (rounds 1-4, 48 evaluations, 2 h 8 min; the loop kept running detached into rounds 5-8 -- summary.json /
+history.json in my_drone_loop3 when it ends): the MECHANICS WORK -- 2,764 unknowns on every evaluation, no
+repeated points, no build failures, every round "terminated successfully" at the box edge (round 4 at the
+iteration limit), the elastic penalty reduced the moment violation monotonically -453 -> -163 -> -114 -> -61 ->
+-3.0 N m while the lift sat on 290.292 N from round 1 on; feasible (to 2.5e-6 of the scale) at the end of round 4:
+Drag_induced_N 8.172 N (baseline 23.68 at 673 N of lift; the ideal for 290 N over the 3.11 m span is L^2/(pi q b^2)
+= 4.15 N, so the TRIM DOWNLOAD DOUBLES the induced drag of this far-forward-CG configuration -- a real design
+message). THE DESIGN IS DEGENERATE, as posed: wing TE poles 0.626/0.243/0.297 -> 0.138/0.100/0.044 m (the root
+chord a fifth of the baseline, the tip 4 cm), wing twist poles -3.4/8.1/-2.0 -> 7.1/10 (bound)/6.0 deg, HT TE poles
+0.238/0.176 -> 0.329/0.298 m (the tail GREW), HT twist 6.8/-4.8 -> -9.2/-9.1 deg. Why: (a) induced drag at fixed
+lift and span is a function of the SPAN LOADING alone, so chord is a null direction of the objective; (b) with the
+LE curve fixed at x = 0 a smaller TE pole moves the quarter-chord forward, toward the CG at x = 0.14 m (the wing
+sits at x ~ 0.6-1.2 m, nose-heavy by ~0.67 m of lift arm at the baseline) -- the only planform lever on the moment
+besides the tail's download; (c) potential flow has no stall, so a 4 cm chord at 10 deg of twist lifting 290 N is
+"free". The half-the-value-per-round cap made the shrink gradual instead of a jump to the bound, nothing more.
+WHAT THE POSING NEEDS (for Matt to rule on): a stall-margin constraint (section or wing CL <= ~1.0-1.2 at cruise,
+or CL_max from the V-n data) and/or chord floors in the optimisation YAML; the wing's PLACEMENT (x) or the mass
+model as variables -- the CG is the real reason the moment cannot close cheaply ("placement/anchor variables not
+differentiated yet" is now the item that matters most); a structural tie (the TACS sizing's mass or a spar-depth
+constraint) so a thin chord costs something. Evaluation cost is the other lever: 157 s per point of which the
+adjoint is 3 s and the forward ~2 s -- Unreal start-up and the project build are ~95% (a persistent process or a
+core-only evaluator would make a round a minute).
